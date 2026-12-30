@@ -661,9 +661,6 @@ impl State<'_> {
                 self.ended = Some(value);
                 self.ssh = None;
                 self.in_q.clear();
-                // Everything `ssh` wrote is in the PTY now. Take it out before the monitor lets go of the PTY: some
-                // systems drop what is unread when the last holder closes.
-                self.drain_master();
                 self.ack = None; // closing it lets the monitor reap `ssh` and go
             }
             _ => {}
@@ -673,26 +670,18 @@ impl State<'_> {
 
     // --- bytes
 
-    /// One read of the output of `ssh`. Returns whether more may be there right now.
-    fn read_master(&mut self, buf: &mut [u8]) -> bool {
+    /// One read of the output of `ssh`.
+    fn read_master(&mut self, buf: &mut [u8]) {
         match sys::read(self.master.as_raw_fd(), buf) {
             Ok(0) => self.master_open = false,
             Ok(n) => {
                 let data = buf.get(..n).unwrap_or(&[]);
                 (self.sink)(data);
                 self.out_q.push(data);
-                return true;
             }
             Err(e) if is_retry(&e) => {}
             Err(_) => self.master_open = false, // EIO: nobody holds the other end any more
         }
-        false
-    }
-
-    /// Read what is in the PTY now, without waiting for more and without the limit of the queue.
-    fn drain_master(&mut self) {
-        let mut buf = vec![0u8; READ_SIZE];
-        while self.master_open && self.read_master(&mut buf) {}
     }
 
     fn read_keyboard(&mut self, buf: &mut [u8]) -> io::Result<()> {
