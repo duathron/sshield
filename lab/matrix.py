@@ -1,4 +1,4 @@
-"""The fault matrix: proof that every one of the 19 terminal cases can turn red for the right reason.
+"""The fault matrix: proof that every one of the terminal cases can turn red for the right reason.
 
     python3 lab/matrix.py --server inetd|loopback [--json FILE] [--run-timeout SECONDS] [--jobs N]
 
@@ -9,7 +9,7 @@ A case that is red only because of "not run: needs ..." does not count as red.
 For an unexpected result (`none` not all ok, a required case not red) it also prints the detail text of the cases
 involved, and the JSON file holds the same in `details`.
 
-Exit 0: `none` passes 19 of 19, every fault turns at least its row red, every case is in the table.
+Exit 0: `none` passes every case, every fault turns at least its row red, every case is in the table.
 Exit 1: one of those is not true. Exit 2: a run failed as a driver (exit 2, time limit, no result file), or interrupt.
 Python 3.12+, standard library only.
 """
@@ -129,7 +129,9 @@ def _evaluate(job: Job) -> tuple[list[str], list[str], list[str], str]:
     extra = [c for c in red if c not in job.required]
     if job.name == "none":
         wanted = sum(len(names) for names in CASES.values())
-        failure = "" if len(job.rows) == wanted and not any(not r["ok"] for r in job.rows) else "not 19 of 19 ok"
+        failure = (
+            "" if len(job.rows) == wanted and not any(not r["ok"] for r in job.rows) else f"not {wanted} of {wanted} ok"
+        )
         return hit, missed, extra, failure
     return hit, missed, extra, ("a required case is not red" if missed else "")
 

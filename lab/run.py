@@ -1,4 +1,4 @@
-"""Run the 19 terminal cases against a target.
+"""Run the terminal cases against a target.
 
     python3 lab/run.py --server inetd|loopback --target ssh|ssh-forced|shld|fault:NAME [--group G ...] [--json FILE]
                        [--group-timeout SECONDS]

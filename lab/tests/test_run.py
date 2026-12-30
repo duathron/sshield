@@ -10,12 +10,14 @@ import time
 from pathlib import Path
 
 import pytest
+from cases import CASES
 from helpers import alive, lab_processes, sshd_pids, wait_for
 
 LAB_DIR = Path(__file__).resolve().parent.parent
 RUN = LAB_DIR / "run.py"
 STUB = Path(__file__).resolve().parent / "stub_run.py"
 KIND = os.environ.get("SHIELD_LAB_SERVER") or ("loopback" if sys.platform == "darwin" else "inetd")
+TOTAL = sum(len(g) for g in CASES.values())
 
 
 def start(script: Path, *args: str, mode: str | None = None, **env: str) -> subprocess.Popen[str]:
@@ -53,12 +55,12 @@ def test_all_green_is_exit_0_and_json_has_the_agreed_shape(tmp_path):
     assert data["server"] == KIND
     assert data["target"] == "ssh"
     assert data["exit"] == 0
-    assert len(data["cases"]) == 19
+    assert len(data["cases"]) == TOTAL
     assert set(data["cases"][0]) == {"group", "case", "ok", "detail", "seconds"}
-    assert {c["group"] for c in data["cases"]} == {"session", "disconnect", "login", "background"}
-    assert len({(c["group"], c["case"]) for c in data["cases"]}) == 19
-    assert "19 of 19 ok" in out
-    assert out.count("\n") >= 19  # one line per case
+    assert {c["group"] for c in data["cases"]} == set(CASES)
+    assert len({(c["group"], c["case"]) for c in data["cases"]}) == TOTAL
+    assert f"{TOTAL} of {TOTAL} ok" in out
+    assert out.count("\n") >= TOTAL  # one line per case
 
 
 def test_one_red_case_is_exit_1(tmp_path):
@@ -78,7 +80,7 @@ def test_missing_case_is_exit_2(tmp_path):
     assert "missing" in out
     data = json.loads(out_file.read_text())
     assert data["exit"] == 2
-    assert len(data["cases"]) == 19  # the missing one is listed, red
+    assert len(data["cases"]) == TOTAL  # the missing one is listed, red
     assert [c["ok"] for c in data["cases"]].count(False) == 1
 
 
@@ -165,7 +167,7 @@ def test_real_background_group_passes_and_writes_json(tmp_path):
     out, _ = proc.communicate(timeout=50)
     assert proc.returncode == 0, out
     data = json.loads(out_file.read_text())
-    assert [c["case"] for c in data["cases"]] == ["background job stops on tty use", "fg brings session"]
+    assert [c["case"] for c in data["cases"]] == list(CASES["background"])
     assert all(c["ok"] for c in data["cases"]), out
 
 
@@ -295,7 +297,7 @@ def test_a_worker_with_a_cleanup_longer_than_the_old_five_seconds_is_not_killed_
 
 def test_all_workers_are_ended_at_the_same_time_not_one_after_the_other(tmp_path):
     seconds, out = end_stub(tmp_path, clean=3)
-    for group in ("session", "disconnect", "login", "background"):
+    for group in CASES:
         assert (tmp_path / f"marker.{group}").read_text() == "cleaned", (group, out)
-    assert seconds < 8, seconds  # four cleanups of 3 s one after the other would take 12 s
+    assert seconds < 8, seconds  # the cleanups of 3 s one after the other would take far longer
     assert seconds > 2.5, seconds  # null control: the cleanup took its time
