@@ -317,6 +317,15 @@ impl TermGuard {
         Ok(())
     }
 
+    /// Take the settings as they are now as the ones to go back to, and the raw mode that goes with them: what a user
+    /// changed while the tool was stopped stays (plain `ssh` reads the settings each time it goes into raw mode).
+    fn refresh(&mut self) {
+        if let Ok(now) = sys::tcgetattr(self.fd) {
+            self.saved = now;
+            self.raw = now.raw();
+        }
+    }
+
     /// Back to the settings from before. SIGTTOU is ignored while it is done: a tool that was put in the background
     /// must still leave the terminal as it found it.
     fn leave_raw(&mut self) {
@@ -610,6 +619,7 @@ impl State<'_> {
     fn suspend(&mut self) -> io::Result<()> {
         self.term.leave_raw();
         let stopped = sys::stop_self(on_signal);
+        self.term.refresh();
         self.term.enter_raw()?;
         self.copy_size();
         stopped

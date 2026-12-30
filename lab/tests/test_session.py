@@ -90,8 +90,21 @@ class Session:
     `background`, as a job that was started with `&`. The stand-in for `ssh` is found in PATH."""
 
     def __init__(
-        self, directory: Path, mode: str, arg: object = "", *, rows=24, cols=80, pass_fds=(), background=False
+        self,
+        directory: Path,
+        mode: str,
+        arg: object = "",
+        *,
+        rows=24,
+        cols=80,
+        pass_fds=(),
+        background=False,
+        argv: list[str] | None = None,
+        env_extra: dict[str, str] | None = None,
+        ignore: tuple[int, ...] = (),
     ):
+        """`argv` replaces the command (`shld` or plain `ssh` against the lab sshd, with the real `ssh` found in PATH);
+        by default it is `shld` with the stand-in for `ssh`."""
         self.dir = directory
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -106,11 +119,19 @@ class Session:
             "TERM": "xterm",
             "SHLD_TEST_MARKER": "marker-é-1",
         }
+        if argv is not None:
+            env["PATH"] = os.environ["PATH"]
+        env.update(env_extra or {})
         reports_r, reports_w = os.pipe()
         commands_r, self.commands = os.pipe()
         keep = [f for fd in pass_fds for f in ("--keep", str(fd))]
         command = [sys.executable, str(JOBSHELL), str(reports_w), str(commands_r), *(["--bg"] if background else [])]
-        command += [*keep, "--", shld(), "-F", str(directory / "config"), "lab"]
+        command += [
+            *(f for sig in ignore for f in ("--ignore", str(int(sig)))),
+            *keep,
+            "--",
+            *(argv or [shld(), "-F", str(directory / "config"), "lab"]),
+        ]
         self.shell = subprocess.Popen(  # noqa: S603
             command,
             stdin=self.slave,
@@ -161,6 +182,14 @@ class Session:
 
     def mode(self) -> list:
         return termios.tcgetattr(self.slave)
+
+    def hangup(self) -> None:
+        """The terminal goes away, as when its window is closed: the master side is closed. The stand-in for the shell
+        is hung up too (it leads the session), so nothing more is reported."""
+        spare = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(spare, self.master)  # closes the master, and keeps the number for `close`
+        os.close(spare)
+        self.result = ("hung up", 0)
 
     def resize(self, rows: int, cols: int) -> None:
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))

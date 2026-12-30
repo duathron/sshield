@@ -1,7 +1,8 @@
 """A stand-in for `ssh` for the tests of the PTY layer (test_session.py). Python 3.12+, standard library only.
 
 `shld` finds it as `ssh` in PATH. What it does comes from the environment: STUB_MODE, STUB_ARG, STUB_DIR (a directory
-of the test, for the files it writes). Like ssh with a terminal it puts its standard input in raw mode first.
+of the test, for the files it writes). STUB_IGNORE is a comma-separated list of signal numbers that it ignores from the
+start. Like ssh with a terminal it puts its standard input in raw mode first.
 
 Modes:
   report     write who it is (pids, groups, session, open descriptors, arguments) to report.json, print UP, wait for `q`
@@ -67,6 +68,18 @@ def report(directory: Path) -> None:
         "argv": sys.argv[1:],
         "env_marker": os.environ.get("SHLD_TEST_MARKER"),
         "is_tty": [os.isatty(fd) for fd in (0, 1, 2)],
+        "ignored": sorted(
+            int(sig)
+            for sig in (
+                signal.SIGHUP,
+                signal.SIGINT,
+                signal.SIGQUIT,
+                signal.SIGTERM,
+                signal.SIGTSTP,
+                signal.SIGWINCH,
+            )
+            if signal.getsignal(sig) == signal.SIG_IGN
+        ),
     }
     (directory / "report.json").write_text(json.dumps(info))
 
@@ -79,6 +92,8 @@ def main() -> int:
     mode = os.environ.get("STUB_MODE", "exit")
     arg = os.environ.get("STUB_ARG", "")
     directory = Path(os.environ.get("STUB_DIR", "."))
+    for number in filter(None, os.environ.get("STUB_IGNORE", "").split(",")):
+        signal.signal(int(number), signal.SIG_IGN)  # what `nohup` or a shell would have left
     if mode == "exit":
         return int(arg)
     if mode == "die":
