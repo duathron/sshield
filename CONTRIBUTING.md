@@ -11,6 +11,43 @@ Agents and humans: read [AGENTS.md](AGENTS.md) first.
 5. Merge only via PR with the required check `check` green. No direct push to `main`, no force-push.
 6. After the merge, flip the item's `status` in `features.json` to `passing` only if its smoke test passes on `main`.
 
+## Test lab
+
+The lab (`lab/`) runs the 19 terminal cases against real `ssh` and against deliberately broken stand-ins. Python 3.12+,
+standard library only; the lab tests need `pytest` (`uv sync --locked`).
+
+macOS (own `sshd` on `127.0.0.1`, clean `HOME`, nothing of your own ssh setup is used):
+
+    uv run pytest -p no:cacheprovider lab/tests
+    python3 lab/run.py --server loopback --target ssh
+    python3 lab/matrix.py --server loopback
+
+Container (Linux, `sshd -i`, no network, source mounted read-only):
+
+    docker build -t sshield-lab -f lab/Dockerfile lab
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 -m pytest -p no:cacheprovider --timeout=30 lab/tests
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/run.py --server inetd --target ssh
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/matrix.py --server inetd
+
+CI runs the same steps (`linux-lab`, `macos-lab`) next to `rust`; the single required check `check` is red unless
+all three jobs ended with `success`.
+
+## Ending a part: the full run
+
+The last step before the merge, on a clean and committed tree: `sh lab/full.sh PART` (for example `T0`). It refuses
+to start with uncommitted or untracked files (ignored files do not count) and with less than 50 GiB free, waits
+for CPU headroom if `~/.claude/bin/wait-cpu.sh` exists (`SHIELD_WAIT_CPU` names another script), runs macOS first
+and the container afterwards, keeps the logs in `${SHIELD_LOG_DIR:-$HOME/.cache/sshield-lab}` (outside the repo) and
+writes `lab/results/PART.json`: the tree hash and, per step, its exit code and the SHA-256 of its log. The file holds
+no user name, host name or path. Commit it as its own commit (`test: PART full run`).
+
+- `sh lab/full.sh --preflight PART` runs only the checks before the start.
+- `python3 -I lab/result.py check PART` checks the file against the current tree. `scripts/check.sh` does this for
+  every result file the change adds or edits against the merge base with `origin/main`; results already on `main`
+  never block a later change. Any change to a tracked file outside `lab/results/` makes the result stale: run it again.
+- `SHIELD_RESULT_DIR=<dir>` writes the file somewhere else. It is for test and proof runs only, so that a trial run
+  leaves nothing in the working tree. The result that is committed is made without it.
+
 ## Tiers
 
 - LIGHT (every changed file matches `LIGHT_RULES` in `scripts/tier.py`; by default only `CHANGELOG.md` and `LICENSE`):
