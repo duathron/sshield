@@ -4,7 +4,8 @@
 #   docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 \
 #     sshield-lab python3 -m pytest -p no:cacheprovider --timeout=30 lab/tests
 # The digest is the multi-arch index of debian:trixie-slim, so the host architecture is picked at build time.
-FROM debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# The tag stays next to the digest so that Dependabot (docker ecosystem, /lab) can propose a newer index.
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
