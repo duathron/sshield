@@ -8,7 +8,12 @@ requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest", "pytest-timeout", "ruff"]
+dev = [
+    "pytest",
+    "pytest-timeout",
+    "pyyaml>=6.0.5",
+    "ruff",
+]
 
 [tool.uv]
 package = false

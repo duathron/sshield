@@ -9,13 +9,14 @@ on:
 permissions:
   contents: read
 
+# An older run of the same pull request is cancelled when a new push arrives (macOS minutes cost money).
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: check
+  rust:
+    name: rust
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
@@ -38,8 +39,102 @@ jobs:
         run: |
           set -o pipefail
           git -c core.fsmonitor=false show "origin/$BASE_REF:scripts/tier.py" | python3 -I - "origin/$BASE_REF" --declared-from-env PR_BODY | tee -a "$GITHUB_STEP_SUMMARY"
+      # cargo-deny is downloaded, not compiled, and the archive must match this pinned sha-256
+      # (release 0.22.3, asset cargo-deny-0.22.3-aarch64-unknown-linux-musl.tar.gz).
+      - name: cargo-deny
+        env:
+          DENY_VERSION: "0.22.3"
+          DENY_SHA256: 7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
+        run: |
+          set -eu
+          name="cargo-deny-$DENY_VERSION-aarch64-unknown-linux-musl"
+          dir=$(mktemp -d)
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$dir/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$name.tar.gz"
+          echo "$DENY_SHA256  $dir/deny.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/deny.tar.gz" -C "$dir"
+          mkdir -p "$HOME/.local/bin"
+          install -m 755 "$dir/$name/cargo-deny" "$HOME/.local/bin/cargo-deny"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.7"
           enable-cache: false
-      - run: sh scripts/check.sh
+      - name: check.sh
+        run: sh scripts/check.sh
+
+  linux-lab:
+    name: linux-lab
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build image
+        run: docker build -t sshield-lab -f lab/Dockerfile lab
+      # The junit count turns a test module that ends the process with exit 0 into a red step.
+      - name: lab tests
+        run: >
+          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
+          sshield-lab sh -c 'python3 -m pytest -p no:cacheprovider --timeout=30 --junitxml=/tmp/junit.xml lab/tests
+          && python3 -I scripts/junit_count.py /tmp/junit.xml'
+      - name: run.py against ssh
+        run: >
+          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
+          sshield-lab python3 lab/run.py --server inetd --target ssh
+      - name: matrix.py
+        run: >
+          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
+          sshield-lab python3 lab/matrix.py --server inetd
+
+  macos-lab:
+    name: macos-lab
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: "3.14"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: sync
+        run: uv sync --locked
+      - name: cargo build
+        run: cargo build --locked
+      - name: lab tests
+        run: |
+          uv run pytest -p no:cacheprovider --timeout=30 --junitxml="$RUNNER_TEMP/junit.xml" lab/tests
+          python3 -I scripts/junit_count.py "$RUNNER_TEMP/junit.xml"
+      - name: run.py against ssh
+        run: uv run python lab/run.py --server loopback --target ssh
+      - name: matrix.py
+        run: uv run python lab/matrix.py --server loopback
+
+  check:
+    name: check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    needs: [rust, linux-lab, macos-lab]
+    if: always()
+    steps:
+      # The only required check. Red unless every needed job is exactly `success`
+      # (skipped and cancelled are red). Results come in through env, never through ${{ }} inside run:.
+      - name: every job succeeded
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          LINUX_LAB_RESULT: ${{ needs.linux-lab.result }}
+          MACOS_LAB_RESULT: ${{ needs.macos-lab.result }}
+        run: |
+          fail=0
+          for item in "rust:$RUST_RESULT" "linux-lab:$LINUX_LAB_RESULT" "macos-lab:$MACOS_LAB_RESULT"; do
+            if [ "${item#*:}" != success ]; then
+              echo "check: ${item%%:*} is not success (${item#*:})" >&2
+              fail=1
+            fi
+          done
+          exit "$fail"

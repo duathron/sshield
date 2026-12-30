@@ -1,0 +1,137 @@
+#!/bin/sh
+# Full local lab run, the last step of a part before the merge.
+#
+#   sh lab/full.sh PART              run everything and write lab/results/PART.json
+#   sh lab/full.sh --preflight PART  only the checks before the start (clean tree, free space, CPU wait)
+#
+# Order: macOS first (run.py, matrix.py with --server loopback), then the container (docker build, run.py and
+# matrix.py with --server inetd, --network none, source mounted read-only). Never both at the same time.
+# Refuses to start with uncommitted changes (modified, staged or untracked files; ignored files do not count)
+# and with less than 50 GiB free. It takes the tree hash before the first step; if the tree is not clean and the
+# same after the last step, it writes no result and exits 1. If the CPU wait script exists it runs first; it is looked up at
+# $SHIELD_WAIT_CPU; without that variable it says so and goes on.
+#
+# Environment (all optional):
+#   SHIELD_LOG_DIR      logs of the steps, default $HOME/.cache/sshield-lab (outside the repo)
+#   SHIELD_RESULT_DIR   where PART.json is written, default lab/results. For test and proof runs only, so that a
+#                       trial run leaves no file in the working tree. The committed result is made with the default.
+#   SHIELD_FREE_GIB     replaces the measured free space (tests of the refusal)
+#   SHIELD_WAIT_CPU     path of the CPU wait script
+#   SHIELD_PYTHON       python for the lab, default python3 (3.12 or newer)
+set -eu
+
+MIN_GIB=50
+
+die() {
+    echo "full.sh: $*" >&2
+    exit "${2:-1}"
+}
+
+preflight_only=0
+if [ "${1:-}" = "--preflight" ]; then
+    preflight_only=1
+    shift
+fi
+part=${1:-}
+case "$part" in
+"" | *[!A-Za-z0-9_-]* | [!A-Za-z0-9]*) die "usage: sh lab/full.sh [--preflight] PART (letters, digits, - and _)" 2 ;;
+esac
+
+cd "$(dirname "$0")/.."
+repo=$(pwd)
+logdir=${SHIELD_LOG_DIR:-$HOME/.cache/sshield-lab}
+resdir=${SHIELD_RESULT_DIR:-$repo/lab/results}
+py=${SHIELD_PYTHON:-python3}
+
+if [ -n "$(git -c core.fsmonitor=false status --porcelain)" ]; then
+    die "uncommitted changes (modified, staged or untracked files); commit or ignore them first"
+fi
+
+mkdir -p "$logdir"
+if [ -n "${SHIELD_FREE_GIB:-}" ]; then
+    free=$SHIELD_FREE_GIB
+else
+    free=$(df -Pk "$logdir" | awk 'NR==2 { print int($4 / 1048576) }')
+fi
+case "$free" in
+"" | *[!0-9]*) die "free space unreadable: '$free'" ;;
+esac
+if [ "$free" -lt "$MIN_GIB" ]; then
+    die "free space is ${free} GiB, at least $MIN_GIB GiB needed"
+fi
+
+wait_cpu=${SHIELD_WAIT_CPU:-}
+if [ -n "$wait_cpu" ] && [ -f "$wait_cpu" ]; then
+    echo "full.sh: waiting for CPU headroom"
+    sh "$wait_cpu"
+else
+    echo "full.sh: no wait script, going on"
+fi
+
+if [ "$preflight_only" = 1 ]; then
+    echo "full.sh: preflight ok"
+    exit 0
+fi
+
+trap 'echo "full.sh: interrupted" >&2; exit 130' INT TERM
+
+# The hash of the tree that the steps test, taken before the first step; the result records this one.
+tree_before=$("$py" -I lab/result.py tree)
+
+stamp=$(date +%Y%m%d-%H%M%S)
+rundir="$logdir/$part-$stamp"
+mkdir -p "$rundir"
+: >"$rundir/steps.txt"
+failed=0
+
+# The step names come from lab/result.py (STEPS), the one place that defines them; `result.py check` accepts only
+# this list. A name that is not in it stops the run before the step starts.
+step_names=$("$py" -I lab/result.py steps)
+
+run_step() {
+    name=$1
+    shift
+    case "
+$step_names
+" in
+    *"
+$name
+"*) ;;
+    *) die "step $name is not in the list of lab/result.py" ;;
+    esac
+    echo "full.sh: step $name"
+    start=$(date +%s)
+    code=0
+    "$@" >"$rundir/$name.log" 2>&1 || code=$?
+    echo "full.sh: step $name exit $code, $(($(date +%s) - start)) s"
+    echo "$name:$code:$rundir/$name.log" >>"$rundir/steps.txt"
+    [ "$code" -eq 0 ] || failed=1
+}
+
+docker_run() {
+    docker run --rm --network none -v "$repo":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab "$@"
+}
+
+run_step mac-run "$py" lab/run.py --server loopback --target ssh
+run_step mac-matrix "$py" lab/matrix.py --server loopback
+run_step linux-build docker build -t sshield-lab -f lab/Dockerfile lab
+run_step linux-run docker_run python3 lab/run.py --server inetd --target ssh
+run_step linux-matrix docker_run python3 lab/matrix.py --server inetd
+
+# The steps ran for minutes: a commit, `git add` or edit in that time means the result would describe a tree that no
+# step tested.
+if [ -n "$(git -c core.fsmonitor=false status --porcelain)" ] || [ "$("$py" -I lab/result.py tree)" != "$tree_before" ]; then
+    die "the tree changed during the run, no result written; logs in $rundir"
+fi
+
+if [ "$failed" -ne 0 ]; then
+    die "a step failed, no result written; logs in $rundir"
+fi
+
+set --
+while IFS= read -r line; do
+    set -- "$@" --step "$line"
+done <"$rundir/steps.txt"
+"$py" -I lab/result.py write "$part" --out "$resdir" --tree "$tree_before" "$@"
+"$py" -I lab/result.py check "$part" --results-dir "$resdir"
+echo "full.sh: done, $resdir/$part.json written; logs in $rundir"

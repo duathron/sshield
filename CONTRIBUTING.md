@@ -11,6 +11,51 @@ Agents and humans: read [AGENTS.md](AGENTS.md) first.
 5. Merge only via PR with the required check `check` green. No direct push to `main`, no force-push.
 6. After the merge, flip the item's `status` in `features.json` to `passing` only if its smoke test passes on `main`.
 
+## Test lab
+
+The lab (`lab/`) runs the 19 terminal cases against real `ssh` and against deliberately broken stand-ins. Python 3.12+,
+standard library only; the lab tests need `pytest` (`uv sync --locked`).
+
+macOS (own `sshd` on `127.0.0.1`, clean `HOME`, nothing of your own ssh setup is used):
+
+    uv run pytest -p no:cacheprovider lab/tests
+    python3 lab/run.py --server loopback --target ssh
+    python3 lab/matrix.py --server loopback
+
+Container (Linux, `sshd -i`, no network, source mounted read-only):
+
+    docker build -t sshield-lab -f lab/Dockerfile lab
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 -m pytest -p no:cacheprovider --timeout=30 lab/tests
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/run.py --server inetd --target ssh
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/matrix.py --server inetd
+
+CI runs the same steps (`linux-lab`, `macos-lab`) next to `rust`; the single required check `check` is red unless
+all three jobs ended with `success`.
+
+### Known limit: SIGKILL
+
+The lab cleans up after SIGINT, SIGTERM, an exception and a time limit. Nothing can clean up after its own SIGKILL
+(`kill -9`, or a worker that is killed from outside): that leaves the lab directory (keys, in `/tmp/shl-*`; for
+`matrix.py` also `shl-matrix-*` in `$TMPDIR`) and, on macOS, possibly the lab `sshd`. Find leftovers with
+`ls -d /tmp/shl-* "${TMPDIR:-/tmp}"/shl-matrix-*` and `ps -axo pid,ppid,command | grep 'sshd.*shl-'`. End a leftover
+`sshd` by its pid (`kill PID`), then remove its directory. Do not use `pkill`.
+
+## Ending a part: the full run
+
+The last step before the merge, on a clean and committed tree: `sh lab/full.sh PART` (for example `T0`). It refuses
+to start with uncommitted or untracked files (ignored files do not count) and with less than 50 GiB free, waits
+for CPU headroom only if `SHIELD_WAIT_CPU` names a script (without it, it says so and goes on), runs macOS first
+and the container afterwards, keeps the logs in `${SHIELD_LOG_DIR:-$HOME/.cache/sshield-lab}` (outside the repo) and
+writes `lab/results/PART.json`: the tree hash and, per step, its exit code and the SHA-256 of its log. The file holds
+no user name, host name or path. Commit it as its own commit (`test: PART full run`).
+
+- `sh lab/full.sh --preflight PART` runs only the checks before the start.
+- `python3 -I lab/result.py check PART` checks the file against the current tree. `scripts/check.sh` does this for
+  every result file the change adds or edits against the merge base with `origin/main`; results already on `main`
+  never block a later change. Any change to a tracked file outside `lab/results/` makes the result stale: run it again.
+- `SHIELD_RESULT_DIR=<dir>` writes the file somewhere else. It is for test and proof runs only, so that a trial run
+  leaves nothing in the working tree. The result that is committed is made without it.
+
 ## Tiers
 
 - LIGHT (every changed file matches `LIGHT_RULES` in `scripts/tier.py`; by default only `CHANGELOG.md` and `LICENSE`):
@@ -32,8 +77,8 @@ Agents and humans: read [AGENTS.md](AGENTS.md) first.
   - One mutation run over the changed lines at part end, judged before the part closes. State "no program code" in the
     PR if there is none.
   - A null control for every witness and a smoke test through the real entry point.
-  - Full HIGH rules (P1 surface table filled twice, owner-signed scope + residuals before gate 1, PLAN-SOUND/APPROVE =
-    0 BLOCKER/MAJOR, plan gate scope and when it runs): vault AI/WORKFLOW.md -> Process, Gates, Binding principles.
+  - Full HIGH rules: P1 surface table filled twice, owner-signed scope + residuals before gate 1, PLAN-SOUND/APPROVE =
+    0 BLOCKER/MAJOR.
 - Add your own HIGH paths (data writes, credentials, subprocess, network, deploy) to `scripts/tier.py`. A project adds
   LIGHT paths by owner decision only, one test row each in `tests/test_tier.py` (for example a pure-logic module that
   touches no data, credentials, subprocess or network).

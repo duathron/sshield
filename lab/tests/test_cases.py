@@ -1,0 +1,150 @@
+"""Guards for lab/cases.py that a run against a real ssh cannot give: how a key at the passphrase prompt is typed.
+
+The measurement behind it is in the comment at PROMPT_SETTLE; the proof that it holds under load is the stress run
+(8 `run.py --group login` at once in the container, 10 rounds), which is a measurement, not a test.
+"""
+
+import inspect
+import re
+import shlex
+import sys
+import time
+from pathlib import Path
+
+import cases
+import pytest
+from server import Lab
+from term import Terminal
+
+KEY_AT_PROMPT = re.compile(r'^\s*(t2?)\.send\("\\x(?:1a|03)"')
+
+
+def key_sends_without_settle(source: str) -> list[str]:
+    """The lines that type Ctrl-Z or Ctrl-C and are not directly preceded by `_settle(<same terminal>)`."""
+    lines = [ln for ln in source.splitlines() if ln.strip()]
+    bad = []
+    for i, ln in enumerate(lines):
+        m = KEY_AT_PROMPT.match(ln)
+        if m and (i == 0 or lines[i - 1].strip() != f"_settle({m.group(1)})"):
+            bad.append(ln.strip())
+    return bad
+
+
+def test_every_key_typed_at_the_passphrase_prompt_comes_after_a_settle():
+    source = inspect.getsource(cases._login_group)
+    sends = [ln for ln in source.splitlines() if KEY_AT_PROMPT.match(ln)]
+    assert len(sends) == 2, sends  # null control: the pattern finds both keys, so an empty list below means something
+    assert key_sends_without_settle(source) == []
+
+
+def test_null_control_the_guard_sees_a_key_without_a_settle():
+    source = inspect.getsource(cases._login_group).replace("_settle(t)\n", "").replace("_settle(t2)\n", "")
+    assert len(key_sends_without_settle(source)) == 2
+
+
+def test_the_prompt_search_after_ctrl_c_is_not_a_single_look():
+    source = inspect.getsource(cases._login_group)
+    assert "re.search(LOCAL_PROMPT" not in source
+    assert "t2.expect(LOCAL_PROMPT" in source
+
+
+def test_settle_waits_for_the_pause_and_keeps_the_text(tmp_path):
+    t = Terminal(tmp_path)
+    try:
+        t.send("echo HELLO\r")
+        assert t.expect("HELLO", 5)
+        start = time.monotonic()
+        cases._settle(t)
+        assert time.monotonic() - start >= cases.PROMPT_SETTLE
+        assert "HELLO" in t.text()
+    finally:
+        t.close()
+
+
+# --- the login cases against a prompt that loses early keys (G2)
+
+STUB_PROMPT = Path(__file__).resolve().parent / "stub_prompt.py"
+
+
+def _stub_target() -> cases.Target:
+    def command(_config: Path) -> str:
+        return f"{shlex.quote(sys.executable)} {shlex.quote(str(STUB_PROMPT))}"
+
+    return cases.Target("stub-prompt", command, r"remote-bash# $", 255)
+
+
+def _run_login_group(tmp_path: Path) -> dict[str, tuple[bool, str]]:
+    lab = Lab(tmp_path, tmp_path / "config", tmp_path / "config.locked", "s3cretpass", "lab")
+    rec = cases._Recorder("login", None)
+    cases._login_group(rec, _stub_target(), lab)
+    return {r.case: (r.ok, r.detail) for r in rec.results}
+
+
+def test_the_login_cases_pass_against_a_prompt_that_loses_early_keys(tmp_path):
+    results = _run_login_group(tmp_path)
+    assert {name: ok for name, (ok, _) in results.items()} == {
+        "passphrase prompt": True,
+        "ctrl-z at passphrase": True,
+        "fg passphrase login": True,
+        "ctrl-c at passphrase leaves loop": True,
+    }, results
+
+
+def test_a_key_sent_at_once_after_the_prompt_is_lost_null_control(tmp_path, monkeypatch):
+    monkeypatch.setattr(cases, "PROMPT_SETTLE", 0.0)
+    results = _run_login_group(tmp_path)
+    assert not results["ctrl-z at passphrase"][0], results
+    assert not results["ctrl-c at passphrase leaves loop"][0], results
+
+
+@pytest.mark.parametrize("which", ["t", "t2"])
+def test_each_settle_is_needed(tmp_path, monkeypatch, which):
+    real = cases._settle
+    skipped = []
+
+    def settle(term):
+        # `t` is the terminal of the Ctrl-Z case, `t2` the one of the Ctrl-C case: they are told apart by the order
+        skipped.append(1)
+        if len(skipped) == (1 if which == "t" else 2):
+            return
+        real(term)
+
+    monkeypatch.setattr(cases, "_settle", settle)
+    results = _run_login_group(tmp_path)
+    failed = "ctrl-z at passphrase" if which == "t" else "ctrl-c at passphrase leaves loop"
+    assert not results[failed][0], results
+
+
+# --- a secret that sits on the cut of a detail text (H4)
+
+HIDDEN_TEXT = "s3cretpassphrase1234"
+
+
+def _terminal_with_text(tmp_path: Path, text: str):
+    lab = Lab(tmp_path, tmp_path / "config", tmp_path / "config.locked", HIDDEN_TEXT, "lab")
+    t = cases._local(lab)
+    t._text = text
+    return t
+
+
+@pytest.mark.parametrize("pad", range(1, 20, 6))
+def test_a_passphrase_on_the_cut_of_the_detail_leaves_no_part_of_itself(tmp_path, pad):
+    # the window of the last DETAIL_CHARS characters starts `pad` characters inside the passphrase
+    after = cases.DETAIL_CHARS - (len(HIDDEN_TEXT) - pad)
+    t = _terminal_with_text(tmp_path, "A" * 5 + HIDDEN_TEXT + "B" * after)
+    try:
+        detail = cases._verdict(False, t, "why")[1]
+    finally:
+        t.close()
+    assert HIDDEN_TEXT[pad:] not in detail, detail
+    assert HIDDEN_TEXT[-4:] not in detail, detail
+
+
+def test_null_control_the_passphrase_inside_the_window_is_replaced(tmp_path):
+    t = _terminal_with_text(tmp_path, "A" * 5 + HIDDEN_TEXT + "B" * 10)
+    try:
+        detail = cases._verdict(False, t, "why")[1]
+    finally:
+        t.close()
+    assert HIDDEN_TEXT not in detail
+    assert "PASSPHRASE" in detail

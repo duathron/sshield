@@ -24,4 +24,4 @@ Done = `sh scripts/check.sh` prints `check.sh: OK` and the smoke test through th
 
 ## More
 
-Rules and process: `AGENTS.md`, `CONTRIBUTING.md`. Standing rules: the vault `AI/WORKFLOW.md` (single source of truth).
+Rules and process: `AGENTS.md`, `CONTRIBUTING.md`.

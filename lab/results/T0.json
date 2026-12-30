@@ -1,0 +1,31 @@
+{
+  "part": "T0",
+  "tree": "33af433fc914432ea71a2a197f63073030a70cb2703e6a5b32014b9ae133df22",
+  "rows": [
+    {
+      "step": "mac-run",
+      "exit": 0,
+      "log_sha256": "341f73be8fb31c4148be18829db6e0573cfa1c4829cfa7f4c9e2f52277d62d2f"
+    },
+    {
+      "step": "mac-matrix",
+      "exit": 0,
+      "log_sha256": "0da70253c197c531674c4b27ca17e71fdd203edeeaaa0547fff65ec2e334412e"
+    },
+    {
+      "step": "linux-build",
+      "exit": 0,
+      "log_sha256": "2a88babcf5adf8bf8cb8d4d0b516e5cd465d81482f96ec08f7020d5cf6747e81"
+    },
+    {
+      "step": "linux-run",
+      "exit": 0,
+      "log_sha256": "efaf95934aa7dff9f134c6ae9ac8b914fd3c4b273200e083514ce080d42ac316"
+    },
+    {
+      "step": "linux-matrix",
+      "exit": 0,
+      "log_sha256": "0da70253c197c531674c4b27ca17e71fdd203edeeaaa0547fff65ec2e334412e"
+    }
+  ]
+}
