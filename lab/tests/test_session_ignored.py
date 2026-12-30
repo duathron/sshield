@@ -1,0 +1,81 @@
+"""Signals that were ignored when the tool started (`nohup`, `trap '' SIG`) stay ignored, for the tool and for `ssh`
+inside: plain `ssh` is the reference (measured with the real `ssh` against the lab sshd)."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import time
+
+import pytest
+from cases import REMOTE_COMMAND
+from real_lab import SLEEP, alive_pids, below, real_session
+from test_session import Session, session_up
+
+SIGNALS = [signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP]
+
+
+def ignored_by_ssh(tmp_path, *ignored: signal.Signals) -> list[int]:
+    with Session(tmp_path, "report", ignore=ignored) as s:
+        session_up(s)
+        return json.loads((tmp_path / "report.json").read_text())["ignored"]
+
+
+@pytest.mark.parametrize("sig", SIGNALS)
+def test_a_signal_that_was_ignored_at_the_start_is_ignored_by_ssh_inside(tmp_path, sig):
+    assert ignored_by_ssh(tmp_path, sig) == [int(sig)]
+
+
+def test_null_control_ssh_sees_no_ignored_signal_when_none_was_ignored(tmp_path):
+    assert ignored_by_ssh(tmp_path) == []
+
+
+def test_all_ignored_signals_reach_ssh_as_they_were(tmp_path):
+    assert ignored_by_ssh(tmp_path, *SIGNALS) == sorted(int(s) for s in SIGNALS)
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+@pytest.mark.parametrize("sig", SIGNALS)
+def test_the_signal_does_nothing_when_it_was_ignored_at_the_start_as_with_plain_ssh(tmp_path, client, sig):
+    with real_session(tmp_path, client, SLEEP, ignore=(sig,)) as s:
+        assert s.expect(b"UP"), s.received
+        s.send(sig)
+        assert s.status(2.5) is None, "the session must go on: neither ended nor stopped"
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+def test_null_control_the_same_signals_end_or_stop_the_session_when_they_were_not_ignored(tmp_path, client):
+    for sig, expected in [(signal.SIGTERM, "ended"), (signal.SIGTSTP, "stopped")]:
+        with real_session(tmp_path, client, SLEEP) as s:
+            assert s.expect(b"UP"), s.received
+            s.send(sig)
+            got = s.status()
+            assert got is not None
+            assert (got[0] == "stopped") == (expected == "stopped"), got
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+def test_tilde_ctrl_z_does_not_stop_when_sigtstp_was_ignored_at_the_start(tmp_path, client):
+    with real_session(tmp_path, client, REMOTE_COMMAND, ignore=(signal.SIGTSTP,)) as s:
+        assert s.expect(b"remote-bash"), s.received
+        s.type(b"\r")
+        assert s.expect(b"remote-bash")
+        s.type(b"~\x1a")
+        assert s.status(2.5) is None
+        s.type(b"exit\r")
+        assert s.end() == ("exited", 0)
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+def test_a_hangup_does_nothing_when_sighup_was_ignored_at_the_start(tmp_path, client):
+    with real_session(tmp_path, client, SLEEP, ignore=(signal.SIGHUP,)) as s:
+        assert s.expect(b"UP"), s.received
+        family = [s.pid, *below(s.pid)]
+        s.hangup()
+        time.sleep(2)
+        try:
+            assert alive_pids(family) == family, "ignored at the start: the session outlives the closed terminal"
+        finally:
+            for pid in alive_pids(family):
+                os.kill(pid, signal.SIGKILL)  # processes below the one this test started

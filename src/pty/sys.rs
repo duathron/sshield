@@ -385,7 +385,20 @@ pub const SIGTTOU: c_int = libc::SIGTTOU;
 pub const SIGPIPE: c_int = libc::SIGPIPE;
 
 /// The way a process reacts to one signal, as it was read; `restore` puts it back.
+#[derive(Clone, Copy)]
 pub struct Disposition(libc::sigaction);
+
+impl Disposition {
+    /// Whether the signal is ignored (`nohup`, or `trap '' SIG` in a shell).
+    pub fn is_ignored(&self) -> bool {
+        self.0.sa_sigaction == libc::SIG_IGN
+    }
+
+    /// "Caught by `handler`", as `set_handler` sets it.
+    pub fn caught(handler: extern "C" fn(c_int)) -> Disposition {
+        Disposition(action_for(handler as libc::sighandler_t))
+    }
+}
 
 fn action_for(handler: libc::sighandler_t) -> libc::sigaction {
     // SAFETY: sigaction is a plain C struct; all zero bytes are a valid value (no flags, no handler).
@@ -453,13 +466,13 @@ pub fn set_mask(m: &Mask) -> io::Result<()> {
     Ok(())
 }
 
-/// Stop like a job: SIGTSTP with its default action. Returns when the shell continues the process; `handler` is
-/// caught again from then on.
-pub fn stop_self(handler: extern "C" fn(c_int)) -> io::Result<()> {
+/// Stop like a job: SIGTSTP with its default action. Returns when the shell continues the process; SIGTSTP is then as
+/// `after` says.
+pub fn stop_self(after: &Disposition) -> io::Result<()> {
     set_default(SIGTSTP)?;
     let stopped = raise(SIGTSTP);
-    let caught = set_handler(SIGTSTP, handler);
-    stopped.and(caught)
+    let restored = restore(SIGTSTP, after);
+    stopped.and(restored)
 }
 
 /// Send a signal to this process. Used to stop ourselves (SIGTSTP) and to end by the signal `ssh` ended by.

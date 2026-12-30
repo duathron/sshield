@@ -48,18 +48,18 @@ pub fn run(
         }
         _ => io::Error::new(e.kind(), format!("cannot read the terminal settings: {e}")),
     })?;
-    let original = Original {
-        hup: sys::disposition(sys::SIGHUP)?,
-        ttou: sys::disposition(sys::SIGTTOU)?,
-    };
+    let original = Original::read()?;
 
     let (wake_r, wake_w) = sys::pipe_cloexec()?;
     sys::set_nonblocking(wake_r.as_raw_fd())?;
     sys::set_nonblocking(wake_w.as_raw_fd())?;
     PENDING.store(0, Ordering::SeqCst);
     WAKE_FD.store(wake_w.as_raw_fd(), Ordering::SeqCst);
-    for sig in CAUGHT {
-        sys::set_handler(sig, on_signal)?;
+    // A signal that was ignored when the tool started stays ignored, like it does for `ssh` (`nohup`).
+    for (sig, was) in CAUGHT.iter().zip(original.caught.iter()) {
+        if !was.is_ignored() {
+            sys::set_handler(*sig, on_signal)?;
+        }
     }
 
     // Raw mode first: started in the background, this is where the tool stops (SIGTTOU), like `ssh`, before anything else
@@ -149,10 +149,41 @@ struct Child<'a> {
     mask: &'a sys::Mask,
 }
 
-/// What the dispositions of the signals the monitor changes were when the tool started: `ssh` gets them back.
+/// What the dispositions of the signals the tool and the monitor change were when the tool started: `ssh` gets them
+/// back, and so does this process when it is done.
 struct Original {
-    hup: sys::Disposition,
+    /// In the order of `CAUGHT`.
+    caught: [sys::Disposition; CAUGHT.len()],
     ttou: sys::Disposition,
+}
+
+impl Original {
+    fn read() -> io::Result<Original> {
+        Ok(Original {
+            caught: [
+                sys::disposition(CAUGHT[0])?,
+                sys::disposition(CAUGHT[1])?,
+                sys::disposition(CAUGHT[2])?,
+                sys::disposition(CAUGHT[3])?,
+                sys::disposition(CAUGHT[4])?,
+                sys::disposition(CAUGHT[5])?,
+            ],
+            ttou: sys::disposition(sys::SIGTTOU)?,
+        })
+    }
+
+    fn of(&self, sig: c_int) -> Option<&sys::Disposition> {
+        CAUGHT
+            .iter()
+            .position(|s| *s == sig)
+            .and_then(|i| self.caught.get(i))
+    }
+
+    fn restore_all(&self) {
+        for (sig, was) in CAUGHT.iter().zip(self.caught.iter()) {
+            let _ = sys::restore(*sig, was);
+        }
+    }
 }
 
 const EV_PID: i32 = 0;
@@ -226,7 +257,7 @@ fn ssh_process(c: &Child) -> ! {
     if sys::new_process_group().is_err() || sys::tcsetpgrp(c.slave, sys::getpid()).is_err() {
         sys::exit_now(126);
     }
-    let _ = sys::restore(sys::SIGHUP, &c.original.hup);
+    c.original.restore_all();
     let _ = sys::restore(sys::SIGTTOU, &c.original.ttou);
     let _ = sys::set_default(sys::SIGPIPE);
     // Standard input, output and error are the PTY already (the monitor did that); everything else of ours is
@@ -470,10 +501,7 @@ impl Drop for State<'_> {
     /// The handlers must not write to a descriptor that is closed, or reused, after this; and the signals are as they were.
     fn drop(&mut self) {
         WAKE_FD.store(-1, Ordering::SeqCst);
-        for sig in CAUGHT {
-            let _ = sys::set_default(sig);
-        }
-        let _ = sys::restore(sys::SIGHUP, &self.original.hup);
+        self.original.restore_all();
     }
 }
 
@@ -617,11 +645,21 @@ impl State<'_> {
     /// Hand the terminal back, stop like a job, and take the terminal again after `fg`: raw mode and size first.
     fn suspend(&mut self) -> io::Result<()> {
         self.term.leave_raw();
-        let stopped = sys::stop_self(on_signal);
+        let after = match self.original.of(sys::SIGTSTP) {
+            Some(was) if was.is_ignored() => *was,
+            _ => sys::Disposition::caught(on_signal),
+        };
+        let stopped = sys::stop_self(&after);
         self.term.refresh();
         self.term.enter_raw()?;
         self.copy_size();
         stopped
+    }
+
+    fn tstp_ignored(&self) -> bool {
+        self.original
+            .of(sys::SIGTSTP)
+            .is_some_and(sys::Disposition::is_ignored)
     }
 
     fn copy_size(&self) {
@@ -710,6 +748,8 @@ impl State<'_> {
         for action in self.escape.feed(typed) {
             match action {
                 Action::Send(bytes) => self.in_q.push(&bytes),
+                // With SIGTSTP ignored at the start, plain `ssh` does not stop for `~^Z` either.
+                Action::Suspend if self.tstp_ignored() => {}
                 Action::Suspend => {
                     self.flush_input();
                     self.suspend()?;
@@ -849,6 +889,25 @@ mod tests {
             sys::tcgetattr(fd).unwrap().same_as(&other),
             "a guard that is out of raw mode leaves the terminal alone"
         );
+    }
+
+    #[test]
+    fn every_caught_signal_goes_back_as_it_was_and_ignored_stays_ignored() {
+        // SIGWINCH is used by no other test of this binary.
+        sys::set_ignored(sys::SIGWINCH).unwrap();
+        let original = Original::read().unwrap();
+        assert!(original.of(sys::SIGWINCH).unwrap().is_ignored());
+        assert!(!original.of(sys::SIGINT).unwrap().is_ignored());
+        sys::set_handler(sys::SIGWINCH, on_signal).unwrap();
+        assert!(
+            !sys::disposition(sys::SIGWINCH).unwrap().is_ignored(),
+            "null control: the handler is in place before the restore"
+        );
+        original.restore_all();
+        let after = sys::disposition(sys::SIGWINCH).unwrap();
+        sys::set_default(sys::SIGWINCH).unwrap();
+        assert!(after.is_ignored());
+        assert!(original.of(libc::SIGUSR1).is_none());
     }
 
     #[test]
