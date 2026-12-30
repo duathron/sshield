@@ -72,10 +72,12 @@ jobs:
           persist-credentials: false
       - name: build image
         run: docker build -t sshield-lab -f lab/Dockerfile lab
+      # The junit count turns a test module that ends the process with exit 0 into a red step.
       - name: lab tests
         run: >
           docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          sshield-lab python3 -m pytest -p no:cacheprovider --timeout=30 lab/tests
+          sshield-lab sh -c 'python3 -m pytest -p no:cacheprovider --timeout=30 --junitxml=/tmp/junit.xml lab/tests
+          && python3 -I scripts/junit_count.py /tmp/junit.xml'
       - name: run.py against ssh
         run: >
           docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
@@ -105,7 +107,9 @@ jobs:
       - name: cargo build
         run: cargo build --locked
       - name: lab tests
-        run: uv run pytest -p no:cacheprovider --timeout=30 lab/tests
+        run: |
+          uv run pytest -p no:cacheprovider --timeout=30 --junitxml="$RUNNER_TEMP/junit.xml" lab/tests
+          python3 -I scripts/junit_count.py "$RUNNER_TEMP/junit.xml"
       - name: run.py against ssh
         run: uv run python lab/run.py --server loopback --target ssh
       - name: matrix.py

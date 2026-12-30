@@ -171,6 +171,36 @@ def rule_lab_jobs(text: str) -> list[str]:
     return bad
 
 
+def rule_lab_count(text: str) -> list[str]:
+    """The step that runs lab/tests writes a junit file and then counts it with scripts/junit_count.py."""
+    wf = load(text)
+    bad = []
+    for job in ("linux-lab", "macos-lab"):
+        runs = [s["run"] for s in steps(wf, job) if "lab/tests" in s.get("run", "")]
+        if len(runs) != 1:
+            bad.append(f"lab-count: {job} has {len(runs)} steps that run lab/tests, not one")
+            continue
+        run = runs[0]
+        if "--junitxml" not in run or "scripts/junit_count.py" not in run:
+            bad.append(f"lab-count: {job} does not count the junit file of lab/tests")
+        elif run.index("--junitxml") > run.index("scripts/junit_count.py"):
+            bad.append(f"lab-count: {job} counts before pytest wrote the junit file")
+    return bad
+
+
+def rule_no_continue_on_error(text: str) -> list[str]:
+    """`continue-on-error` makes a red job report `success` to `needs`, so the check job would stay green."""
+    wf = load(text)
+    bad = [f"no-continue-on-error: job {j} sets it" for j, v in wf["jobs"].items() if "continue-on-error" in v]
+    bad += [
+        f"no-continue-on-error: step {s.get('name', i)} of job {j} sets it"
+        for j, v in wf["jobs"].items()
+        for i, s in enumerate(v["steps"])
+        if "continue-on-error" in s
+    ]
+    return bad
+
+
 def rule_concurrency(text: str) -> list[str]:
     c = load(text).get("concurrency", {})
     ok = "github.ref" in str(c.get("group")) and "pull_request" in str(c.get("cancel-in-progress"))
@@ -194,6 +224,8 @@ RULES = [
     rule_tier_step,
     rule_cargo_deny,
     rule_lab_jobs,
+    rule_lab_count,
+    rule_no_continue_on_error,
     rule_concurrency,
     rule_triggers,
 ]
@@ -246,6 +278,38 @@ NULL_CONTROLS = [
     (rule_lab_jobs, "writable mount", lambda: once(":ro", ":rw", all_=True)),
     (rule_lab_jobs, "no cargo build", lambda: once("cargo build --locked", "echo skipped")),
     (rule_lab_jobs, "wrong server", lambda: once("--server loopback --target ssh", "--server inetd --target ssh")),
+    (
+        rule_lab_count,
+        "linux: no junit count",
+        lambda: once("\n          && python3 -I scripts/junit_count.py /tmp/junit.xml'", "'"),
+    ),
+    (rule_lab_count, "linux: no junit file", lambda: once("--junitxml=/tmp/junit.xml ", "")),
+    (
+        rule_lab_count,
+        "macos: no junit count",
+        lambda: once('python3 -I scripts/junit_count.py "$RUNNER_TEMP/junit.xml"', "echo counted"),
+    ),
+    (rule_lab_count, "macos: no junit file", lambda: once('--junitxml="$RUNNER_TEMP/junit.xml" ', "")),
+    (
+        rule_lab_count,
+        "macos: count before pytest",
+        lambda: once(
+            'uv run pytest -p no:cacheprovider --timeout=30 --junitxml="$RUNNER_TEMP/junit.xml" lab/tests\n'
+            '          python3 -I scripts/junit_count.py "$RUNNER_TEMP/junit.xml"',
+            'python3 -I scripts/junit_count.py "$RUNNER_TEMP/junit.xml"\n'
+            '          uv run pytest -p no:cacheprovider --timeout=30 --junitxml="$RUNNER_TEMP/junit.xml" lab/tests',
+        ),
+    ),
+    (
+        rule_no_continue_on_error,
+        "job level",
+        lambda: once("    timeout-minutes: 15\n", "    timeout-minutes: 15\n    continue-on-error: true\n"),
+    ),
+    (
+        rule_no_continue_on_error,
+        "step level",
+        lambda: once("      - name: build image\n", "      - name: build image\n        continue-on-error: true\n"),
+    ),
     (
         rule_concurrency,
         "no cancel",
