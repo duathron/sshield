@@ -6,9 +6,14 @@ The measurement behind it is in the comment at PROMPT_SETTLE; the proof that it 
 
 import inspect
 import re
+import shlex
+import sys
 import time
+from pathlib import Path
 
 import cases
+import pytest
+from server import Lab
 from term import Terminal
 
 KEY_AT_PROMPT = re.compile(r'^\s*(t2?)\.send\("\\x(?:1a|03)"')
@@ -54,3 +59,57 @@ def test_settle_waits_for_the_pause_and_keeps_the_text(tmp_path):
         assert "HELLO" in t.text()
     finally:
         t.close()
+
+
+# --- the login cases against a prompt that loses early keys (G2)
+
+STUB_PROMPT = Path(__file__).resolve().parent / "stub_prompt.py"
+
+
+def _stub_target() -> cases.Target:
+    def command(_config: Path) -> str:
+        return f"{shlex.quote(sys.executable)} {shlex.quote(str(STUB_PROMPT))}"
+
+    return cases.Target("stub-prompt", command, r"remote-bash# $", 255)
+
+
+def _run_login_group(tmp_path: Path) -> dict[str, tuple[bool, str]]:
+    lab = Lab(tmp_path, tmp_path / "config", tmp_path / "config.locked", "s3cretpass", "lab")
+    rec = cases._Recorder("login", None)
+    cases._login_group(rec, _stub_target(), lab)
+    return {r.case: (r.ok, r.detail) for r in rec.results}
+
+
+def test_the_login_cases_pass_against_a_prompt_that_loses_early_keys(tmp_path):
+    results = _run_login_group(tmp_path)
+    assert {name: ok for name, (ok, _) in results.items()} == {
+        "passphrase prompt": True,
+        "ctrl-z at passphrase": True,
+        "fg passphrase login": True,
+        "ctrl-c at passphrase leaves loop": True,
+    }, results
+
+
+def test_a_key_sent_at_once_after_the_prompt_is_lost_null_control(tmp_path, monkeypatch):
+    monkeypatch.setattr(cases, "PROMPT_SETTLE", 0.0)
+    results = _run_login_group(tmp_path)
+    assert not results["ctrl-z at passphrase"][0], results
+    assert not results["ctrl-c at passphrase leaves loop"][0], results
+
+
+@pytest.mark.parametrize("which", ["t", "t2"])
+def test_each_settle_is_needed(tmp_path, monkeypatch, which):
+    real = cases._settle
+    skipped = []
+
+    def settle(term):
+        # `t` is the terminal of the Ctrl-Z case, `t2` the one of the Ctrl-C case: they are told apart by the order
+        skipped.append(1)
+        if len(skipped) == (1 if which == "t" else 2):
+            return
+        real(term)
+
+    monkeypatch.setattr(cases, "_settle", settle)
+    results = _run_login_group(tmp_path)
+    failed = "ctrl-z at passphrase" if which == "t" else "ctrl-c at passphrase leaves loop"
+    assert not results[failed][0], results
