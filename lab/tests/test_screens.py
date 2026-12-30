@@ -83,3 +83,34 @@ def test_unused_cells_and_plain_spaces_are_the_same() -> None:
 def test_attributes_carry_over_to_the_next_line() -> None:
     first, second = screens.parse_cells(["\x1b[38;5;3ma", "b\x1b[39m"], 1)
     assert first[0][1] == second[0][1] == ("fg=38;5;3",)
+
+
+CLOSED = "Connection to 127.0.0.1 closed."
+
+
+def exit_screen(line: str, cursor: str = "0 1 1 0", below: str = "$") -> screens.Screen:
+    return screens.Screen(screens.parse_cells([line, below], 80), cursor)
+
+
+def test_the_shared_connection_line_is_accepted_for_shld_at_exit() -> None:
+    assert not screens.differences(
+        "exit", exit_screen(CLOSED), exit_screen("Shared connection to 127.0.0.1 closed."), "shld"
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "target", "got"),
+    [
+        ("exit", "shld", exit_screen("Shared connection to 127.0.0.2 closed.")),
+        ("exit", "shld", exit_screen("Shared connection to 127.0.0.1 closed. x")),
+        ("exit", "shld", exit_screen("Connection to 127.0.0.1 was closed.")),
+        ("exit", "shld", exit_screen("\x1b[1mShared connection to 127.0.0.1 closed.\x1b[0m")),
+        ("exit", "shld", exit_screen("Shared connection to 127.0.0.1 closed.", cursor="0 2 1 0")),
+        ("exit", "shld", exit_screen("Shared connection to 127.0.0.1 closed.", below="%")),
+        ("login", "shld", exit_screen("Shared connection to 127.0.0.1 closed.")),
+        ("exit", "ssh", exit_screen("Shared connection to 127.0.0.1 closed.")),
+    ],
+    ids=["other host", "more text", "other text", "attribute", "cursor", "other row", "other step", "other target"],
+)
+def test_anything_but_the_accepted_line_is_a_difference(step: str, target: str, got: screens.Screen) -> None:
+    assert screens.differences(step, exit_screen(CLOSED), got, target)

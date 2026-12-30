@@ -239,12 +239,22 @@ class Screen:
         return "\n".join(self.lines)
 
 
-def differences(step: str, ref: Screen, got: Screen) -> list[str]:
+def accepted_row(step: str, target: str, ref: list[Cell]) -> list[Cell] | None:
+    """The one accepted difference (product decision): at the step `exit`, `shld` may say `Shared connection to HOST
+    closed.` where plain `ssh` says `Connection to HOST closed.`; this is the row it may then show, else None."""
+    line = "".join(char for char, _ in ref).rstrip()
+    if step != "exit" or target != "shld" or not re.fullmatch(r"Connection to \S+ closed\.", line):
+        return None
+    # "Shared c" takes the attributes of the "C" it replaces; every other cell of the reference's row stays.
+    return ([(char, ref[0][1]) for char in "Shared c"] + ref[1:])[: len(ref)]
+
+
+def differences(step: str, ref: Screen, got: Screen, target: str = "") -> list[str]:
     out = []
     if len(ref.cells) != len(got.cells):
         out.append(f"step {step}: {len(ref.cells)} rows in the reference, {len(got.cells)} in the target")
     for n, (a, b) in enumerate(zip(ref.cells, got.cells, strict=False)):
-        if a != b:
+        if a != b and b != accepted_row(step, target, a):
             col = next((i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), min(len(a), len(b)))
             out.append(f"step {step}: row {n}, first at column {col}: {a[col : col + 1]} != {b[col : col + 1]}")
             out.append(f"  reference |{ref.lines[n]}|")
@@ -512,10 +522,10 @@ def compare(name: str, server: str, target_name: str) -> list[str]:
         except NotReached as exc:
             # the rows that differ from the reference at this step say more than the whole screen
             at = dict(ref_seen)[exc.step]
-            rows = differences(exc.step, at, exc.grid) if exc.grid else []
+            rows = differences(exc.step, at, exc.grid, target_name) if exc.grid else []
             missed = [f"step {exc.step}: state not reached", *rows] if rows else [str(exc)]
     for (step, ref_screen), (_, got_screen) in zip(ref_seen, got_seen, strict=False):
-        if found := differences(step, ref_screen, got_screen):
+        if found := differences(step, ref_screen, got_screen, target_name):
             return found + missed  # later steps only repeat what went wrong here
     return missed
 
