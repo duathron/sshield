@@ -9,7 +9,7 @@ FROM debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b4
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        openssh-server openssh-client zsh python3 procps python3-pytest python3-pytest-timeout \
+        openssh-server openssh-client zsh git python3 procps python3-pytest python3-pytest-timeout \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd
 

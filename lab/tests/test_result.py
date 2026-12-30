@@ -1,0 +1,359 @@
+"""Tests for lab/result.py (tree hash, result file, check) and the refusals of lab/full.sh.
+
+Every test works in a throw-away git repository under tmp_path; nothing here starts a lab, ssh or docker.
+"""
+
+import getpass
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import result
+
+LAB_DIR = Path(__file__).resolve().parent.parent
+RESULT_PY = LAB_DIR / "result.py"
+FULL_SH = LAB_DIR / "full.sh"
+
+GIT_ENV = {
+    "PATH": os.environ["PATH"],
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.invalid",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.invalid",
+}
+
+
+def git(repo: Path, *args: str) -> str:
+    p = subprocess.run(["git", "-C", str(repo), *args], env=GIT_ENV, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    return p.stdout
+
+
+def commit_all(repo: Path, msg: str = "c") -> None:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    (r / "lab").mkdir(parents=True)
+    git(r, "init", "-q", "-b", "main")
+    (r / "a.txt").write_text("a\n")
+    (r / "lab" / "b.txt").write_text("b\n")
+    shutil.copy(RESULT_PY, r / "lab" / "result.py")
+    shutil.copy(FULL_SH, r / "lab" / "full.sh")
+    commit_all(r)
+    return r
+
+
+def run_result(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", str(repo / "lab" / "result.py"), *args],
+        cwd=repo,
+        env=GIT_ENV,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def write_result(repo: Path, part: str, tree: str, exit_code: int = 0, rows: int = 1) -> Path:
+    d = repo / "lab" / "results"
+    d.mkdir(exist_ok=True)
+    data = {
+        "part": part,
+        "tree": tree,
+        "rows": [{"step": f"s{i}", "exit": exit_code, "log_sha256": "0" * 64} for i in range(rows)],
+    }
+    f = d / f"{part}.json"
+    f.write_text(json.dumps(data))
+    return f
+
+
+# --- tree_hash
+
+
+def test_tree_hash_is_a_sha256(repo: Path) -> None:
+    assert len(result.tree_hash(repo)) == 64
+    assert result.tree_hash(repo) == result.tree_hash(repo)
+
+
+def test_changed_file_changes_the_hash(repo: Path) -> None:
+    before = result.tree_hash(repo)
+    (repo / "a.txt").write_text("changed\n")
+    git(repo, "add", "a.txt")
+    assert result.tree_hash(repo) != before
+
+
+def test_added_file_changes_the_hash(repo: Path) -> None:
+    before = result.tree_hash(repo)
+    (repo / "new.txt").write_text("x\n")
+    git(repo, "add", "new.txt")
+    assert result.tree_hash(repo) != before
+
+
+def test_change_in_results_does_not_change_the_hash(repo: Path) -> None:
+    before = result.tree_hash(repo)
+    write_result(repo, "T0", "x")
+    git(repo, "add", "lab/results/T0.json")
+    assert result.tree_hash(repo) == before
+
+
+def test_null_control_a_sibling_directory_of_results_counts(repo: Path) -> None:
+    """Only the exact prefix `lab/results/` is left out, so `lab/results2/` must change the hash."""
+    before = result.tree_hash(repo)
+    (repo / "lab" / "results2").mkdir()
+    (repo / "lab" / "results2" / "x.json").write_text("{}")
+    git(repo, "add", "lab/results2/x.json")
+    assert result.tree_hash(repo) != before
+
+
+# --- check
+
+
+def test_check_ok(repo: Path) -> None:
+    write_result(repo, "T0", result.tree_hash(repo))
+    assert run_result(repo, "check", "T0").returncode == 0
+
+
+def test_check_wrong_hash_exits_1(repo: Path) -> None:
+    write_result(repo, "T0", "0" * 64)
+    p = run_result(repo, "check", "T0")
+    assert p.returncode == 1
+    assert "tree" in p.stderr
+
+
+def test_check_after_a_change_exits_1(repo: Path) -> None:
+    write_result(repo, "T0", result.tree_hash(repo))
+    (repo / "a.txt").write_text("later change\n")
+    git(repo, "add", "a.txt")
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+@pytest.mark.parametrize("content", ["", "not json", "[]", '{"part": "T0"}'])
+def test_check_unreadable_result_exits_1(repo: Path, content: str) -> None:
+    (repo / "lab" / "results").mkdir()
+    (repo / "lab" / "results" / "T0.json").write_text(content)
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+def test_check_missing_result_exits_1(repo: Path) -> None:
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+def test_check_red_row_exits_1(repo: Path) -> None:
+    write_result(repo, "T0", result.tree_hash(repo), exit_code=1)
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+def test_check_no_rows_exits_1(repo: Path) -> None:
+    write_result(repo, "T0", result.tree_hash(repo), rows=0)
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+def test_check_part_name_must_match(repo: Path) -> None:
+    write_result(repo, "T0", result.tree_hash(repo))
+    (repo / "lab" / "results" / "T1.json").write_text((repo / "lab" / "results" / "T0.json").read_text())
+    assert run_result(repo, "check", "T1").returncode == 1
+
+
+@pytest.mark.parametrize("part", ["../T0", "a/b", "", ".", "T 0"])
+def test_check_bad_part_name_exits_2(repo: Path, part: str) -> None:
+    assert run_result(repo, "check", part).returncode == 2
+
+
+# --- write: no user, host or path in the file
+
+
+def test_write_holds_hashes_only(repo: Path, tmp_path: Path) -> None:
+    secret = f"{getpass.getuser()} {socket.gethostname()} {Path.home()} {tmp_path}"
+    log = tmp_path / "logs" / "one.log"
+    log.parent.mkdir()
+    log.write_text(secret + "\n")
+    out = tmp_path / "out"
+    p = run_result(repo, "write", "T0", "--out", str(out), "--step", f"one:0:{log}", "--step", f"two:0:{log}")
+    assert p.returncode == 0, p.stderr
+    text = (out / "T0.json").read_text()
+    for word in (getpass.getuser(), socket.gethostname(), str(Path.home()), str(tmp_path), "logs"):
+        assert word not in text
+    data = json.loads(text)
+    assert data["part"] == "T0"
+    assert data["tree"] == result.tree_hash(repo)
+    assert [r["step"] for r in data["rows"]] == ["one", "two"]
+    assert data["rows"][0]["log_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert set(data) == {"part", "tree", "rows"}
+
+
+def test_null_control_the_privacy_test_can_fail(tmp_path: Path) -> None:
+    """The word list above must catch a path if one were written."""
+    text = json.dumps({"log": str(tmp_path / "logs" / "one.log")})
+    assert str(tmp_path) in text
+
+
+def test_write_then_check_roundtrip(repo: Path, tmp_path: Path) -> None:
+    log = tmp_path / "x.log"
+    log.write_text("hello")
+    out = repo / "lab" / "results"
+    assert run_result(repo, "write", "T0", "--out", str(out), "--step", f"a:0:{log}").returncode == 0
+    assert run_result(repo, "check", "T0").returncode == 0
+
+
+def test_write_refuses_a_missing_log(repo: Path, tmp_path: Path) -> None:
+    p = run_result(repo, "write", "T0", "--out", str(tmp_path / "o"), "--step", f"a:0:{tmp_path / 'absent'}")
+    assert p.returncode == 2
+    assert not (tmp_path / "o" / "T0.json").exists()
+
+
+# --- check-changed (what check.sh calls)
+
+
+def set_origin_main(repo: Path) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+
+def test_check_changed_without_origin_main_says_so_and_goes_on(repo: Path) -> None:
+    p = run_result(repo, "check-changed", "origin/main")
+    assert p.returncode == 0
+    assert "no origin/main" in p.stdout
+
+
+def test_check_changed_checks_a_changed_result(repo: Path) -> None:
+    set_origin_main(repo)
+    write_result(repo, "T0", "0" * 64)
+    commit_all(repo)
+    assert run_result(repo, "check-changed", "origin/main").returncode == 1
+
+
+def test_check_changed_accepts_a_good_result(repo: Path) -> None:
+    set_origin_main(repo)
+    f = write_result(repo, "T0", "0" * 64)
+    f.write_text(json.dumps(json.loads(f.read_text()) | {"tree": result.tree_hash(repo)}))
+    commit_all(repo)
+    assert run_result(repo, "check-changed", "origin/main").returncode == 0
+
+
+def test_check_changed_ignores_an_old_result(repo: Path) -> None:
+    """A stale result that is already on main must not block a later PR."""
+    write_result(repo, "T0", "0" * 64)
+    commit_all(repo)
+    set_origin_main(repo)
+    (repo / "a.txt").write_text("later\n")
+    commit_all(repo)
+    p = run_result(repo, "check-changed", "origin/main")
+    assert p.returncode == 0
+
+
+def test_check_changed_uses_the_merge_base(repo: Path) -> None:
+    """origin/main moved on after the branch point; the result file added on main is not the branch's change."""
+    git(repo, "checkout", "-q", "-b", "feature")
+    git(repo, "checkout", "-q", "main")
+    write_result(repo, "T0", "0" * 64)
+    commit_all(repo)
+    set_origin_main(repo)
+    git(repo, "checkout", "-q", "feature")
+    assert run_result(repo, "check-changed", "origin/main").returncode == 0
+
+
+def test_check_changed_sees_an_uncommitted_new_result(repo: Path) -> None:
+    set_origin_main(repo)
+    write_result(repo, "T0", "0" * 64)
+    assert run_result(repo, "check-changed", "origin/main").returncode == 1
+
+
+# --- full.sh refusals (preflight only: nothing is run)
+
+
+def full(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    e = {
+        **GIT_ENV,
+        "SHIELD_FREE_GIB": "999",
+        "SHIELD_WAIT_CPU": str(repo / "absent-wait.sh"),
+        "SHIELD_LOG_DIR": str(repo.parent / "logs"),
+    }
+    e.update(env or {})
+    return subprocess.run(
+        ["sh", str(repo / "lab" / "full.sh"), *args], cwd=repo, env=e, capture_output=True, text=True, timeout=60
+    )
+
+
+def test_full_preflight_ok_on_a_clean_tree(repo: Path) -> None:
+    p = full(repo, "--preflight", "T0")
+    assert p.returncode == 0, p.stderr
+    assert "preflight ok" in p.stdout
+
+
+def test_full_without_part_exits_2(repo: Path) -> None:
+    assert full(repo, "--preflight").returncode == 2
+
+
+@pytest.mark.parametrize("part", ["../x", "a b", "a/b"])
+def test_full_bad_part_exits_2(repo: Path, part: str) -> None:
+    assert full(repo, "--preflight", part).returncode == 2
+
+
+def test_full_refuses_low_free_space(repo: Path) -> None:
+    p = full(repo, "--preflight", "T0", env={"SHIELD_FREE_GIB": "49"})
+    assert p.returncode == 1
+    assert "free space" in p.stderr
+
+
+def test_full_accepts_exactly_the_limit(repo: Path) -> None:
+    assert full(repo, "--preflight", "T0", env={"SHIELD_FREE_GIB": "50"}).returncode == 0
+
+
+def test_full_refuses_a_modified_file(repo: Path) -> None:
+    (repo / "a.txt").write_text("changed\n")
+    p = full(repo, "--preflight", "T0")
+    assert p.returncode == 1
+    assert "uncommitted" in p.stderr
+
+
+def test_full_refuses_a_staged_file(repo: Path) -> None:
+    (repo / "new.txt").write_text("x\n")
+    git(repo, "add", "new.txt")
+    assert full(repo, "--preflight", "T0").returncode == 1
+
+
+def test_full_refuses_an_untracked_file(repo: Path) -> None:
+    (repo / "stray.bak").write_text("x\n")
+    p = full(repo, "--preflight", "T0")
+    assert p.returncode == 1
+    assert "uncommitted" in p.stderr
+
+
+def test_full_null_control_an_ignored_file_is_fine(repo: Path) -> None:
+    (repo / ".gitignore").write_text("*.bak\n")
+    commit_all(repo)
+    (repo / "stray.bak").write_text("x\n")
+    assert full(repo, "--preflight", "T0").returncode == 0
+
+
+def test_full_runs_the_wait_script_when_it_exists(repo: Path, tmp_path: Path) -> None:
+    marker = tmp_path / "waited"
+    wait = tmp_path / "wait.sh"
+    wait.write_text(f"touch {marker}\n")
+    p = full(repo, "--preflight", "T0", env={"SHIELD_WAIT_CPU": str(wait)})
+    assert p.returncode == 0, p.stderr
+    assert marker.exists()
+
+
+def test_full_goes_on_without_a_wait_script(repo: Path) -> None:
+    p = full(repo, "--preflight", "T0")
+    assert p.returncode == 0
+    assert "no wait script" in p.stdout
+
+
+def test_full_script_names_no_person_or_home_path() -> None:
+    text = FULL_SH.read_text() + RESULT_PY.read_text()
+    assert getpass.getuser() not in text
+    assert "/Users/" not in text
+    assert "/home/" not in text

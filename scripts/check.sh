@@ -1,6 +1,6 @@
 #!/bin/sh
 # The check list. CI and humans run only this script.
-# Order: Rust (fmt, clippy, test, deny), then Python (format, lint, pytest, count).
+# Order: Rust (fmt, clippy, test, deny), then Python (format, lint, pytest, count), then changed lab results.
 # Pytest runs under a per-test timeout (pyproject.toml: timeout = 30). Never raise it to 0.
 # After pytest the junit file must show tests that really ran: a test module that ends the
 # process with exit code 0 (os._exit(0)) makes pytest return 0 with zero tests, and writes no junit.
@@ -60,5 +60,8 @@ step format uv run ruff format --check $pydirs
 step lint uv run ruff check $pydirs
 step pytest uv run pytest --junitxml="$junit"
 step count python3 -I -c "$COUNT_PY" "$junit"
+# A result file in lab/results/ that this change adds or edits (against the merge base with origin/main) must match
+# the tree. Results already on main never block. Without origin/main it says so and goes on.
+step results python3 -I lab/result.py check-changed origin/main
 
 echo "check.sh: OK"

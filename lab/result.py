@@ -1,0 +1,142 @@
+"""The recorded result of a full local lab run.
+
+    python3 -I lab/result.py write PART --out DIR --step NAME:EXIT:LOGFILE [--step ...]
+    python3 -I lab/result.py check PART
+    python3 -I lab/result.py check-changed REF
+
+`write` records the tree hash and, per step, the exit code and the SHA-256 of its log. Nothing else goes into the file:
+no user name, host name or path. `check` exits 1 unless the file matches the current tree and every step exited 0.
+`check-changed` (used by scripts/check.sh) checks each result file that differs from the merge base with REF;
+a result already on the base branch never blocks a later change. Python 3.12+, standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+RESULTS = "lab/results"
+PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-C", str(repo), *args], capture_output=True, timeout=60, check=False
+    )
+
+
+def tree_hash(repo: Path) -> str:
+    """SHA-256 over `git ls-files -s` without the entries under lab/results/."""
+    p = _git(repo, "ls-files", "-s", "-z")
+    if p.returncode != 0:
+        raise RuntimeError(f"git ls-files failed: {p.stderr.decode(errors='replace').strip()}")
+    entries = [e for e in p.stdout.split(b"\0") if e and not e.split(b"\t", 1)[-1].startswith(f"{RESULTS}/".encode())]
+    return hashlib.sha256(b"\n".join(entries)).hexdigest()
+
+
+def _bad(msg: str) -> int:
+    print(f"result.py: {msg}", file=sys.stderr)
+    return 1
+
+
+def check(repo: Path, part: str, results_dir: Path | None = None) -> int:
+    """0 if the result file of `part` matches the tree and every step is green, else 1."""
+    f = (results_dir or repo / RESULTS) / f"{part}.json"
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _bad(f"{part}: result file unreadable: {exc}")
+    if not isinstance(data, dict) or data.get("part") != part:
+        return _bad(f"{part}: result file is not a result of this part")
+    rows = data.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return _bad(f"{part}: no rows")
+    if any(not isinstance(r, dict) or r.get("exit") != 0 or type(r.get("exit")) is not int for r in rows):
+        return _bad(f"{part}: a step did not exit 0")
+    want = tree_hash(repo)
+    if data.get("tree") != want:
+        return _bad(f"{part}: tree does not match (recorded {data.get('tree')}, current {want}); run lab/full.sh again")
+    print(f"result.py: {part} ok ({len(rows)} steps, tree {want[:12]})")
+    return 0
+
+
+def check_changed(repo: Path, ref: str) -> int:
+    if _git(repo, "rev-parse", "--verify", "-q", ref).returncode != 0:
+        print(f"result.py: no {ref} here (fresh clone without remote?), result check skipped")
+        return 0
+    mb = _git(repo, "merge-base", ref, "HEAD")
+    if mb.returncode != 0:
+        return _bad(f"no merge base with {ref}")
+    base = mb.stdout.decode().strip()
+    changed = set(_git(repo, "diff", "--name-only", "-z", base, "--", RESULTS).stdout.split(b"\0"))
+    changed |= set(_git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", RESULTS).stdout.split(b"\0"))
+    code = 0
+    for raw in sorted(c for c in changed if c):
+        path = raw.decode()
+        name = Path(path).name
+        if path != f"{RESULTS}/{name}" or not name.endswith(".json") or not (repo / path).is_file():
+            continue  # a deleted file or something that is not a result file
+        part = name.removesuffix(".json")
+        if not PART.match(part):
+            code = max(code, _bad(f"{path}: not a valid part name"))
+            continue
+        code = max(code, check(repo, part))
+    return code
+
+
+def write(repo: Path, part: str, out: Path, steps: list[str]) -> int:
+    rows = []
+    for spec in steps:
+        name, sep, rest = spec.partition(":")
+        code_s, sep2, log = rest.partition(":")
+        if not (sep and sep2 and PART.match(name) and code_s.isdigit() and log):
+            print(f"result.py: bad --step {name!r}, want NAME:EXIT:LOGFILE", file=sys.stderr)
+            return 2
+        try:
+            digest = hashlib.sha256(Path(log).read_bytes()).hexdigest()
+        except OSError as exc:
+            print(f"result.py: log of step {name} unreadable: {exc.strerror}", file=sys.stderr)
+            return 2
+        rows.append({"step": name, "exit": int(code_s), "log_sha256": digest})
+    if not rows:
+        print("result.py: no steps", file=sys.stderr)
+        return 2
+    data = {"part": part, "tree": tree_hash(repo), "rows": rows}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{part}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="result.py")
+    ap.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("part")
+    c.add_argument("--results-dir", help="test and proof runs only")
+    cc = sub.add_parser("check-changed")
+    cc.add_argument("ref")
+    w = sub.add_parser("write")
+    w.add_argument("part")
+    w.add_argument("--out", required=True)
+    w.add_argument("--step", action="append", default=[])
+    args = ap.parse_args(argv)
+    repo = Path(args.repo)
+    if args.cmd == "check-changed":
+        return check_changed(repo, args.ref)
+    if not PART.match(args.part):
+        print(f"result.py: bad part name {args.part!r}", file=sys.stderr)
+        return 2
+    if args.cmd == "check":
+        return check(repo, args.part, Path(args.results_dir) if args.results_dir else None)
+    return write(repo, args.part, Path(args.out), args.step)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

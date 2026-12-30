@@ -79,7 +79,11 @@ def test_check_script_runs_the_count_step_after_pytest() -> None:
 
 def test_check_script_step_order() -> None:
     steps = re.findall(r"^step (\S+) ", SCRIPT, re.MULTILINE)
-    assert steps == ["fmt", "clippy", "cargo-test", "deny", "sync", "format", "lint", "pytest", "count"]
+    assert steps == ["fmt", "clippy", "cargo-test", "deny", "sync", "format", "lint", "pytest", "count", "results"]
+
+
+def test_check_script_checks_changed_result_files_against_origin_main() -> None:
+    assert "step results python3 -I lab/result.py check-changed origin/main" in SCRIPT
 
 
 def test_missing_cargo_deny_is_an_error_with_install_hint() -> None:
