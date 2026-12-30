@@ -148,11 +148,11 @@ def _verdict(ok: bool, t: Terminal, why: str) -> tuple[bool, str]:
     """(ok, detail): on red the reason plus the last DETAIL_CHARS characters of the terminal text."""
     if ok:
         return True, ""
-    return False, f"{why}; terminal: {t.text()[-DETAIL_CHARS:]!r}"
+    return False, f"{why}; terminal: {t.tail(DETAIL_CHARS)!r}"
 
 
 def _local(lab: Lab) -> Terminal:
-    return Terminal(lab.dir)
+    return Terminal(lab.dir, masks=((lab.passphrase, "PASSPHRASE"), (str(lab.dir), "LAB")))
 
 
 def _login(target: Target, lab: Lab, config: Path) -> Terminal:

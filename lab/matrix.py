@@ -101,7 +101,7 @@ def _finish(job: Job, run_timeout: float) -> None:
     if job.timed_out:
         job.problem = f"TIMEOUT after {run_timeout:g} s, run ended"
         return
-    tail = scrub(job.out_path.read_text(errors="replace")[-400:]).strip().replace("\n", " | ")
+    tail = scrub(job.out_path.read_text(errors="replace"))[-400:].strip().replace("\n", " | ")
     if job.code not in (0, 1):
         job.problem = f"run.py exit {job.code}: {tail}"
         return

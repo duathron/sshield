@@ -116,7 +116,8 @@ def _split_incomplete(data: bytes) -> tuple[bytes, bytes]:
 class Terminal:
     """`zsh -f -i` in a PTY, HOME = the lab directory, prompt `ZP$ `."""
 
-    def __init__(self, home: Path, rows: int = 24, cols: int = 200) -> None:
+    def __init__(self, home: Path, rows: int = 24, cols: int = 200, masks: tuple[tuple[str, str], ...] = ()) -> None:
+        self._masks = masks  # (secret, word) pairs for `tail()`
         self._text = ""
         self._seen = ""
         self._carry = b""
@@ -176,6 +177,15 @@ class Terminal:
     def text(self) -> str:
         """Output since the last `send`, without control sequences."""
         return self._text
+
+    def tail(self, n: int) -> str:
+        """The last `n` characters of `text()`, with the masked secrets replaced first: a cut first could leave half of
+        a secret that no replacement finds."""
+        text = self._text
+        for secret, word in self._masks:
+            if secret:
+                text = text.replace(secret, word)
+        return text[-n:]
 
     def seen(self) -> str:
         """The last 64 KiB of cleaned output over all sends (to check that a secret never showed up)."""

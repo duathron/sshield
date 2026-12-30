@@ -113,3 +113,38 @@ def test_each_settle_is_needed(tmp_path, monkeypatch, which):
     results = _run_login_group(tmp_path)
     failed = "ctrl-z at passphrase" if which == "t" else "ctrl-c at passphrase leaves loop"
     assert not results[failed][0], results
+
+
+# --- a secret that sits on the cut of a detail text (H4)
+
+HIDDEN_TEXT = "s3cretpassphrase1234"
+
+
+def _terminal_with_text(tmp_path: Path, text: str):
+    lab = Lab(tmp_path, tmp_path / "config", tmp_path / "config.locked", HIDDEN_TEXT, "lab")
+    t = cases._local(lab)
+    t._text = text
+    return t
+
+
+@pytest.mark.parametrize("pad", range(1, 20, 6))
+def test_a_passphrase_on_the_cut_of_the_detail_leaves_no_part_of_itself(tmp_path, pad):
+    # the window of the last DETAIL_CHARS characters starts `pad` characters inside the passphrase
+    after = cases.DETAIL_CHARS - (len(HIDDEN_TEXT) - pad)
+    t = _terminal_with_text(tmp_path, "A" * 5 + HIDDEN_TEXT + "B" * after)
+    try:
+        detail = cases._verdict(False, t, "why")[1]
+    finally:
+        t.close()
+    assert HIDDEN_TEXT[pad:] not in detail, detail
+    assert HIDDEN_TEXT[-4:] not in detail, detail
+
+
+def test_null_control_the_passphrase_inside_the_window_is_replaced(tmp_path):
+    t = _terminal_with_text(tmp_path, "A" * 5 + HIDDEN_TEXT + "B" * 10)
+    try:
+        detail = cases._verdict(False, t, "why")[1]
+    finally:
+        t.close()
+    assert HIDDEN_TEXT not in detail
+    assert "PASSPHRASE" in detail

@@ -435,3 +435,18 @@ def test_sigint_to_the_matrix_lets_every_worker_finish_a_slow_cleanup(tmp_path, 
     assert up, "null control: workers were up when the matrix was interrupted"
     for name in up:
         assert (tmp_path / name).read_text() == "cleaned", (name, out)
+
+
+def test_the_tail_of_a_run_is_scrubbed_before_it_is_cut(tmp_path):
+    home = str(Path.home())
+    for pad in [p for p in (3, 7, 11) if p < len(home) - 1] or [
+        1
+    ]:  # the window of the last 400 characters starts `pad` characters inside the home path
+        out = tmp_path / f"out{pad}"
+        out.write_text("A" * 5 + home + "B" * (400 - (len(home) - pad)))
+        job = matrix.Job(
+            "none", (), [], proc=type("P", (), {"returncode": 2})(), out_path=out, json_path=tmp_path / "j"
+        )
+        matrix._finish(job, 1.0)
+        assert home[pad:] not in job.problem, job.problem
+        assert home[-6:] not in job.problem, job.problem
