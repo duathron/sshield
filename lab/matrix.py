@@ -6,6 +6,8 @@ Runs `run.py` against the target `fault:none` (all four groups) and against each
 only with the groups its table row needs, at most 4 runs at once, each under a time limit. Per fault it shows the
 required cases that are red, the required cases that are NOT red (an error), and the additional red cases.
 A case that is red only because of "not run: needs ..." does not count as red.
+For an unexpected result (`none` not all ok, a required case not red) it also prints the detail text of the cases
+involved, and the JSON file holds the same in `details`.
 
 Exit 0: `none` passes 19 of 19, every fault turns at least its row red, every case is in the table.
 Exit 1: one of those is not true. Exit 2: a run failed as a driver (exit 2, time limit, no result file), or interrupt.
@@ -28,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from cases import CASES, FAULTS
-from run import end_worker, exited, scrub
+from run import end_worker, exited, json_path_problem, scrub, write_json
 
 MAX_JOBS = 4
 # A fault can leave the remote shell busy (a `sleep` that ctrl-c did not kill), and then every later case of the group
@@ -128,6 +130,17 @@ def _evaluate(job: Job) -> tuple[list[str], list[str], list[str], str]:
     return hit, missed, extra, ("a required case is not red" if missed else "")
 
 
+def _unexpected(job: Job, missed: list[str], extra: list[str], failure: str) -> list[dict[str, Any]]:
+    """The rows that explain a failed job: for `none` every red case; for a fault the required cases that are not red
+    (their own detail, e.g. a "not run: needs ..." text) and the additionally red cases, which are the likely cause."""
+    if not failure:
+        return []
+    if job.name == "none":
+        return [r for r in job.rows if not r["ok"]]
+    by_case = {r["case"]: r for r in job.rows}
+    return [by_case[c] for c in (*missed, *extra) if c in by_case]
+
+
 def _list(names: list[str]) -> str:
     return ", ".join(names) if names else "-"
 
@@ -188,6 +201,7 @@ def _report(all_jobs: list[Job], kind: str, json_file: str | None) -> int:
     data = []
     for job in all_jobs:
         hit, missed, extra, failure = _evaluate(job) if not job.problem else ([], [], [], "")
+        details = _unexpected(job, missed, extra, failure)
         if job.problem:
             problems.append(f"{job.name}: {job.problem}")
             lines.append(f"{job.name:<16} {job.code!s:<5} ERROR {job.problem.split(':')[0]}")
@@ -201,7 +215,18 @@ def _report(all_jobs: list[Job], kind: str, json_file: str | None) -> int:
                 ("additionally red:", extra),
             ):
                 lines.append(f"  {label:<23}{_list(value)}")
-        data.append({"name": job.name, "required": list(job.required), "red": hit + extra, "exit": job.code})
+            for row in details:
+                text = row["detail"] or ("(green, no detail)" if row["ok"] else "(red, no detail)")
+                lines.append(f"  detail {row['case']}: {text}")
+        data.append(
+            {
+                "name": job.name,
+                "required": list(job.required),
+                "red": hit + extra,
+                "exit": job.code,
+                "details": [{"case": r["case"], "ok": r["ok"], "detail": r["detail"]} for r in details],
+            }
+        )
     code = 2 if problems else 1 if failures else 0
     lines += [f"PROBLEM {p}" for p in problems + failures]
     lines.append(
@@ -209,7 +234,10 @@ def _report(all_jobs: list[Job], kind: str, json_file: str | None) -> int:
     )
     print(scrub("\n".join(lines)))
     if json_file:
-        Path(json_file).write_text(scrub(json.dumps({"server": kind, "faults": data, "exit": code}, indent=2)) + "\n")
+        text = scrub(json.dumps({"server": kind, "faults": data, "exit": code}, indent=2)) + "\n"
+        if why := write_json(json_file, text):
+            print(f"matrix.py: --json could not be written: {why}", file=sys.stderr)
+            return 2
     return code
 
 
@@ -222,6 +250,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--group-timeout", type=float, default=GROUP_TIMEOUT, help="passed to run.py")  # see the note above
     ap.add_argument("--run-script", default=str(Path(__file__).with_name("run.py")), help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.json_file and (why := json_path_problem(args.json_file)):
+        print(f"matrix.py: --json {why}", file=sys.stderr)
+        return 2
     problems = table_problems(FAULTS)
     if problems:
         print("\n".join(f"PROBLEM {p}" for p in problems))

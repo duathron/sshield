@@ -49,6 +49,28 @@ def scrub(text: str, replace: tuple[tuple[str, str], ...] = ()) -> str:
     return text.replace(user, "USER") if user else text
 
 
+def json_path_problem(path: str) -> str | None:
+    """Why `path` cannot be written as the result file, or None. Looked at before a run, so a run is not wasted."""
+    target = Path(path)
+    if target.is_dir():
+        return f"{path}: is a directory"
+    if target.exists():
+        return None if os.access(target, os.W_OK) else f"{path}: not writable"
+    parent = target.parent
+    if not parent.is_dir():
+        return f"{path}: the directory {parent} does not exist"
+    return None if os.access(parent, os.W_OK | os.X_OK) else f"{path}: the directory {parent} is not writable"
+
+
+def write_json(path: str, text: str) -> str | None:
+    """Write the result file; the reason as text if that fails."""
+    try:
+        Path(path).write_text(text)
+    except OSError as exc:
+        return f"{path}: {exc.strerror}"
+    return None
+
+
 # --- worker: one group, one lab
 
 
@@ -226,6 +248,9 @@ def main(argv: list[str]) -> int:
     except ValueError as exc:
         print(f"run.py: {exc}", file=sys.stderr)
         return 2
+    if args.json_file and (why := json_path_problem(args.json_file)):
+        print(f"run.py: --json {why}", file=sys.stderr)
+        return 2
 
     wanted = [g for g in CASES if g in args.group] if args.group else list(CASES)  # table order, each once
     groups: list[_Group] = []
@@ -270,7 +295,9 @@ def main(argv: list[str]) -> int:
     print(scrub("\n".join(lines)))
     if args.json_file:
         data = {"server": args.server, "target": args.target, "cases": rows, "exit": code}
-        Path(args.json_file).write_text(scrub(json.dumps(data, indent=2)) + "\n")
+        if why := write_json(args.json_file, scrub(json.dumps(data, indent=2)) + "\n"):
+            print(f"run.py: --json could not be written: {why}", file=sys.stderr)
+            return 2
     return code
 
 

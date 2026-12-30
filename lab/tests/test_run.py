@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 from helpers import alive, lab_processes, sshd_pids, wait_for
 
 LAB_DIR = Path(__file__).resolve().parent.parent
@@ -199,3 +200,54 @@ def test_session_run_leaves_the_history_files_alone(tmp_path):
     out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 0, out
     assert history_state() == before, "a history file changed during the run: find which program wrote it"
+
+
+# --- the --json path is looked at before the run
+
+
+def test_unwritable_json_path_is_exit_2_before_any_worker_starts(tmp_path):
+    """`hold` would log in and then hang for 10 minutes: a run that starts cannot end in 25 s."""
+    marker = tmp_path / "marker"
+    code, out = stub("hold", "--json", str(tmp_path / "no-such-dir" / "r.json"), SHIELD_STUB_MARKER=str(marker))
+    assert code == 2, out
+    assert "--json" in out and "no-such-dir" in out
+    assert not marker.exists()
+    assert "Traceback" not in out
+
+
+def test_json_path_that_is_a_directory_is_exit_2(tmp_path):
+    code, out = stub("green", "--json", str(tmp_path))
+    assert code == 2, out
+    assert "is a directory" in out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write everywhere")
+def test_json_in_a_read_only_directory_is_exit_2(tmp_path):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        code, out = stub("green", "--json", str(ro / "r.json"))
+    finally:
+        ro.chmod(0o700)
+    assert code == 2, out
+    assert "not writable" in out
+
+
+def test_json_write_that_fails_after_the_run_is_exit_2_not_a_traceback(tmp_path, monkeypatch):
+    """The check before the run is not the last word: the file is written last and can still fail."""
+    import run
+
+    monkeypatch.setattr(run.Path, "write_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError(28, "No space")))
+    assert run.write_json(str(tmp_path / "r.json"), "x") is not None
+    assert "No space" in run.write_json(str(tmp_path / "r.json"), "x")
+
+
+def test_null_control_a_json_path_in_a_writable_directory_is_fine(tmp_path):
+    import run
+
+    assert run.json_path_problem(str(tmp_path / "r.json")) is None
+    (tmp_path / "there.json").write_text("{}")
+    assert run.json_path_problem(str(tmp_path / "there.json")) is None
+    assert run.write_json(str(tmp_path / "r.json"), "x") is None
+    assert (tmp_path / "r.json").read_text() == "x"

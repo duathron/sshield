@@ -138,7 +138,7 @@ def test_matrix_is_green_when_every_fault_turns_its_row_red(tmp_path):
     by_name = {f["name"]: f for f in data["faults"]}
     assert set(by_name) == {"none", *cases.FAULTS}
     for entry in data["faults"]:
-        assert set(entry) == {"name", "required", "red", "exit"}
+        assert set(entry) == {"name", "required", "red", "exit", "details"}
     assert by_name["none"]["red"] == [] and by_name["none"]["exit"] == 0
     for name, row in cases.FAULTS.items():
         assert sorted(by_name[name]["required"]) == sorted(row)
@@ -341,3 +341,66 @@ def test_ctrl_c_at_passphrase_is_red_when_the_target_dies_at_once(tmp_path):
     row = rows["ctrl-c at passphrase leaves loop"]
     assert not row["ok"], row
     assert "passphrase" in row["detail"], row
+
+
+# --- the --json path is looked at before the runs
+
+
+def test_unwritable_json_path_is_exit_2_before_any_run_starts(tmp_path):
+    log = tmp_path / "log"
+    code, out = run_matrix("--json", str(tmp_path / "no-such-dir" / "m.json"), log=log, timeout=20)
+    assert code == 2, out
+    assert "--json" in out and "no-such-dir" in out
+    assert not log.exists(), "a stub run was started"
+    assert "Traceback" not in out
+
+
+def test_json_path_that_is_a_directory_is_exit_2_for_the_matrix(tmp_path):
+    code, out = run_matrix("--json", str(tmp_path), timeout=20)
+    assert code == 2, out
+    assert "is a directory" in out
+
+
+# --- an unexpected result says why
+
+
+def detail_lines(out: str) -> list[str]:
+    return [ln.strip() for ln in out.splitlines() if ln.strip().startswith("detail ")]
+
+
+def test_a_required_case_that_is_not_red_prints_its_own_detail_and_the_json_has_it(tmp_path):
+    out_file = tmp_path / "m.json"
+    code, out = run_matrix("--json", str(out_file), arg="needs:no-winsize")
+    assert code == 1, out
+    shown = detail_lines(block(out, "no-winsize") + "\n" + out)
+    assert any(ln.startswith("detail resize:") and "not run: needs 'x', which is not ok" in ln for ln in shown), out
+    entry = {f["name"]: f for f in json.loads(out_file.read_text())["faults"]}["no-winsize"]
+    assert {"case": "resize", "ok": False, "detail": "not run: needs 'x', which is not ok"} in entry["details"]
+
+
+def test_a_required_case_that_stayed_green_is_named_as_green_with_its_empty_detail(tmp_path):
+    out_file = tmp_path / "m.json"
+    code, out = run_matrix("--json", str(out_file), arg="weak:drop-amp")
+    assert code == 1, out
+    assert any(ln.startswith("detail remote background:") and "green" in ln for ln in detail_lines(out)), out
+    entry = {f["name"]: f for f in json.loads(out_file.read_text())["faults"]}["drop-amp"]
+    assert [d["case"] for d in entry["details"]] == ["remote background"]
+    assert entry["details"][0]["ok"] is True
+
+
+def test_none_that_is_not_all_ok_prints_the_detail_of_every_red_case(tmp_path):
+    out_file = tmp_path / "m.json"
+    code, out = run_matrix("--json", str(out_file), arg="extra:none")
+    assert code == 1, out
+    shown = detail_lines(out)
+    assert len(shown) == 4 and all(ln.endswith("extra red") for ln in shown), shown
+    entry = {f["name"]: f for f in json.loads(out_file.read_text())["faults"]}["none"]
+    assert len(entry["details"]) == 4 and all(d["detail"] == "extra red" and not d["ok"] for d in entry["details"])
+
+
+def test_null_control_a_matrix_that_is_as_expected_prints_no_detail_lines_and_has_empty_details(tmp_path):
+    out_file = tmp_path / "m.json"
+    code, out = run_matrix("--json", str(out_file))
+    assert code == 0, out
+    assert detail_lines(out) == []
+    assert all(f["details"] == [] for f in json.loads(out_file.read_text())["faults"])
