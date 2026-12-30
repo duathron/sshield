@@ -2,8 +2,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The first executable file called `ssh` in an absolute directory of PATH that is not this program itself (same device
 /// and inode: a link `ssh` that leads to `shld` would otherwise start itself again for ever). The error is the text
@@ -44,6 +46,35 @@ pub fn configuration(ssh: &Path, ssh_args: &[OsString], host: &OsStr) -> Option<
         .output()
         .ok()?;
     output.status.success().then_some(output.stdout)
+}
+
+/// `ssh -S <socket> -O <request>` against a shared connection, with a time limit. No configuration file is read (nothing
+/// of the user's, a `Match exec` for one, runs again), nothing reaches the terminal, and a process group of its own keeps
+/// Ctrl-C and Ctrl-Z of the terminal away from it. True when `ssh` ended with status 0 in time.
+pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration) -> bool {
+    let spawned = Command::new(ssh)
+        .args(["-F", "/dev/null", "-S"])
+        .arg(socket)
+        .args(["-O", request, "--", "shld"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@
 //! process sends to it can never hit a stranger.
 
 mod escape;
-mod sys;
+pub(crate) mod sys;
 
 use std::ffi::CString;
 use std::io;

@@ -1,0 +1,320 @@
+//! The directory that holds the socket of the shared connection: `/tmp/sshield-<uid>-<8 hex>`, mode 0700, with a file
+//! `lock` that the running tool holds with `flock`. It is removed at the end, and what a tool that was killed left behind
+//! is removed by a later start.
+
+use std::ffi::CStr;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::pty::sys;
+use crate::ssh;
+
+/// The two names the tool makes in its directory.
+const LOCK: &CStr = c"lock";
+const SOCKET: &CStr = c"s";
+/// Younger directories are never touched: another instance may be about to take its lock.
+const LEFTOVER_AGE: Duration = Duration::from_secs(600);
+/// How long a connection that is left over may take to end.
+const EXIT_LIMIT: Duration = Duration::from_secs(2);
+
+pub struct RuntimeDir {
+    path: PathBuf,
+    socket: PathBuf,
+    dir: File,
+    /// Holds the `flock` as long as this value lives. Close-on-exec (the standard library opens every file so), so no
+    /// child keeps it, the background `ssh` above all.
+    _lock: File,
+}
+
+impl RuntimeDir {
+    /// Remove what earlier runs left behind, then make the directory of this run.
+    pub fn create() -> io::Result<RuntimeDir> {
+        RuntimeDir::create_in(Path::new("/tmp"), ssh::find().ok().as_deref())
+    }
+
+    fn create_in(base: &Path, ssh: Option<&Path>) -> io::Result<RuntimeDir> {
+        let uid = sys::geteuid();
+        remove_leftovers(base, uid, ssh);
+        let mut random = File::open("/dev/urandom")?;
+        let mut tries = 0;
+        let path = loop {
+            let mut bytes = [0u8; 4];
+            random.read_exact(&mut bytes)?;
+            let path = base.join(format!("sshield-{uid}-{:08x}", u32::from_ne_bytes(bytes)));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        match lock_new_directory(&path) {
+            Ok((dir, lock)) => Ok(RuntimeDir {
+                socket: path.join("s"),
+                path,
+                dir,
+                _lock: lock,
+            }),
+            Err(e) => {
+                let _ = fs::remove_file(path.join("lock"));
+                let _ = fs::remove_dir(&path);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        remove(&self.path, &self.dir);
+    }
+}
+
+fn lock_new_directory(path: &Path) -> io::Result<(File, File)> {
+    // The mode given to `mkdir` is cut by the umask of the user.
+    fs::set_permissions(path, Permissions::from_mode(0o700))?;
+    let dir = open_directory(path)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path.join("lock"))?;
+    lock.try_lock()?;
+    Ok((dir, lock))
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Exactly `sshield-<uid>-<8 hex digits>`, as this tool writes it.
+fn is_runtime_name(name: &str, uid: u32) -> bool {
+    name.strip_prefix(&format!("sshield-{uid}-"))
+        .is_some_and(|hex| {
+            hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Delete the directory and the two files the tool makes in it. Anything else inside means that all of it stays.
+fn remove(path: &Path, dir: &File) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries {
+        let known = entry.is_ok_and(|e| {
+            let name = e.file_name();
+            [LOCK, SOCKET]
+                .iter()
+                .any(|k| name.as_encoded_bytes() == k.to_bytes())
+        });
+        if !known {
+            return;
+        }
+    }
+    // The lock last: what cannot be removed now is still recognised as a leftover by a later start.
+    for name in [SOCKET, LOCK] {
+        match sys::unlink_at(dir.as_raw_fd(), name) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return,
+            _ => {}
+        }
+    }
+    // Removes only an empty directory, and does not follow a symbolic link.
+    let _ = fs::remove_dir(path);
+}
+
+/// What runs that were killed left behind. No error here stops the start.
+fn remove_leftovers(base: &Path, uid: u32, ssh: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| is_runtime_name(n, uid))
+        {
+            let _ = remove_leftover(&entry.path(), uid, ssh);
+        }
+    }
+}
+
+fn remove_leftover(path: &Path, uid: u32, ssh: Option<&Path>) -> io::Result<()> {
+    let found = fs::symlink_metadata(path)?;
+    if !found.is_dir() || found.uid() != uid {
+        return Ok(());
+    }
+    let dir = open_directory(path)?;
+    let opened = dir.metadata()?;
+    let old = opened
+        .modified()?
+        .elapsed()
+        .is_ok_and(|age| age > LEFTOVER_AGE);
+    if opened.uid() != uid || !old {
+        return Ok(());
+    }
+    let lock = File::from(open_entry(&dir, LOCK)?);
+    if !lock.metadata()?.is_file() || lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let socket = path.join("s");
+    let is_socket = fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket());
+    let only_known = fs::read_dir(path)?
+        .all(|e| e.is_ok_and(|e| e.file_name() == "lock" || e.file_name() == "s"));
+    if let (true, true, Some(ssh)) = (is_socket, only_known, ssh) {
+        ssh::control(ssh, &socket, "exit", EXIT_LIMIT);
+    }
+    remove(path, &dir);
+    Ok(())
+}
+
+fn open_entry(dir: &File, name: &CStr) -> io::Result<OwnedFd> {
+    sys::open_at(dir.as_raw_fd(), name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    /// A directory of our own in place of `/tmp`, removed at the end: the clean-up under test never sees the real one.
+    struct Base(PathBuf);
+
+    impl Base {
+        fn new() -> Base {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::SeqCst);
+            let path = PathBuf::from(format!("/tmp/shl-rt-{}-{n}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Base(path)
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        }
+
+        /// A leftover as a killed tool leaves it: `lock` and the socket, both old.
+        fn leftover(&self, name: &str) -> PathBuf {
+            let dir = self.dir(name);
+            File::create(dir.join("lock")).unwrap();
+            drop(UnixListener::bind(dir.join("s")).unwrap());
+            age(&dir.join("lock"), 700);
+            age(&dir, 700);
+            dir
+        }
+
+        fn run(&self) -> RuntimeDir {
+            RuntimeDir::create_in(&self.0, None).unwrap()
+        }
+    }
+
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn age(path: &Path, seconds: u64) {
+        let then = SystemTime::now() - Duration::from_secs(seconds);
+        File::open(path).unwrap().set_modified(then).unwrap();
+    }
+
+    fn name(hex: &str) -> String {
+        format!("sshield-{}-{hex}", crate::pty::sys::geteuid())
+    }
+
+    #[test]
+    fn a_new_directory_is_private_locked_and_gone_at_the_end() {
+        let base = Base::new();
+        let made = base.run();
+        let dir = made.socket().parent().unwrap().to_path_buf();
+        assert_eq!(made.socket().file_name().unwrap(), "s");
+        let file_name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(
+            is_runtime_name(&file_name, crate::pty::sys::geteuid()),
+            "{file_name}"
+        );
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let lock = File::open(dir.join("lock")).unwrap();
+        assert!(lock.try_lock().is_err(), "the lock must be held");
+        assert!("/tmp/".len() + file_name.len() + "/s".len() <= 86);
+        drop(made);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_old_leftover_with_a_free_lock_goes() {
+        let base = Base::new();
+        let old = base.leftover(&name("0000000a"));
+        let _made = base.run();
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn everything_else_stays() {
+        let base = Base::new();
+        let held = base.leftover(&name("00000001"));
+        let holder = File::open(held.join("lock")).unwrap();
+        holder.try_lock().unwrap();
+        let young_dir = base.leftover(&name("00000003"));
+        age(&young_dir, 500);
+        let no_lock = base.dir(&name("00000004"));
+        age(&no_lock, 700);
+        let unknown = base.leftover(&name("00000005"));
+        File::create(unknown.join("notes")).unwrap();
+        age(&unknown, 700);
+        let other_names = [
+            name("0000006"),
+            name("000000007"),
+            name("0000000A"),
+            name("0000000g"),
+            format!("{}.bak", name("00000008")),
+            format!("sshield-{}-00000009", crate::pty::sys::geteuid() + 1),
+        ]
+        .map(|n| base.leftover(&n));
+        let target = base.leftover("elsewhere");
+        let link = base.0.join(name("0000000b"));
+        symlink(&target, &link).unwrap();
+        let lock_link = base.dir(&name("0000000c"));
+        symlink(target.join("lock"), lock_link.join("lock")).unwrap();
+        age(&lock_link, 700);
+        let _made = base.run();
+        let mut kept = vec![held, young_dir, unknown.clone(), target, lock_link];
+        kept.extend(other_names);
+        for dir in kept {
+            assert!(dir.join("lock").exists(), "{}", dir.display());
+        }
+        for file in ["s", "notes"] {
+            assert!(unknown.join(file).exists(), "{file}");
+        }
+        assert!(no_lock.exists());
+        assert!(link.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn an_own_directory_with_an_unknown_file_stays() {
+        let base = Base::new();
+        let made = base.run();
+        let dir = made.socket().parent().unwrap().to_path_buf();
+        File::create(dir.join("notes")).unwrap();
+        drop(made);
+        assert!(dir.join("notes").exists() && dir.join("lock").exists());
+    }
+}

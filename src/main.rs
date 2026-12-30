@@ -1,5 +1,7 @@
 mod args;
 mod pty;
+#[allow(dead_code)] // wired up with the login
+mod runtime_dir;
 mod ssh;
 
 use std::ffi::{CString, OsString};

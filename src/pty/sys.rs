@@ -7,7 +7,7 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("shld supports Linux and macOS only");
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::mem::zeroed;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -434,6 +434,28 @@ pub fn decode(status: c_int) -> Ended {
     } else {
         Ended::Exit(libc::WEXITSTATUS(status))
     }
+}
+
+// --- files of the runtime directory
+
+/// The user whose files this process makes.
+pub fn geteuid() -> u32 {
+    // SAFETY: no precondition.
+    unsafe { libc::geteuid() }
+}
+
+/// Open the entry `name` of the open directory `dir` for reading. A symbolic link is refused, and a pipe does not hold
+/// the call up.
+pub fn open_at(dir: Fd, name: &CStr) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `name` is a NUL-terminated string.
+    check(unsafe { libc::openat(dir, name.as_ptr(), flags) }).map(owned)
+}
+
+/// Remove the entry `name` (not a directory) of the open directory `dir`.
+pub fn unlink_at(dir: Fd, name: &CStr) -> io::Result<()> {
+    // SAFETY: `name` is a NUL-terminated string.
+    check(unsafe { libc::unlinkat(dir, name.as_ptr(), 0) }).map(|_| ())
 }
 
 // --- signals
