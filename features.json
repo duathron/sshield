@@ -1,0 +1,65 @@
+[
+  {
+    "id": "F001",
+    "title": "Walking skeleton: shld --version prints the version",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": "tests/test_smoke.py::test_version_through_entry_point"
+  },
+  {
+    "id": "F002",
+    "title": "T1: args, login, pty: a session like plain ssh, without comfort",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F003",
+    "title": "T2: bootstrap: rc, prompt, shsu, fallback, --ir",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F004",
+    "title": "T3: record: raw data, timeline, clock, notices, receipt, seal, ls, verify, note, changed-host-key notice",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F005",
+    "title": "T4: get, also with --sudo",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F006",
+    "title": "T5: facts: changes since the last visit, facts --sudo, diff, case binding",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F007",
+    "title": "T6: out, play, report, handover sheet, redaction, signature",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F008",
+    "title": "T7: log colours, host selection, clipboard confirmation",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F009",
+    "title": "T8: README, manual, Homebrew tap, .deb, first release",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  }
+]

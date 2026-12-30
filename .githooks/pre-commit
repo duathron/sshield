@@ -1,0 +1,6 @@
+#!/bin/sh
+# Fast gate before a commit: ruff format --check + ruff check. Fails closed if ruff is unavailable.
+# CI runs the full scripts/check.sh. Enable: git config core.hooksPath .githooks (kit-init.sh does this)
+# Runs from the top of the work tree, also in a git worktree.
+top=$(git rev-parse --show-toplevel) || exit 1
+exec sh "$top/scripts/fast-check.sh" --git </dev/null

@@ -1,0 +1,14 @@
+[package]
+name = "sshield"
+version = "0.0.0"
+edition = "2024"
+description = "A guarded SSH session"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "shld"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "deny"
