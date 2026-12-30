@@ -1,11 +1,15 @@
 """The recorded result of a full local lab run.
 
-    python3 -I lab/result.py write PART --out DIR --step NAME:EXIT:LOGFILE [--step ...]
+    python3 -I lab/result.py write PART --out DIR --tree HASH --step NAME:EXIT:LOGFILE [--step ...]
     python3 -I lab/result.py check PART
     python3 -I lab/result.py check-changed REF
+    python3 -I lab/result.py tree
+    python3 -I lab/result.py steps
 
-`write` records the tree hash and, per step, the exit code and the SHA-256 of its log. Nothing else goes into the file:
-no user name, host name or path. `check` exits 1 unless the file matches the current tree and every step exited 0.
+`write` records the tree hash it is given (`full.sh` takes it before the first step) and, per step, the exit code and
+the SHA-256 of its log. Nothing else goes into the file: no user name, host name or path. `check` exits 1 unless the
+file matches the current tree, holds exactly the steps of `STEPS` once each in order, every log digest is 64 lowercase
+hex digits and every step exited 0. `tree` prints the tree hash, `steps` the step names, one per line.
 `check-changed` (used by scripts/check.sh) checks each result file that differs from the merge base with REF;
 a result already on the base branch never blocks a later change. Python 3.12+, standard library only.
 """
@@ -21,6 +25,8 @@ import sys
 from pathlib import Path
 
 RESULTS = "lab/results"
+# The one place for the step names of `full.sh`: `check` accepts exactly this list, in this order, each once.
+STEPS = ("mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix")
 PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -57,7 +63,12 @@ def check(repo: Path, part: str, results_dir: Path | None = None) -> int:
     rows = data.get("rows")
     if not isinstance(rows, list) or not rows:
         return _bad(f"{part}: no rows")
-    if any(not isinstance(r, dict) or r.get("exit") != 0 or type(r.get("exit")) is not int for r in rows):
+    names = [r.get("step") if isinstance(r, dict) else None for r in rows]
+    if names != list(STEPS):
+        return _bad(f"{part}: steps are {names}, want exactly {list(STEPS)} once each, in this order")
+    if any(not isinstance(r.get("log_sha256"), str) or not HEX64.fullmatch(r["log_sha256"]) for r in rows):
+        return _bad(f"{part}: a log digest is not 64 lowercase hex digits")
+    if any(r.get("exit") != 0 or type(r.get("exit")) is not int for r in rows):
         return _bad(f"{part}: a step did not exit 0")
     want = tree_hash(repo)
     if data.get("tree") != want:
@@ -90,7 +101,10 @@ def check_changed(repo: Path, ref: str) -> int:
     return code
 
 
-def write(repo: Path, part: str, out: Path, steps: list[str]) -> int:
+def write(repo: Path, part: str, out: Path, tree: str, steps: list[str]) -> int:
+    if not HEX64.fullmatch(tree):
+        print(f"result.py: bad --tree {tree!r}, want 64 lowercase hex digits", file=sys.stderr)
+        return 2
     rows = []
     for spec in steps:
         name, sep, rest = spec.partition(":")
@@ -107,7 +121,7 @@ def write(repo: Path, part: str, out: Path, steps: list[str]) -> int:
     if not rows:
         print("result.py: no steps", file=sys.stderr)
         return 2
-    data = {"part": part, "tree": tree_hash(repo), "rows": rows}
+    data = {"part": part, "tree": tree, "rows": rows}
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{part}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return 0
@@ -125,9 +139,18 @@ def main(argv: list[str]) -> int:
     w = sub.add_parser("write")
     w.add_argument("part")
     w.add_argument("--out", required=True)
+    w.add_argument("--tree", required=True)
     w.add_argument("--step", action="append", default=[])
+    sub.add_parser("tree")
+    sub.add_parser("steps")
     args = ap.parse_args(argv)
     repo = Path(args.repo)
+    if args.cmd == "steps":
+        print("\n".join(STEPS))
+        return 0
+    if args.cmd == "tree":
+        print(tree_hash(repo))
+        return 0
     if args.cmd == "check-changed":
         return check_changed(repo, args.ref)
     if not PART.match(args.part):
@@ -135,7 +158,7 @@ def main(argv: list[str]) -> int:
         return 2
     if args.cmd == "check":
         return check(repo, args.part, Path(args.results_dir) if args.results_dir else None)
-    return write(repo, args.part, Path(args.out), args.step)
+    return write(repo, args.part, Path(args.out), args.tree, args.step)
 
 
 if __name__ == "__main__":

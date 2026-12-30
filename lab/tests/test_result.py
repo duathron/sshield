@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -66,13 +67,16 @@ def run_result(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def write_result(repo: Path, part: str, tree: str, exit_code: int = 0, rows: int = 1) -> Path:
+def write_result(
+    repo: Path, part: str, tree: str, exit_code: int = 0, steps: list[str] | None = None, digest: str = "0" * 64
+) -> Path:
     d = repo / "lab" / "results"
     d.mkdir(exist_ok=True)
+    names = result.STEPS if steps is None else steps
     data = {
         "part": part,
         "tree": tree,
-        "rows": [{"step": f"s{i}", "exit": exit_code, "log_sha256": "0" * 64} for i in range(rows)],
+        "rows": [{"step": n, "exit": exit_code, "log_sha256": digest} for n in names],
     }
     f = d / f"{part}.json"
     f.write_text(json.dumps(data))
@@ -156,7 +160,65 @@ def test_check_red_row_exits_1(repo: Path) -> None:
 
 
 def test_check_no_rows_exits_1(repo: Path) -> None:
-    write_result(repo, "T0", result.tree_hash(repo), rows=0)
+    write_result(repo, "T0", result.tree_hash(repo), steps=[])
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+def test_the_step_names_are_the_five_steps_of_full_sh_in_order() -> None:
+    """One definition (result.STEPS); full.sh must run exactly these, each once, in this order."""
+    ran = re.findall(r"^run_step (\S+) ", FULL_SH.read_text(), re.MULTILINE)
+    assert ran == list(result.STEPS)
+    assert len(result.STEPS) == 5
+
+
+def test_check_accepts_the_full_list(repo: Path) -> None:
+    """Null control for the rows below: the same helper with the full list is accepted."""
+    write_result(repo, "T0", result.tree_hash(repo))
+    assert run_result(repo, "check", "T0").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        ["anything"],
+        list(result.STEPS[:-1]),
+        list(result.STEPS[1:]),
+        [*result.STEPS, "extra"],
+        [*result.STEPS, result.STEPS[0]],
+        [result.STEPS[1], result.STEPS[0], *result.STEPS[2:]],
+        [result.STEPS[0]] * 5,
+        [s.upper() for s in result.STEPS],
+    ],
+    ids=["one-made-up", "last-missing", "first-missing", "extra", "doubled", "swapped", "one-five-times", "case"],
+)
+def test_check_rejects_anything_but_the_full_list_of_steps(repo: Path, steps: list[str]) -> None:
+    write_result(repo, "T0", result.tree_hash(repo), steps=steps)
+    p = run_result(repo, "check", "T0")
+    assert p.returncode == 1, p.stdout
+    assert "steps" in p.stderr
+
+
+@pytest.mark.parametrize("digest", ["", "0" * 63, "0" * 65, "g" * 64, "A" * 64, " " + "0" * 63, "0" * 63 + "\n"])
+def test_check_rejects_a_log_digest_that_is_not_64_lowercase_hex(repo: Path, digest: str) -> None:
+    write_result(repo, "T0", result.tree_hash(repo), digest=digest)
+    p = run_result(repo, "check", "T0")
+    assert p.returncode == 1, p.stdout
+    assert "digest" in p.stderr
+
+
+def test_check_rejects_a_digest_that_is_not_a_string(repo: Path) -> None:
+    f = write_result(repo, "T0", result.tree_hash(repo))
+    data = json.loads(f.read_text())
+    data["rows"][0]["log_sha256"] = 0
+    f.write_text(json.dumps(data))
+    assert run_result(repo, "check", "T0").returncode == 1
+
+
+def test_check_rejects_a_row_without_a_step_name(repo: Path) -> None:
+    f = write_result(repo, "T0", result.tree_hash(repo))
+    data = json.loads(f.read_text())
+    del data["rows"][0]["step"]
+    f.write_text(json.dumps(data))
     assert run_result(repo, "check", "T0").returncode == 1
 
 
@@ -180,7 +242,19 @@ def test_write_holds_hashes_only(repo: Path, tmp_path: Path) -> None:
     log.parent.mkdir()
     log.write_text(secret + "\n")
     out = tmp_path / "out"
-    p = run_result(repo, "write", "T0", "--out", str(out), "--step", f"one:0:{log}", "--step", f"two:0:{log}")
+    p = run_result(
+        repo,
+        "write",
+        "T0",
+        "--out",
+        str(out),
+        "--tree",
+        result.tree_hash(repo),
+        "--step",
+        f"one:0:{log}",
+        "--step",
+        f"two:0:{log}",
+    )
     assert p.returncode == 0, p.stderr
     text = (out / "T0.json").read_text()
     for word in (getpass.getuser(), socket.gethostname(), str(Path.home()), str(tmp_path), "logs"):
@@ -203,12 +277,16 @@ def test_write_then_check_roundtrip(repo: Path, tmp_path: Path) -> None:
     log = tmp_path / "x.log"
     log.write_text("hello")
     out = repo / "lab" / "results"
-    assert run_result(repo, "write", "T0", "--out", str(out), "--step", f"a:0:{log}").returncode == 0
+    steps = [x for name in result.STEPS for x in ("--step", f"{name}:0:{log}")]
+    tree = result.tree_hash(repo)
+    assert run_result(repo, "write", "T0", "--out", str(out), "--tree", tree, *steps).returncode == 0
     assert run_result(repo, "check", "T0").returncode == 0
 
 
 def test_write_refuses_a_missing_log(repo: Path, tmp_path: Path) -> None:
-    p = run_result(repo, "write", "T0", "--out", str(tmp_path / "o"), "--step", f"a:0:{tmp_path / 'absent'}")
+    p = run_result(
+        repo, "write", "T0", "--out", str(tmp_path / "o"), "--tree", "0" * 64, "--step", f"a:0:{tmp_path / 'absent'}"
+    )
     assert p.returncode == 2
     assert not (tmp_path / "o" / "T0.json").exists()
 
@@ -357,3 +435,70 @@ def test_full_script_names_no_person_or_home_path() -> None:
     assert getpass.getuser() not in text
     assert "/Users/" not in text
     assert "/home/" not in text
+
+
+# --- full.sh takes the hash before the first step and refuses a tree that changed during the run
+
+PY_SHIM = """#!/bin/sh
+# Pretend python for the lab steps: run.py and matrix.py do nothing (or change the tree); result.py is the real one.
+case "$1" in
+lab/run.py | lab/matrix.py)
+    if [ "$1" = lab/matrix.py ]; then
+        case "${SHIELD_TEST_ACTION:-}" in
+        edit) echo changed >>a.txt ;;
+        stage) echo changed >>a.txt && git add a.txt ;;
+        untracked) echo x >stray.txt ;;
+        commit) echo changed >>a.txt && git add a.txt && git commit -q -m during-the-run ;;
+        esac
+    fi
+    exit 0
+    ;;
+esac
+exec "$REAL_PYTHON" "$@"
+"""
+
+
+def run_full_whole(repo: Path, tmp_path: Path, action: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the whole of full.sh with shims for docker and for run.py/matrix.py; `action` changes the tree mid-run."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\nexit 0\n")
+    docker.chmod(0o755)
+    shim = tmp_path / "py.sh"
+    shim.write_text(PY_SHIM)
+    shim.chmod(0o755)
+    resdir = tmp_path / "res"
+    env = {
+        **GIT_ENV,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "REAL_PYTHON": sys.executable,
+        "SHIELD_PYTHON": str(shim),
+        "SHIELD_TEST_ACTION": action,
+        "SHIELD_FREE_GIB": "999",
+        "SHIELD_WAIT_CPU": str(tmp_path / "absent-wait.sh"),
+        "SHIELD_LOG_DIR": str(tmp_path / "logs"),
+        "SHIELD_RESULT_DIR": str(resdir),
+    }
+    p = subprocess.run(
+        ["sh", str(repo / "lab" / "full.sh"), "T0"], cwd=repo, env=env, capture_output=True, text=True, timeout=120
+    )
+    return p, resdir
+
+
+def test_full_whole_run_writes_a_result_for_the_tree_it_tested(repo: Path, tmp_path: Path) -> None:
+    """Null control for the rows below: no change during the run gives a result that matches the tree."""
+    before = result.tree_hash(repo)
+    p, resdir = run_full_whole(repo, tmp_path, "")
+    assert p.returncode == 0, p.stdout + p.stderr
+    data = json.loads((resdir / "T0.json").read_text())
+    assert data["tree"] == before
+    assert [r["step"] for r in data["rows"]] == list(result.STEPS)
+
+
+@pytest.mark.parametrize("action", ["edit", "stage", "untracked", "commit"])
+def test_full_refuses_a_tree_that_changed_during_the_run(repo: Path, tmp_path: Path, action: str) -> None:
+    p, resdir = run_full_whole(repo, tmp_path, action)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "changed during the run" in p.stderr
+    assert not (resdir / "T0.json").exists()

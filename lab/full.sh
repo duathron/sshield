@@ -7,7 +7,8 @@
 # Order: macOS first (run.py, matrix.py with --server loopback), then the container (docker build, run.py and
 # matrix.py with --server inetd, --network none, source mounted read-only). Never both at the same time.
 # Refuses to start with uncommitted changes (modified, staged or untracked files; ignored files do not count)
-# and with less than 50 GiB free. If the CPU wait script exists it runs first; it is looked up at
+# and with less than 50 GiB free. It takes the tree hash before the first step; if the tree is not clean and the
+# same after the last step, it writes no result and exits 1. If the CPU wait script exists it runs first; it is looked up at
 # $SHIELD_WAIT_CPU, default $HOME/.claude/bin/wait-cpu.sh, and the run goes on without it.
 #
 # Environment (all optional):
@@ -74,15 +75,30 @@ fi
 
 trap 'echo "full.sh: interrupted" >&2; exit 130' INT TERM
 
+# The hash of the tree that the steps test, taken before the first step; the result records this one.
+tree_before=$("$py" -I lab/result.py tree)
+
 stamp=$(date +%Y%m%d-%H%M%S)
 rundir="$logdir/$part-$stamp"
 mkdir -p "$rundir"
 : >"$rundir/steps.txt"
 failed=0
 
+# The step names come from lab/result.py (STEPS), the one place that defines them; `result.py check` accepts only
+# this list. A name that is not in it stops the run before the step starts.
+step_names=$("$py" -I lab/result.py steps)
+
 run_step() {
     name=$1
     shift
+    case "
+$step_names
+" in
+    *"
+$name
+"*) ;;
+    *) die "step $name is not in the list of lab/result.py" ;;
+    esac
     echo "full.sh: step $name"
     start=$(date +%s)
     code=0
@@ -102,6 +118,12 @@ run_step linux-build docker build -t sshield-lab -f lab/Dockerfile lab
 run_step linux-run docker_run python3 lab/run.py --server inetd --target ssh
 run_step linux-matrix docker_run python3 lab/matrix.py --server inetd
 
+# The steps ran for minutes: a commit, `git add` or edit in that time means the result would describe a tree that no
+# step tested.
+if [ -n "$(git -c core.fsmonitor=false status --porcelain)" ] || [ "$("$py" -I lab/result.py tree)" != "$tree_before" ]; then
+    die "the tree changed during the run, no result written; logs in $rundir"
+fi
+
 if [ "$failed" -ne 0 ]; then
     die "a step failed, no result written; logs in $rundir"
 fi
@@ -110,6 +132,6 @@ set --
 while IFS= read -r line; do
     set -- "$@" --step "$line"
 done <"$rundir/steps.txt"
-"$py" -I lab/result.py write "$part" --out "$resdir" "$@"
+"$py" -I lab/result.py write "$part" --out "$resdir" --tree "$tree_before" "$@"
 "$py" -I lab/result.py check "$part" --results-dir "$resdir"
 echo "full.sh: done, $resdir/$part.json written; logs in $rundir"
