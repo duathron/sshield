@@ -26,8 +26,9 @@ TAIL_KEEP = 65536  # chars of cleaned output kept for `seen()`
 KILL_WAIT = 1.5  # seconds between SIGHUP and SIGKILL in close()
 KILL_REAP_WAIT = KILL_WAIT * 4  # seconds after the SIGKILL for the shell to be reaped
 PS_TIMEOUT = 10  # seconds one `ps` may take
-# The longest `Terminal.close()` takes: the process table, the wait for the tree to end (the last `ps` may start just
-# before it is over), the wait for the reap. The wait before a worker is killed (run.py) is built from this.
+# The longest `Terminal.close()` takes: the process table, the wait for the tree to end (one `ps` per pass, and the
+# last one may start just before the wait is over), the wait for the reap. The wait before a worker is killed
+# (run.py) is built from this.
 CLOSE_BUDGET = PS_TIMEOUT + (KILL_WAIT + PS_TIMEOUT) + KILL_REAP_WAIT
 
 _ESC = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]")
@@ -65,6 +66,18 @@ def _process_table() -> dict[int, tuple[int, int, str]]:
         if len(parts) == 4:
             table[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3])
     return table
+
+
+def _any_running(pids: list[int]) -> bool:
+    """True if one of the pids is a live process. One process table for all of them. If `ps` fails or runs into its
+    time limit, nothing is proven gone, so the answer is True and the caller goes on waiting, up to its own deadline."""
+    if not pids:
+        return False
+    try:
+        table = _process_table()
+    except (subprocess.SubprocessError, OSError):
+        return True
+    return any(pid in table and "Z" not in table[pid][2] for pid in pids)
 
 
 def _descendants(table: dict[int, tuple[int, int, str]], root: int) -> list[int]:
@@ -235,7 +248,7 @@ class Terminal:
             signal_pid(self.pid, sig)
         end = time.monotonic() + KILL_WAIT
         while time.monotonic() < end:
-            if self._reaped() and not any(self._running(p) for p in below):
+            if self._reaped() and not _any_running(below):
                 return
             self.pump(0.02)  # read what the shell still writes: a PTY nobody reads can keep it from exiting
         for g in groups:
@@ -253,11 +266,3 @@ class Terminal:
         except ChildProcessError:
             return True
         return done == self.pid
-
-    @staticmethod
-    def _running(pid: int) -> bool:
-        out = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=PS_TIMEOUT
-        ).stdout
-        stat = out.strip()
-        return bool(stat) and "Z" not in stat

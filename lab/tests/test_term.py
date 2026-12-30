@@ -2,8 +2,10 @@
 
 import os
 import subprocess
+import time
 
 import pytest
+import term as term_module
 from helpers import alive, wait_for
 from term import Terminal, signal_group, signal_pid
 
@@ -152,3 +154,55 @@ def test_close_ends_a_process_in_a_session_of_its_own(term):
     assert alive(job)
     term.close()
     assert wait_for(lambda: not alive(job)), "a process in its own session survived close()"
+
+
+class _SlowPs:
+    """Stand-in for the `subprocess` module of term.py: the first `ps` works, every later one takes `delay` seconds and
+    then runs into its time limit, as a `ps` does on a machine that is stuck."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        self.calls = 0
+
+    def run(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            return subprocess.run(*args, **kwargs)
+        time.sleep(self.delay)
+        raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+
+def test_close_kills_the_tree_and_keeps_its_limit_when_ps_runs_into_its_time_limit(term, monkeypatch):
+    term.send("(trap '' HUP; exec sleep 305) &\r", 1.0)
+    (job,) = [p for p in term_module._descendants(term_module._process_table(), term.pid)]
+    assert alive(job)
+    delay = 0.4
+    monkeypatch.setattr(term_module, "PS_TIMEOUT", delay)
+    slow = _SlowPs(delay)
+    monkeypatch.setattr(term_module, "subprocess", slow)
+    start = time.monotonic()
+    term.close()
+    took = time.monotonic() - start
+    monkeypatch.undo()
+    assert wait_for(lambda: not alive(job)), "a job that ignores SIGHUP survived close() while ps failed"
+    limit = delay + (term_module.KILL_WAIT + delay) + term_module.KILL_REAP_WAIT  # CLOSE_BUDGET with this PS_TIMEOUT
+    assert took <= limit, f"close() took {took:.1f} s, its limit is {limit:.1f} s"
+    assert slow.calls >= 2, "null control: a failing ps was met"
+
+
+def test_close_asks_for_one_process_table_per_pass_not_one_ps_per_process(term, monkeypatch):
+    term.send("for i in 1 2 3 4 5 6; do (trap '' HUP; exec sleep 306) & done\r", 1.0)
+    below = term_module._descendants(term_module._process_table(), term.pid)
+    assert len(below) >= 6, below
+    slow = _SlowPs(0.2)
+    monkeypatch.setattr(term_module, "PS_TIMEOUT", 0.2)
+    monkeypatch.setattr(term_module, "subprocess", slow)
+    term.close()
+    monkeypatch.undo()
+    # first table, then at most one per pass of the wait loop (every pass is as long as the failing ps)
+    passes = int(term_module.KILL_WAIT / 0.2) + 2
+    assert slow.calls <= 1 + passes, slow.calls
+    assert wait_for(lambda: not any(alive(p) for p in below))
