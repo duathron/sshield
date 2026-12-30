@@ -44,7 +44,7 @@ The lab cleans up after SIGINT, SIGTERM, an exception and a time limit. Nothing 
 
 The last step before the merge, on a clean and committed tree: `sh lab/full.sh PART` (for example `T0`). It refuses
 to start with uncommitted or untracked files (ignored files do not count) and with less than 50 GiB free, waits
-for CPU headroom if `~/.claude/bin/wait-cpu.sh` exists (`SHIELD_WAIT_CPU` names another script), runs macOS first
+for CPU headroom only if `SHIELD_WAIT_CPU` names a script (without it, it says so and goes on), runs macOS first
 and the container afterwards, keeps the logs in `${SHIELD_LOG_DIR:-$HOME/.cache/sshield-lab}` (outside the repo) and
 writes `lab/results/PART.json`: the tree hash and, per step, its exit code and the SHA-256 of its log. The file holds
 no user name, host name or path. Commit it as its own commit (`test: PART full run`).
@@ -77,8 +77,8 @@ no user name, host name or path. Commit it as its own commit (`test: PART full r
   - One mutation run over the changed lines at part end, judged before the part closes. State "no program code" in the
     PR if there is none.
   - A null control for every witness and a smoke test through the real entry point.
-  - Full HIGH rules (P1 surface table filled twice, owner-signed scope + residuals before gate 1, PLAN-SOUND/APPROVE =
-    0 BLOCKER/MAJOR, plan gate scope and when it runs): vault AI/WORKFLOW.md -> Process, Gates, Binding principles.
+  - Full HIGH rules: P1 surface table filled twice, owner-signed scope + residuals before gate 1, PLAN-SOUND/APPROVE =
+    0 BLOCKER/MAJOR.
 - Add your own HIGH paths (data writes, credentials, subprocess, network, deploy) to `scripts/tier.py`. A project adds
   LIGHT paths by owner decision only, one test row each in `tests/test_tier.py` (for example a pure-logic module that
   touches no data, credentials, subprocess or network).

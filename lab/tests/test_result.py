@@ -502,3 +502,23 @@ def test_full_refuses_a_tree_that_changed_during_the_run(repo: Path, tmp_path: P
     assert p.returncode == 1, p.stdout + p.stderr
     assert "changed during the run" in p.stderr
     assert not (resdir / "T0.json").exists()
+
+
+def test_full_without_the_variable_does_not_look_in_the_home_directory(repo: Path, tmp_path: Path) -> None:
+    """No default path: a script in the home directory is not run, and full.sh says that it goes on."""
+    home = tmp_path / "home"
+    (home / ".claude" / "bin").mkdir(parents=True)
+    marker = tmp_path / "waited"
+    (home / ".claude" / "bin" / "wait-cpu.sh").write_text(f"touch {marker}\n")
+    env = {**GIT_ENV, "HOME": str(home), "SHIELD_FREE_GIB": "999", "SHIELD_LOG_DIR": str(tmp_path / "logs")}
+    p = subprocess.run(
+        ["sh", str(repo / "lab" / "full.sh"), "--preflight", "T0"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert p.returncode == 0, p.stderr
+    assert "no wait script" in p.stdout
+    assert not marker.exists()

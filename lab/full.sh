@@ -9,7 +9,7 @@
 # Refuses to start with uncommitted changes (modified, staged or untracked files; ignored files do not count)
 # and with less than 50 GiB free. It takes the tree hash before the first step; if the tree is not clean and the
 # same after the last step, it writes no result and exits 1. If the CPU wait script exists it runs first; it is looked up at
-# $SHIELD_WAIT_CPU, default $HOME/.claude/bin/wait-cpu.sh, and the run goes on without it.
+# $SHIELD_WAIT_CPU; without that variable it says so and goes on.
 #
 # Environment (all optional):
 #   SHIELD_LOG_DIR      logs of the steps, default $HOME/.cache/sshield-lab (outside the repo)
@@ -60,8 +60,8 @@ if [ "$free" -lt "$MIN_GIB" ]; then
     die "free space is ${free} GiB, at least $MIN_GIB GiB needed"
 fi
 
-wait_cpu=${SHIELD_WAIT_CPU:-$HOME/.claude/bin/wait-cpu.sh}
-if [ -f "$wait_cpu" ]; then
+wait_cpu=${SHIELD_WAIT_CPU:-}
+if [ -n "$wait_cpu" ] && [ -f "$wait_cpu" ]; then
     echo "full.sh: waiting for CPU headroom"
     sh "$wait_cpu"
 else
