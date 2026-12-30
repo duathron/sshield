@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,8 +90,9 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _sshd_config(d: Path, port: int | None, force_command: str | None = None) -> str:
+def _sshd_config(d: Path, port: int | None, force_command: str | None = None, options: tuple[str, ...] = ()) -> str:
     lines = [
+        *(line.replace("{dir}", str(d)) for line in options),  # first: `sshd` keeps the first value of a keyword
         f"HostKey {d}/host",
         f"AuthorizedKeysFile {d}/authorized_keys",
         "StrictModes no",
@@ -147,9 +148,11 @@ def _make_keys(d: Path, passphrase: str) -> None:
     (d / "known_hosts").write_text(f"{HOST} {(d / 'host.pub').read_text()}")
 
 
-def _write_configs(d: Path, port: int | None, sshd: str, passphrase: str, force_command: str | None = None) -> Lab:
+def _write_configs(
+    d: Path, port: int | None, sshd: str, passphrase: str, force_command: str | None, options: tuple[str, ...]
+) -> Lab:
     """The files that carry the port; rewritten on every new try."""
-    (d / "sshd_config").write_text(_sshd_config(d, port, force_command))
+    (d / "sshd_config").write_text(_sshd_config(d, port, force_command, options))
     (d / "config").write_text(_client_config(d, "key", port, sshd))
     (d / "config_locked").write_text(_client_config(d, "locked", port, sshd))
     return Lab(d, d / "config", d / "config_locked", passphrase, HOST)
@@ -270,11 +273,13 @@ class _Owned:
                     self.dir = None
 
 
-def _start_loopback(owned: _Owned, sshd: str, passphrase: str, force_command: str | None) -> Lab:
+def _start_loopback(
+    owned: _Owned, sshd: str, passphrase: str, force_command: str | None, options: tuple[str, ...]
+) -> Lab:
     assert owned.dir is not None
     d = owned.dir
     for _ in range(PORT_TRIES):
-        made = _write_configs(d, _free_port(), sshd, passphrase, force_command)
+        made = _write_configs(d, _free_port(), sshd, passphrase, force_command, options)
         with _signals_deferred():
             owned.proc = subprocess.Popen(
                 [sshd, "-D", "-f", str(d / "sshd_config"), "-E", str(d / "sshd.log")],
@@ -291,10 +296,18 @@ def _start_loopback(owned: _Owned, sshd: str, passphrase: str, force_command: st
 
 
 @contextmanager
-def lab(kind: Literal["inetd", "loopback"], force_command: str | None = None) -> Iterator[Lab]:
+def lab(
+    kind: Literal["inetd", "loopback"],
+    force_command: str | None = None,
+    sshd_options: tuple[str, ...] = (),
+    prepare: Callable[[Path], None] | None = None,
+) -> Iterator[Lab]:
     """`force_command` becomes the `ForceCommand` of the lab `sshd`: every login then runs it, whatever the client asks
     for. The readiness check is the same test login (`true`, exit 0): it needs a working login AND a forced command that
-    ends with 0 when it reads nothing, so a forced command that fails to run keeps the lab from becoming ready."""
+    ends with 0 when it reads nothing, so a forced command that fails to run keeps the lab from becoming ready.
+
+    `sshd_options` are lines of `sshd_config` that win over the defaults above; `{dir}` in them is the lab directory.
+    `prepare(dir)` runs once, after the keys are made and before the first `sshd`: it may change the key files."""
     if kind not in ("inetd", "loopback"):
         raise ValueError(f"unknown lab kind: {kind!r}")
     sshd = _sshd_path()
@@ -305,12 +318,14 @@ def lab(kind: Literal["inetd", "loopback"], force_command: str | None = None) ->
         owned.dir.chmod(0o700)
         passphrase = secrets.token_hex(8)
         _make_keys(owned.dir, passphrase)
+        if prepare:
+            prepare(owned.dir)
         if kind == "inetd":
-            made = _write_configs(owned.dir, None, sshd, passphrase, force_command)
+            made = _write_configs(owned.dir, None, sshd, passphrase, force_command, sshd_options)
             if not _wait_ready(made.config, None):
                 raise RuntimeError("inetd lab not ready")
         else:
-            made = _start_loopback(owned, sshd, passphrase, force_command)
+            made = _start_loopback(owned, sshd, passphrase, force_command, sshd_options)
         yield made
     finally:
         try:
