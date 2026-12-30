@@ -836,6 +836,12 @@ pub fn end_like(ending: Ending) -> ExitCode {
     }
 }
 
+/// Become the program at `path` with `argv`: same process, environment, working directory, open descriptors, signal mask
+/// and ignored signals as this process had when it was started. Returns only when that failed, with the reason.
+pub fn replace_process(path: &CString, argv: &[CString]) -> io::Error {
+    sys::exec_as_started(path, argv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

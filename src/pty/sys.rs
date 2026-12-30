@@ -13,6 +13,7 @@ use std::mem::zeroed;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub type Fd = c_int;
 pub type Pid = libc::pid_t;
@@ -294,6 +295,69 @@ impl Exec {
         unsafe { libc::execve(self.path.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr()) };
         io::Error::last_os_error()
     }
+}
+
+// --- becoming `ssh` as the process was started
+
+/// Whether SIGPIPE was ignored when the process was started, before the Rust runtime set it to ignored.
+static SIGPIPE_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
+/// Bit n is set when the standard descriptor n was closed at the start. The runtime opens `/dev/null` for each.
+static CLOSED_AT_START: AtomicU8 = AtomicU8::new(0);
+
+/// Runs before the Rust runtime does: records the two things that the runtime changes in a way that `exec` hands on.
+/// Only `fcntl` and `sigaction`; nothing here allocates.
+extern "C" fn read_start_state() {
+    let mut closed = 0u8;
+    for fd in 0..3 {
+        // SAFETY: `fcntl` with `F_GETFD` only reads a flag of a descriptor number; a closed one gives -1.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            closed |= 1 << fd;
+        }
+    }
+    CLOSED_AT_START.store(closed, Ordering::Relaxed);
+    if let Ok(was) = disposition(SIGPIPE) {
+        SIGPIPE_IGNORED_AT_START.store(was.is_ignored(), Ordering::Relaxed);
+    }
+}
+
+// SAFETY: a table entry that the loader calls once before `main`, with the argument types of a C `main` that it
+// does not need; the function is `extern "C"`, takes nothing and cannot unwind.
+#[cfg(target_os = "linux")]
+#[unsafe(link_section = ".init_array")]
+#[used]
+static START_STATE: extern "C" fn() = read_start_state;
+
+// SAFETY: as above, in the section that the macOS loader runs before `main`.
+#[cfg(target_os = "macos")]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+#[used]
+static START_STATE: extern "C" fn() = read_start_state;
+
+/// Give back to the process what it had at the start, as far as the Rust runtime changed it.
+fn put_back_start_state() {
+    let _ = if SIGPIPE_IGNORED_AT_START.load(Ordering::Relaxed) {
+        set_ignored(SIGPIPE)
+    } else {
+        set_default(SIGPIPE)
+    };
+    let closed = CLOSED_AT_START.load(Ordering::Relaxed);
+    for fd in 0..3 {
+        if closed & (1 << fd) != 0 {
+            close(fd);
+        }
+    }
+}
+
+/// Replace this process by the program at `path`, with `argv` as given, the environment as it is and the signal mask
+/// as it is (the standard `exec` of Rust resets the mask). Returns only when that failed, with the reason.
+pub fn exec_as_started(path: &CString, argv: &[CString]) -> io::Error {
+    put_back_start_state();
+    let mut pointers: Vec<*const c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    pointers.push(null());
+    // SAFETY: `path` is a NUL-terminated string; `pointers` is a NULL-terminated array of pointers into CStrings that
+    // live through the call.
+    unsafe { libc::execv(path.as_ptr(), pointers.as_ptr()) };
+    io::Error::last_os_error()
 }
 
 /// How a child ended.

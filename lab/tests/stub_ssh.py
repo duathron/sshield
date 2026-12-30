@@ -14,6 +14,10 @@ Modes:
   flood      print UP, write lines without end, write `got-ctrl-c` and end when it reads 0x03
   deaf       print UP, never read the input, end after STUB_ARG seconds (default 30)
   burst      write STUB_ARG bytes (see `burst_data`), end at once
+
+A call with `-G` (the tool asks for the configuration before it opens a session) is answered first, in every mode: the
+call is appended to `g-calls` in STUB_DIR, STUB_G_STDERR goes to stderr, the text of the file STUB_G_OUTPUT to stdout,
+and the status is STUB_G_STATUS (default 0).
 """
 
 from __future__ import annotations
@@ -88,10 +92,23 @@ def read_byte() -> bytes:
     return os.read(0, 1)
 
 
+def answer_g(directory: Path) -> int:
+    with (directory / "g-calls").open("a") as calls:
+        calls.write(json.dumps(sys.argv[1:]) + "\n")
+    sys.stderr.write(os.environ.get("STUB_G_STDERR", ""))
+    given = os.environ.get("STUB_G_OUTPUT")
+    if given:
+        sys.stdout.write(Path(given).read_text())
+    sys.stdout.flush()
+    return int(os.environ.get("STUB_G_STATUS", "0"))
+
+
 def main() -> int:
     mode = os.environ.get("STUB_MODE", "exit")
     arg = os.environ.get("STUB_ARG", "")
     directory = Path(os.environ.get("STUB_DIR", "."))
+    if "-G" in sys.argv[1:]:
+        return answer_g(directory)
     for number in filter(None, os.environ.get("STUB_IGNORE", "").split(",")):
         signal.signal(int(number), signal.SIG_IGN)  # what `nohup` or a shell would have left
     if mode == "exit":
