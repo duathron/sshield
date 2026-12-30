@@ -232,16 +232,15 @@ class Terminal:
         while time.monotonic() < end:
             if self._reaped() and not any(self._running(p) for p in below):
                 return
-            time.sleep(0.02)
+            self.pump(0.02)  # read what the shell still writes: a PTY nobody reads can keep it from exiting
         for g in groups:
             signal_group(g, signal.SIGKILL)
         for p in below:
             signal_pid(p, signal.SIGKILL)
         signal_pid(self.pid, signal.SIGKILL)
-        try:
-            os.waitpid(self.pid, 0)
-        except ChildProcessError:
-            pass
+        end = time.monotonic() + KILL_WAIT * 4
+        while not self._reaped() and time.monotonic() < end:
+            self.pump(0.02)
 
     def _reaped(self) -> bool:
         try:

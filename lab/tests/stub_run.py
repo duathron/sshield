@@ -73,8 +73,58 @@ def hold(group, target, lab, on_result=None):
     return []
 
 
-MODES = {"green": all_ok, "missing": missing_one, "duplicate": duplicate, "red": one_red, "leak": leak, "hold": hold}
+def log(line):
+    """Append one line to the file named by SHIELD_STUB_LOG (used by the matrix tests)."""
+    path = os.environ.get("SHIELD_STUB_LOG")
+    if path:
+        with open(path, "a") as f:
+            f.write(line + "\n")
+
+
+def faults(group, target, lab, on_result=None):
+    """A matrix run against a pretend wrapper: the cases of the fault's table row are red, nothing else.
+
+    SHIELD_STUB_ARG = "<variant>:<fault>" bends the row of one fault: weak (nothing red), needs (red only through
+    the "not run: needs" rule), extra (one more case red), error (the worker raises), sleep (hangs, logs its pids).
+    """
+    variant, _, bent = os.environ.get("SHIELD_STUB_ARG", "").partition(":")
+    name = target.name.removeprefix("fault:")
+    required = cases.FAULTS.get(name, ())
+    hit = bent == name
+    if hit and variant == "error":
+        raise RuntimeError("stub: driver error")
+    if hit and variant == "sleep":
+        log(f"W {os.getpid()} {os.getppid()}")
+        time.sleep(600)
+    time.sleep(float(os.environ.get("SHIELD_STUB_DELAY", "0")))
+    out = []
+    for case in cases.CASES[group]:
+        red = case in required and not (hit and variant == "weak")
+        detail = "forced red"
+        if red and hit and variant == "needs":
+            detail = "not run: needs 'x', which is not ok"
+        if not red and hit and variant == "extra" and case == cases.CASES[group][-1] and case not in required:
+            red, detail = True, "extra red"
+        out.append(cases.Result(case, not red, detail if red else "", 0.01))
+    return out
+
+
+MODES = {
+    "green": all_ok,
+    "missing": missing_one,
+    "duplicate": duplicate,
+    "red": one_red,
+    "leak": leak,
+    "hold": hold,
+    "faults": faults,
+}
 run.run_group = MODES[MODE]
 if MODE != "hold":
     run.lab = fake_lab
-sys.exit(run.main(sys.argv[1:]))
+parent = MODE == "faults" and "--worker" not in sys.argv  # workers start through this file too
+if parent:
+    log(f"S {os.getpid()} {time.monotonic():.3f} {' '.join(sys.argv[1:])}")
+code = run.main(sys.argv[1:])
+if parent:
+    log(f"E {os.getpid()} {time.monotonic():.3f}")
+sys.exit(code)

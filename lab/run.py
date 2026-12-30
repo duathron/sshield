@@ -1,6 +1,7 @@
 """Run the 19 terminal cases against a target.
 
-    python3 lab/run.py --server inetd|loopback --target ssh [--group G] [--json FILE] [--group-timeout SECONDS]
+    python3 lab/run.py --server inetd|loopback --target ssh|fault:NAME [--group G ...] [--json FILE]
+                       [--group-timeout SECONDS]
 
 Each group runs in a worker subprocess (a process group of its own, with its own lab), all four at once.
 Exit 0: every expected case came exactly once and is ok. 1: a case is red. 2: driver error, time limit,
@@ -88,19 +89,22 @@ def _worker(group: str, kind: str, target_name: str) -> int:
 # --- parent
 
 
-def _exited(proc: subprocess.Popen[bytes]) -> bool:
+def exited(proc: subprocess.Popen[bytes]) -> bool:
     """True if the process has ended; the zombie stays, so its pid cannot be reused before we signal."""
     return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
-def _end_worker(proc: subprocess.Popen[bytes]) -> None:
-    """SIGTERM to the worker's group, SIGKILL only after TERM_WAIT seconds."""
-    if not _exited(proc):
+def end_worker(proc: subprocess.Popen[bytes]) -> None:
+    """SIGTERM to the group of a child that started with `start_new_session`, SIGKILL after TERM_WAIT seconds.
+
+    `matrix.py` ends its run.py children the same way.
+    """
+    if not exited(proc):
         signal_group(proc.pid, signal.SIGTERM)
         end = time.monotonic() + TERM_WAIT
-        while time.monotonic() < end and not _exited(proc):
+        while time.monotonic() < end and not exited(proc):
             time.sleep(0.05)
-        if not _exited(proc):
+        if not exited(proc):
             signal_group(proc.pid, signal.SIGKILL)
     proc.wait()
 
@@ -209,7 +213,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="run.py")
     ap.add_argument("--server", choices=("inetd", "loopback"), required=True)
     ap.add_argument("--target", required=True)
-    ap.add_argument("--group", choices=sorted(CASES))
+    ap.add_argument("--group", action="append", choices=sorted(CASES), help="repeat for several groups")
     ap.add_argument("--json", dest="json_file")
     ap.add_argument("--group-timeout", type=float, default=GROUP_TIMEOUT)
     ap.add_argument("--worker", help=argparse.SUPPRESS)
@@ -223,7 +227,7 @@ def main(argv: list[str]) -> int:
         print(f"run.py: {exc}", file=sys.stderr)
         return 2
 
-    wanted = [args.group] if args.group else list(CASES)
+    wanted = [g for g in CASES if g in args.group] if args.group else list(CASES)  # table order, each once
     groups: list[_Group] = []
     timed_out: set[str] = set()
     interrupted = False
@@ -241,7 +245,7 @@ def main(argv: list[str]) -> int:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # ending the workers must not be cut short
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         for g in groups:
-            _end_worker(g.proc)
+            end_worker(g.proc)
             if g.proc.stdout:
                 g.feed(g.proc.stdout.read() or b"")  # what the worker wrote while it was being ended
                 g.proc.stdout.close()

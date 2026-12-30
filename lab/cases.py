@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import shlex
 import signal
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,6 +37,27 @@ CASES: dict[str, tuple[str, ...]] = {
     "login": ("passphrase prompt", "ctrl-z at passphrase", "fg passphrase login", "ctrl-c at passphrase leaves loop"),
     "background": ("background job stops on tty use", "fg brings session"),
 }
+
+# The fault table, the one place for "which fault must turn which cases red". `fault.py` takes its names from it,
+# `matrix.py` its rows. A fault may turn more cases red than listed; it must turn at least these red.
+FAULTS: dict[str, tuple[str, ...]] = {
+    "dead": ("login prompt", "passphrase prompt", "ctrl-c at passphrase leaves loop"),
+    "drop-1a": ("remote ctrl-z", "tilde ctrl-z suspends"),
+    "drop-03": ("remote fg ctrl-c", "remote ctrl-c aborts loop"),
+    "drop-amp": ("remote background",),
+    "drop-tilde": ("tilde dot disconnects", "tilde ctrl-z suspends"),
+    "no-winsize": ("resize",),
+    "lossy": ("flood complete",),
+    "no-resume": ("fg after tilde ctrl-z", "fg passphrase login"),
+    "exit-0": ("exit status 7", "sigterm status"),
+    "raw-left": ("terminal modes restored",),
+    "login-detached": ("ctrl-z at passphrase", "ctrl-c at passphrase leaves loop"),
+    "ignore-tty-stop": ("background job stops on tty use", "fg brings session"),
+}
+FAULT_NAMES = ("none", *FAULTS)  # `none` is the wrapper without a fault
+FAULT_SCRIPT = Path(__file__).resolve().parent / "fault.py"
+
+TILDE_DOT_STATUS = 255  # exit status of ssh after `~.`; checked on macOS and in the container
 
 FLOOD_LINES = 1_000_000
 FLOOD_SECONDS = 40.0
@@ -70,13 +92,25 @@ def _plain_ssh(config: Path) -> str:
 TARGETS = {"ssh": Target("ssh", _plain_ssh, r"remote-bash# $", 255)}
 
 
+def _fault_target(fault: str) -> Target:
+    def command(config: Path) -> str:
+        return (
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(FAULT_SCRIPT))} {fault} {shlex.quote(str(config))} {HOST}"
+        )
+
+    return Target(f"fault:{fault}", command, TARGETS["ssh"].prompt, 143)  # our wrapper dies of SIGTERM: 128 + 15
+
+
 def lookup_target(name: str) -> Target:
     """The one place that turns `--target` into a Target. Raises ValueError for a name we do not know."""
     if name in TARGETS:
         return TARGETS[name]
     if name.startswith("fault:"):
-        raise ValueError(f"target {name!r}: fault targets are not available in this version (only 'ssh')")
-    raise ValueError(f"unknown target {name!r} (only 'ssh' for now)")
+        fault = name.removeprefix("fault:")
+        if fault in FAULT_NAMES:
+            return _fault_target(fault)
+        raise ValueError(f"target {name!r}: unknown fault {fault!r}; known: {', '.join(FAULT_NAMES)}")
+    raise ValueError(f"unknown target {name!r} (known: ssh, fault:<name>)")
 
 
 Check = Callable[[], tuple[bool, str]]
@@ -177,6 +211,9 @@ def _session(rec: _Recorder, target: Target, lab: Lab) -> None:
 
         def fg_ctrl_c() -> tuple[bool, str]:
             t.send("fg\r", 1)
+            resumed = "sleep 30" in t.text()  # bash names the job it brings back; "no current job" has a prompt too
+            if not resumed or re.search(prompt, t.text()):
+                return _verdict(False, t, "fg did not bring back a running sleep")
             t.send("\x03")
             return _verdict(t.expect(prompt, 5), t, "no prompt after ctrl-c")
 
@@ -190,7 +227,11 @@ def _session(rec: _Recorder, target: Target, lab: Lab) -> None:
         rec.run("remote background", background, login)
 
         def loop_abort() -> tuple[bool, str]:
-            t.send("for i in 1 2 3; do sleep 20; echo LO''OP; done\r", 1)
+            t.send("for i in 1 2 3; do echo STA''RT; sleep 20; echo LO''OP; done\r", 1)
+            # Without a running loop there is nothing for ctrl-c to abort, and a prompt that comes later could be
+            # one of an earlier command: the loop must have printed its first START before the ctrl-c.
+            if "START" not in t.text() or re.search(prompt, t.text()):
+                return _verdict(False, t, "the loop did not start: no START, or a prompt, before ctrl-c")
             t.send("\x03", 1)
             ok = "LOOP" not in t.text() and t.expect(prompt)
             return _verdict(ok, t, "loop went on or prompt missing")
@@ -267,9 +308,12 @@ def _disconnect(rec: _Recorder, target: Target, lab: Lab) -> None:
             t.send("\r", 0.3)
             t.send("~", 0.2)
             t.send(".")
-            ok = t.expect(LOCAL_PROMPT, 8)
-            status = _status(t) if ok else None
-            return (True, f"status {status}") if ok else _verdict(False, t, "no local prompt after ~.")
+            if not t.expect(LOCAL_PROMPT, 8):
+                return _verdict(False, t, "no local prompt after ~.")
+            status = _status(t)  # ssh ends a connection that `~.` closed with 255; a client that just died shows 0/1
+            if status != TILDE_DOT_STATUS:
+                return _verdict(False, t, f"status {status}, expected {TILDE_DOT_STATUS}")
+            return True, f"status {status}"
         finally:
             t.close()
 
@@ -331,10 +375,14 @@ def _login_group(rec: _Recorder, target: Target, lab: Lab) -> None:
         t2 = _local(lab)
         try:
             t2.send(f"for i in 1 2 3; do echo run$i; {target.command(lab.config_locked)}; done; echo after\r")
-            t2.expect("passphrase", 10)
+            if not t2.expect("passphrase", 10):  # the first run must reach the prompt, or ctrl-c has nothing to do
+                return _verdict(False, t2, "no passphrase prompt in run1")
             t2.send("\x03", 2)
-            ok = "run2" not in t2.text() and re.search(LOCAL_PROMPT, t2.text()) is not None
-            return _verdict(ok, t2, "the loop went on or no local prompt")
+            # `send` drops the text before it, so a `run2` that came before the ctrl-c is looked for in seen()
+            if "run1" not in t2.seen() or "run2" in t2.seen():
+                return _verdict(False, t2, "run1 did not come first, or run2 appeared: the loop went on")
+            ok = re.search(LOCAL_PROMPT, t2.text()) is not None
+            return _verdict(ok, t2, "no local prompt after ctrl-c")
         finally:
             t2.close()
 
@@ -355,6 +403,11 @@ def _background(rec: _Recorder, target: Target, lab: Lab) -> None:
         rec.run("background job stops on tty use", stops)
 
         def fg() -> tuple[bool, str]:
+            # Own check instead of "needs": a target that never stops the job must make this case red for its own
+            # reason (nothing to bring back), not be skipped.
+            t.send("jobs\r")
+            if not (t.expect("uspended") and t.expect(LOCAL_PROMPT)):
+                return _verdict(False, t, "no suspended job to bring back")
             t.send("fg\r")
             ok = t.expect(prompt, 20)
             if not ok:
@@ -365,7 +418,7 @@ def _background(rec: _Recorder, target: Target, lab: Lab) -> None:
                 t.expect(LOCAL_PROMPT)
             return _verdict(ok, t, "no remote prompt after fg")
 
-        rec.run("fg brings session", fg, ("background job stops on tty use",))
+        rec.run("fg brings session", fg)
     finally:
         t.close()
 
