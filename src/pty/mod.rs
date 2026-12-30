@@ -701,10 +701,25 @@ impl State<'_> {
         for action in self.escape.feed(typed) {
             match action {
                 Action::Send(bytes) => self.in_q.push(&bytes),
-                Action::Suspend => self.suspend()?,
+                Action::Suspend => {
+                    self.flush_input();
+                    self.suspend()?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// What was typed before the stop goes to `ssh` first, as it does with plain `ssh`: written as far as it fits, without
+    /// waiting (a full PTY must not hold up the stop).
+    fn flush_input(&mut self) {
+        while !self.in_q.is_empty() && self.master_open && self.ended.is_none() {
+            match sys::write(self.master.as_raw_fd(), self.in_q.front()) {
+                Ok(n) => self.in_q.consume(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
     }
 
     fn write_terminal(&mut self) {
