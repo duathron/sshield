@@ -210,6 +210,8 @@ pub fn read_config(output: &[u8]) -> Outcome {
         |key: &[u8], values: &[&[u8]]| value_of(output, key).is_some_and(|v| values.contains(&v));
     let stays = value_of(output, b"remotecommand").is_none_or(|v| v == b"none")
         && value_of(output, b"sessiontype").is_none_or(|v| v == b"default")
+        && !is(b"forkafterauthentication", &[b"yes"])
+        && !is(b"stdinnull", &[b"yes"])
         && !is(b"requesttty", &[b"no", b"false"]);
     let escape = value_of(output, b"escapechar").map_or(Some(Some(b'~')), escape_char);
     match (stays, escape) {
@@ -238,6 +240,44 @@ fn escape_char(value: &[u8]) -> Option<Option<u8>> {
         [c] => Some(Some(*c)),
         [b'^', c] | [b'\\', b'^', c] if (64..128).contains(c) => Some(Some(c & 31)),
         _ => None,
+    }
+}
+
+/// The options whose work the login has done, and that must not be asked for a second time over the shared connection.
+const LOGIN_ONLY: &[u8] = b"JLRDw";
+
+/// The user's options for the session over the shared connection: all of them but `-J -L -R -D -w` and their values.
+pub fn session_args(ssh_args: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::new();
+    let mut words = ssh_args.iter();
+    while let Some(word) = words.next() {
+        let bytes = word.as_bytes();
+        let with_value =
+            bytes.iter().enumerate().skip(1).find(|(_, letter)| {
+                bytes.starts_with(b"-") && WITH_VALUE.as_bytes().contains(letter)
+            });
+        let Some((at, letter)) = with_value else {
+            kept.push(word.clone());
+            continue;
+        };
+        // The value is the rest of the word, or the next word whatever it looks like.
+        let value = (at + 1 == bytes.len()).then(|| words.next()).flatten();
+        if !LOGIN_ONLY.contains(letter) {
+            kept.push(word.clone());
+            kept.extend(value.cloned());
+        } else if let Some(before) = bytes.get(..at).filter(|before| before.len() > 1) {
+            kept.push(OsStr::from_bytes(before).to_os_string());
+        }
+    }
+    kept
+}
+
+/// `TERM` for the session.
+pub fn session_term(current: Option<&OsStr>) -> &'static str {
+    match current.and_then(OsStr::to_str) {
+        Some("screen-256color") => "screen-256color",
+        Some("tmux-256color") => "tmux-256color",
+        _ => "xterm-256color",
     }
 }
 
@@ -272,6 +312,70 @@ mod tests {
 
     fn letters(table: &str) -> Vec<char> {
         table.chars().collect()
+    }
+
+    #[test]
+    fn fork_after_authentication_and_stdin_null_pass_through() {
+        for key in ["forkafterauthentication", "stdinnull"] {
+            assert_eq!(
+                read_config(&conf(&[&format!("{key} yes")])),
+                Outcome::PassThrough,
+                "{key}"
+            );
+            assert_eq!(read_config(&conf(&[&format!("{key} no")])), STAY, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_session_gets_the_users_options_without_those_of_the_login() {
+        for l in ["J", "L", "R", "D", "w"] {
+            let apart = format!("-{l}");
+            let joined = format!("-{l}a,b");
+            let bundled = format!("-vC{l}");
+            for (words, left) in [
+                (vec![apart.as_str(), "x"], vec![]),
+                (vec![joined.as_str()], vec![]),
+                (vec![bundled.as_str(), "x"], vec!["-vC"]),
+                (vec![apart.as_str(), "-v"], vec![]),
+            ] {
+                let mut given = words.clone();
+                given.extend(["-l", "-L"]);
+                let mut wanted = left.clone();
+                wanted.extend(["-l", "-L"]);
+                assert_eq!(session_args(&os(&given)), os(&wanted), "{given:?}");
+                let mut given = vec!["-p22", "-o", "-Jx"];
+                given.extend(&words);
+                let mut wanted = vec!["-p22", "-o", "-Jx"];
+                wanted.extend(&left);
+                assert_eq!(session_args(&os(&given)), os(&wanted), "{given:?}");
+            }
+        }
+        let kept = [
+            "-4",
+            "-i",
+            "key",
+            "-oProxyJump=a",
+            "-o",
+            "LocalForward 1 h:2",
+            "-F",
+            "-L",
+            "-vvl",
+            "-D",
+        ];
+        assert_eq!(session_args(&os(&kept)), os(&kept));
+    }
+
+    #[test]
+    fn the_session_term_is_xterm_except_for_screen_and_tmux() {
+        for (given, wanted) in [
+            (Some("screen-256color"), "screen-256color"),
+            (Some("tmux-256color"), "tmux-256color"),
+            (Some("screen"), "xterm-256color"),
+            (Some("vt100"), "xterm-256color"),
+            (None, "xterm-256color"),
+        ] {
+            assert_eq!(session_term(given.map(OsStr::new)), wanted, "{given:?}");
+        }
     }
 
     // --- rule 1: the table of options

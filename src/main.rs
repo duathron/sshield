@@ -1,16 +1,19 @@
 mod args;
+mod login;
 mod pty;
-#[allow(dead_code)] // wired up with the login
 mod runtime_dir;
 mod ssh;
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io::IsTerminal;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::ExitCode;
 
 use args::{Outcome, Plan, Request};
+use login::LoginError;
+use pty::Ending;
+use runtime_dir::RuntimeDir;
 
 /// The exit status of a failure of the tool itself, the one `ssh` uses for its own errors.
 const FAILED: u8 = 255;
@@ -74,18 +77,65 @@ fn session(args: &[OsString], request: &Request) -> ExitCode {
     }
 }
 
+/// Log in on the user's terminal, then run the session over that connection, and leave nothing behind.
 fn run_session(ssh: &Path, request: &Request, escape: Option<u8>) -> ExitCode {
-    let mut words: Vec<&[u8]> = vec![ssh.as_os_str().as_bytes()];
-    words.extend(request.ssh_args.iter().map(|a| a.as_bytes()));
-    words.extend([&b"-t"[..], b"--", request.host.as_bytes()]);
-    let argv: Result<Vec<CString>, _> = words.into_iter().map(CString::new).collect();
-    let Ok(argv) = argv else {
-        return fail("shld: an argument contains a NUL byte");
-    };
-    match pty::run(&argv, escape, &mut |_output| {}) {
+    match shared_session(ssh, request, escape) {
         Ok(ending) => pty::end_like(ending),
-        Err(e) => fail(&format!("shld: {e}")),
+        Err(message) => fail(&message),
     }
+}
+
+fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<Ending, String> {
+    let own = |e: std::io::Error| format!("shld: {e}");
+    // First, so that no signal ends the tool while there is something to remove. Dropped after the directory.
+    let _signals = pty::Signals::install().map_err(own)?;
+    let dir = RuntimeDir::create()
+        .map_err(|e| format!("shld: cannot create a directory in /tmp: {e}"))?;
+    if let Some(sig) = pty::killed() {
+        return Ok(Ending::Signal(sig));
+    }
+    let result = match login::open(ssh, request, &dir) {
+        Ok(Ending::Exit(0)) if pty::killed().is_none() => {
+            session_over(ssh, request, &dir, escape).map_err(own)
+        }
+        Ok(ending) => Ok(ending),
+        Err(LoginError::Run(e)) => Err(format!("shld: cannot run ssh: {e}")),
+        Err(LoginError::Gone) => {
+            Err("shld: the connection closed before the session started".to_string())
+        }
+    };
+    login::close(ssh, &dir);
+    // A failed login ends the way `ssh` ended, also after Ctrl-C. SIGTERM and SIGHUP end the tool by that signal, and so
+    // does any of the four once the login is through.
+    match (pty::killed(), &result) {
+        (Some(sig @ (pty::sys::SIGTERM | pty::sys::SIGHUP)), _)
+        | (Some(sig), Ok(Ending::Exit(0))) => Ok(Ending::Signal(sig)),
+        _ => result,
+    }
+}
+
+fn session_over(
+    ssh: &Path,
+    request: &Request,
+    dir: &RuntimeDir,
+    escape: Option<u8>,
+) -> std::io::Result<Ending> {
+    let mut words: Vec<&OsStr> = vec![ssh.as_os_str(), OsStr::new("-S"), dir.socket().as_os_str()];
+    // The own options come first: `ssh` keeps the first value it gets. If the shared connection is gone, `ProxyCommand`
+    // makes a new one impossible. `ClearAllForwardings` covers `Tunnel` too.
+    for option in [
+        "ControlMaster=no",
+        "ProxyCommand=false",
+        "ClearAllForwardings=yes",
+        "PermitLocalCommand=no",
+    ] {
+        words.extend([OsStr::new("-o"), OsStr::new(option)]);
+    }
+    let users = args::session_args(&request.ssh_args);
+    words.extend(users.iter().map(|a| a.as_os_str()));
+    words.extend([OsStr::new("-t"), OsStr::new("--"), request.host.as_os_str()]);
+    let term = args::session_term(std::env::var_os("TERM").as_deref());
+    pty::run(&login::c_strings(&words)?, term, escape, &mut |_output| {})
 }
 
 fn fail(message: &str) -> ExitCode {

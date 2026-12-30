@@ -25,7 +25,15 @@ from pathlib import Path
 
 import cases
 import pytest
-from helpers import lab_processes, wait_for
+from helpers import (
+    below,
+    discard_runtime_dirs,
+    lab_processes,
+    process_table,
+    runtime_dirs_in,
+    session_words,
+    wait_for,
+)
 from stub_ssh import burst_data
 
 HERE = Path(__file__).resolve().parent
@@ -106,6 +114,7 @@ class Session:
         """`argv` replaces the command (`shld` or plain `ssh` against the lab sshd, with the real `ssh` found in PATH);
         by default it is `shld` with the stand-in for `ssh`."""
         self.dir = directory
+        self.made: set[Path] = set()
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.saved = termios.tcgetattr(self.slave)
@@ -186,6 +195,7 @@ class Session:
     def hangup(self) -> None:
         """The terminal goes away, as when its window is closed: the master side is closed. The stand-in for the shell
         is hung up too (it leads the session), so nothing more is reported."""
+        self.note_runtime_dirs()  # while the tool is still there to be looked at
         spare = os.open(os.devnull, os.O_RDONLY)
         os.dup2(spare, self.master)  # closes the master, and keeps the number for `close`
         os.close(spare)
@@ -229,12 +239,24 @@ class Session:
         os.write(self.commands, b"fg\n")
         assert self.wait_report(("FG",)), "the shell did not bring the job to the foreground"
 
+    def note_runtime_dirs(self) -> None:
+        """Which runtime directories the tool of this session uses: read from the calls of its own `ssh`."""
+        calls = self.dir / "login-calls"
+        if calls.exists():
+            self.made |= runtime_dirs_in(calls.read_text())
+        family = below(self.pid)
+        for pid, (_ppid, _stat, command) in process_table().items():
+            if pid in family:
+                self.made |= runtime_dirs_in(command)
+
     def send(self, sig: int) -> None:
         assert self.pid > 1
+        self.note_runtime_dirs()
         os.kill(self.pid, sig)  # the process the shell stand-in started for this test
 
     def close(self) -> None:
         if self.result is None:
+            self.note_runtime_dirs()
             os.write(self.commands, b"term\n")  # the way a user ends it; SIGKILL below only if that did not work
             if self.wait_report(("EXIT", "SIGNALED"), 5) is None:
                 os.write(self.commands, b"kill\n")
@@ -249,6 +271,8 @@ class Session:
         os.close(self.master)
         os.close(self.slave)
         os.close(self.reports.fd)
+        self.note_runtime_dirs()
+        discard_runtime_dirs(self.made)
         assert wait_for(lambda: not lab_processes(self.dir), 8), f"left behind: {lab_processes(self.dir)}"
 
     def __enter__(self) -> Session:
@@ -360,7 +384,7 @@ def test_ssh_gets_the_arguments_and_the_environment_unchanged(tmp_path):
     with Session(tmp_path, "report") as s:
         session_up(s)
         report = json.loads((tmp_path / "report.json").read_text())
-        assert report["argv"] == ["-F", str(tmp_path / "config"), "-t", "--", "lab"]
+        assert session_words(report["argv"]) == ["-F", str(tmp_path / "config"), "-t", "--", "lab"]
         assert report["env_marker"] == "marker-é-1"
         assert report["is_tty"] == [True, True, True]
         s.type(b"q")

@@ -11,6 +11,7 @@
 //! process sends to it can never hit a stranger.
 
 mod escape;
+mod job;
 pub(crate) mod sys;
 
 use std::ffi::CString;
@@ -22,6 +23,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use escape::{Action, Escape};
+pub use job::run_job;
 
 /// How the session ended: `ssh` exited with a status, or it was ended by a signal.
 #[derive(Debug, PartialEq, Eq)]
@@ -38,10 +40,14 @@ pub enum Ending {
 /// signal, whatever `ssh` did.
 pub fn run(
     argv: &[CString],
+    term_name: &str,
     escape: Option<u8>,
     sink: &mut dyn FnMut(&[u8]),
 ) -> io::Result<Ending> {
-    let exec = sys::Exec::new(argv, environment())?;
+    let mut env = environment();
+    env.retain(|entry| !entry.as_bytes().starts_with(b"TERM="));
+    env.extend(CString::new(format!("TERM={term_name}")));
+    let exec = sys::Exec::new(argv, env)?;
     let mut term = TermGuard::new(sys::STDIN).map_err(|e| match e.raw_os_error() {
         Some(libc::ENOTTY | libc::ENODEV | libc::EINVAL) => {
             io::Error::new(e.kind(), "standard input is not a terminal")
@@ -60,6 +66,11 @@ pub fn run(
         if !was.is_ignored() {
             sys::set_handler(*sig, on_signal)?;
         }
+    }
+
+    // Asked to end before this point: nothing is started.
+    if let Some(sig) = killed() {
+        return Ok(Ending::Signal(sig));
     }
 
     // Raw mode first: started in the background, this is where the tool stops (SIGTTOU), like `ssh`, before anything else
@@ -193,6 +204,21 @@ const EV_SIZE: usize = 8;
 
 // async-signal-safe: begin
 
+/// The child of `run_job`, between `fork` and `exec`: every signal back to what `exec` would make of it, the mask and
+/// the rest as the tool was started, then the program.
+fn job_child(exec: &sys::Exec, mask: &sys::Mask) -> ! {
+    for sig in CAUGHT {
+        if sys::disposition(sig).is_ok_and(|now| !now.is_ignored()) {
+            let _ = sys::set_default(sig);
+        }
+    }
+    sys::put_back_start_state();
+    if sys::set_mask(mask).is_ok() {
+        let _ = exec.run();
+    }
+    sys::exit_now(255)
+}
+
 fn monitor_process(c: &Child) -> ! {
     let code =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| monitor_body(c))).unwrap_or(1);
@@ -310,9 +336,69 @@ const CAUGHT: [c_int; 6] = [
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
+/// The first signal that asked the tool to end, 0 for none.
+static KILLED: AtomicI32 = AtomicI32::new(0);
+/// The child of `run_job` while there is one, 0 otherwise.
+static CHILD: AtomicI32 = AtomicI32::new(0);
+/// The pid of the tool, once `Signals` is installed.
+static OWNER: AtomicI32 = AtomicI32::new(0);
+
 extern "C" fn on_signal(sig: c_int) {
+    let owner = OWNER.load(Ordering::SeqCst);
+    if owner != 0 && sys::getpid() != owner {
+        // A forked child before its `exec`: the signal does what it does by default.
+        let _ = sys::set_default(sig);
+        let _ = sys::raise(sig);
+        return;
+    }
+    if matches!(sig, sys::SIGHUP | sys::SIGTERM | sys::SIGINT | sys::SIGQUIT) {
+        let _ = KILLED.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    // Ctrl-C and Ctrl-\ reach the child by themselves.
+    if matches!(sig, sys::SIGHUP | sys::SIGTERM) {
+        let child = CHILD.load(Ordering::SeqCst);
+        if child > 0 {
+            sys::pass_on(child, sig);
+        }
+    }
     PENDING.fetch_or(1 << (sig as u32 & 31), Ordering::SeqCst);
     sys::wake(WAKE_FD.load(Ordering::SeqCst));
+}
+
+/// The first of SIGHUP, SIGTERM, SIGINT and SIGQUIT that the tool got.
+pub fn killed() -> Option<c_int> {
+    Some(KILLED.load(Ordering::SeqCst)).filter(|sig| *sig != 0)
+}
+
+/// The signals that ask the tool to end are caught for as long as this value lives, so that it can remove what it made.
+/// One that was ignored when the tool started stays ignored.
+pub struct Signals {
+    original: Original,
+}
+
+impl Signals {
+    pub fn install() -> io::Result<Signals> {
+        let signals = Signals {
+            original: Original::read()?,
+        };
+        OWNER.store(sys::getpid(), Ordering::SeqCst);
+        for sig in [sys::SIGHUP, sys::SIGTERM, sys::SIGINT, sys::SIGQUIT] {
+            if signals
+                .original
+                .of(sig)
+                .is_some_and(|was| !was.is_ignored())
+            {
+                sys::set_handler(sig, on_signal)?;
+            }
+        }
+        Ok(signals)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        self.original.restore_all();
+    }
 }
 
 fn has(pending: u32, sig: c_int) -> bool {

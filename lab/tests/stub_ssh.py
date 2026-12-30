@@ -18,6 +18,10 @@ Modes:
 A call with `-G` (the tool asks for the configuration before it opens a session) is answered first, in every mode: the
 call is appended to `g-calls` in STUB_DIR, STUB_G_STDERR goes to stderr, the text of the file STUB_G_OUTPUT to stdout,
 and the status is STUB_G_STATUS (default 0).
+
+The other calls around a session are answered too, in every mode: the login (`-fN`) is appended to `login-calls` and
+does what STUB_LOGIN says (see `login`; by default it ends with status 0), `-O check` ends with STUB_CHECK (default 0),
+`-O exit` with status 0. The modes are what the session call does.
 """
 
 from __future__ import annotations
@@ -70,6 +74,7 @@ def report(directory: Path) -> None:
         "tcpgrp": os.tcgetpgrp(0),
         "fds": open_fds(),
         "argv": sys.argv[1:],
+        "term": os.environ.get("TERM"),
         "env_marker": os.environ.get("SHLD_TEST_MARKER"),
         "is_tty": [os.isatty(fd) for fd in (0, 1, 2)],
         "ignored": sorted(
@@ -103,12 +108,43 @@ def answer_g(directory: Path) -> int:
     return int(os.environ.get("STUB_G_STATUS", "0"))
 
 
+def login(directory: Path) -> int:
+    """STUB_LOGIN: empty (success), `exit:N`, `die:SIG`, or `wait` (as at a prompt, until SIGTERM or SIGHUP)."""
+    (directory / "login-term").write_text(os.environ.get("TERM", ""))
+    what, _, number = os.environ.get("STUB_LOGIN", "").partition(":")
+    if what == "exit":
+        return int(number)
+    if what == "die":
+        signal.signal(int(number), signal.SIG_DFL)
+        os.kill(os.getpid(), int(number))
+        time.sleep(5)
+        return 99
+    if what == "wait":
+        got: list[int] = []
+        signal.signal(signal.SIGTERM, lambda signum, _frame: got.append(signum))
+        signal.signal(signal.SIGHUP, lambda signum, _frame: got.append(signum))
+        write_all(1, b"PROMPT")
+        end = time.monotonic() + 20
+        while not got and time.monotonic() < end:
+            time.sleep(0.02)
+        for signum in got[:1]:
+            (directory / f"login-got-{signal.Signals(signum).name[3:]}").write_text("1")
+        return 1
+    return 0
+
+
 def main() -> int:
     mode = os.environ.get("STUB_MODE", "exit")
     arg = os.environ.get("STUB_ARG", "")
     directory = Path(os.environ.get("STUB_DIR", "."))
     if "-G" in sys.argv[1:]:
         return answer_g(directory)
+    if sys.argv[1:4] == ["-F", "/dev/null", "-S"]:  # the tool's own `-O check` and `-O exit`
+        return int(os.environ.get("STUB_CHECK", "0")) if "check" in sys.argv else 0
+    if sys.argv[1:3] == ["-M", "-S"]:
+        with (directory / "login-calls").open("a") as calls:
+            calls.write(json.dumps(sys.argv[1:]) + "\n")
+        return login(directory)
     for number in filter(None, os.environ.get("STUB_IGNORE", "").split(",")):
         signal.signal(int(number), signal.SIG_IGN)  # what `nohup` or a shell would have left
     if mode == "exit":

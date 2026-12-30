@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import contextlib
 import os
-import subprocess
 import sys
 
+from helpers import below, process_table  # noqa: F401  (`below` is used by the tests, through this module)
 from server import lab
 from test_session import Session, shld
 
@@ -20,32 +20,6 @@ def argv_for(client: str, lb) -> list[str]:
     if client == "ssh":
         return ["ssh", "-F", str(lb.config), "-t", lb.host]
     return [shld(), "-F", str(lb.config), lb.host]
-
-
-def process_table() -> dict[int, tuple[int, str, str]]:
-    out = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,stat=,command="], capture_output=True, text=True, timeout=10, check=True
-    ).stdout
-    table = {}
-    for line in out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4:
-            table[int(parts[0])] = (int(parts[1]), parts[2], parts[3])
-    return table
-
-
-def below(pid: int) -> list[int]:
-    """All live descendants of `pid` (zombies do not count)."""
-    table = process_table()
-    found, todo = [], [pid]
-    while todo:
-        parent = todo.pop()
-        for child, (ppid, stat, _) in table.items():
-            if ppid == parent and child not in found:
-                todo.append(child)
-                if not stat.startswith("Z"):
-                    found.append(child)
-    return found
 
 
 def alive_pids(pids: list[int]) -> list[int]:

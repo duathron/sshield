@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from helpers import wait_for
+from helpers import session_words, wait_for
 from test_session import HERE, Session, _path_with_stub, session_up, shld
 
 STUB_C = HERE / "stub_exec.c"
@@ -383,7 +383,8 @@ def test_ssh_dash_G_runs_once_with_the_arguments_of_the_user_before_a_session(tm
         s.type(b"q")
         assert s.end() == ("exited", 0)
     assert [json.loads(line) for line in g_calls(tmp_path)] == [["-p", "22", "-v", "-A", "-G", "--", "web01"]]
-    assert json.loads((tmp_path / "report.json").read_text())["argv"] == ["-p", "22", "-v", "-A", "-t", "--", "web01"]
+    words = session_words(json.loads((tmp_path / "report.json").read_text())["argv"])
+    assert words == ["-p", "22", "-v", "-A", "-t", "--", "web01"]
 
 
 def config_file(tmp_path, text: str) -> dict[str, str]:

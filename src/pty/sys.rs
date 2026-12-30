@@ -334,7 +334,7 @@ static START_STATE: extern "C" fn() = read_start_state;
 static START_STATE: extern "C" fn() = read_start_state;
 
 /// Give back to the process what it had at the start, as far as the Rust runtime changed it.
-fn put_back_start_state() {
+pub fn put_back_start_state() {
     let _ = if SIGPIPE_IGNORED_AT_START.load(Ordering::Relaxed) {
         set_ignored(SIGPIPE)
     } else {
@@ -409,10 +409,11 @@ fn info_status(info: &libc::siginfo_t) -> c_int {
 }
 
 /// Take the report of a stop off a child, so that `peek_child` does not give it again.
-pub fn consume_stop(pid: Pid) -> io::Result<()> {
+pub fn consume_stop(pid: Pid) -> io::Result<bool> {
     let mut status: c_int = 0;
     // SAFETY: `status` is a valid int for waitpid to fill in.
-    check(unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) }).map(|_| ())
+    check(unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) })
+        .map(|found| found == pid)
 }
 
 /// Reap a child that has ended. Returns when it is gone.
@@ -586,6 +587,18 @@ pub fn wake(fd: Fd) {
     // SAFETY: `place` is the address of this thread's errno.
     let saved = unsafe { *place };
     let _ = write(fd, &[1]);
+    // SAFETY: as above.
+    unsafe { *place = saved };
+}
+
+/// Send `sig` to a child from inside a signal handler, followed by SIGCONT: a stopped process gets a signal only when it
+/// continues. Leaves `errno` as it was. A pid of 1 or less is refused, as in `kill`.
+pub fn pass_on(pid: Pid, sig: c_int) {
+    let place = errno_location();
+    // SAFETY: `place` is the address of this thread's errno.
+    let saved = unsafe { *place };
+    let _ = kill(pid, sig);
+    let _ = kill(pid, SIGCONT);
     // SAFETY: as above.
     unsafe { *place = saved };
 }
