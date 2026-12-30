@@ -175,9 +175,8 @@ fn monitor_body(c: &Child) -> i32 {
     for sig in CAUGHT {
         let _ = sys::set_default(sig);
     }
-    // Hang-ups and background writes must not reach the monitor: it is the session leader, and `ssh` has to be able to
-    // take the foreground of the PTY.
-    let _ = sys::set_ignored(sys::SIGHUP);
+    // Background writes must not stop the monitor: `ssh` has to be able to take the foreground of the PTY. A hang-up
+    // does reach it: if the main process is gone, the monitor and `ssh` go with it.
     let _ = sys::set_ignored(sys::SIGTTOU);
     if sys::set_mask(c.mask).is_err() {
         return 1;
