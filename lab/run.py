@@ -2,6 +2,9 @@
 
     python3 lab/run.py --server inetd|loopback --target ssh|ssh-forced|shld|fault:NAME [--group G ...] [--json FILE]
                        [--group-timeout SECONDS]
+    python3 lab/run.py --server inetd|loopback --target NAME --repeat N
+
+`--repeat N` runs no table case but N times "Ctrl-Z at the passphrase prompt, `fg`, passphrase" (J2), in one worker.
 
 The target `shld` runs the binary of `SHLD_BIN` (default `target/debug/shld`); `ssh-forced` and `shld` use a lab sshd
 with `ForceCommand` (see `cases.TARGETS`).
@@ -27,11 +30,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from cases import CASES, Result, lookup_target, run_group
+from cases import CASES, Result, lookup_target, repeat_cases, run_group, run_repeat
 from server import STOP_BUDGET, lab
 from term import CLOSE_BUDGET, signal_group
 
 GROUP_TIMEOUT = 60.0
+REPEAT = "repeat"  # the name of the one group of `--repeat N`
+REPEAT_SECONDS = 10.0  # time allowed for each of its runs
 # Seconds between SIGTERM and SIGKILL for a worker: its cleanup is one `Terminal.close()` (a worker has one terminal
 # open at a time), then the stop of the lab daemon, then the removal of the directory and the exit (CLEANUP_SLACK).
 # Built from the constants of those steps, so that changing one of them changes this wait too.
@@ -81,7 +86,7 @@ def write_json(path: str, text: str) -> str | None:
 # --- worker: one group, one lab
 
 
-def _worker(group: str, kind: str, target_name: str) -> int:
+def _worker(group: str, kind: str, target_name: str, runs: int) -> int:
     def stop(_signum: int, _frame: Any) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)  # cleanup must finish: a second signal is ignored
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -103,9 +108,12 @@ def _worker(group: str, kind: str, target_name: str) -> int:
         target = lookup_target(target_name)
         with lab(kind, force_command=target.force_command) as lb:
             secrets = ((lb.passphrase, "PASSPHRASE"), (str(lb.dir), "LAB"))
-            results = run_group(group, target, lb, on_result=emit)
-            for res in results[emitted:]:  # a run_group that does not call on_result
-                emit(res)
+            if group == REPEAT:
+                run_repeat(runs, target, lb, on_result=emit)
+            else:
+                results = run_group(group, target, lb, on_result=emit)
+                for res in results[emitted:]:  # a run_group that does not call on_result
+                    emit(res)
         print("D", flush=True)
         return 0
     except Terminated:
@@ -169,8 +177,10 @@ class _Group:
                 self.noise = (self.noise + line + "\n")[-300:]
 
 
-def _spawn(group: str, kind: str, target: str) -> _Group:
+def _spawn(group: str, kind: str, target: str, runs: int = 0) -> _Group:
     cmd = [sys.executable, SCRIPT, "--worker", group, "--server", kind, "--target", target]
+    if runs:
+        cmd += ["--repeat", str(runs)]
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -209,7 +219,9 @@ def _collect(groups: list[_Group], limit: float) -> set[str]:
     return {g.name for g in groups if not g.eof}
 
 
-def _problems_and_rows(groups: list[_Group], timed_out: set[str], wanted: list[str]) -> tuple[list[str], list[dict]]:
+def _problems_and_rows(
+    groups: list[_Group], timed_out: set[str], wanted: list[str], table: dict[str, tuple[str, ...]]
+) -> tuple[list[str], list[dict]]:
     problems: list[str] = []
     rows: list[dict] = []
     for name in wanted:
@@ -218,7 +230,7 @@ def _problems_and_rows(groups: list[_Group], timed_out: set[str], wanted: list[s
         for r in g.results:
             by_name.setdefault(r.case, []).append(r)
         for case in by_name:
-            if case not in CASES[name]:
+            if case not in table[name]:
                 problems.append(f"{name}: unexpected case {case!r}")
         if name in timed_out:
             why = "TIMEOUT"
@@ -228,9 +240,9 @@ def _problems_and_rows(groups: list[_Group], timed_out: set[str], wanted: list[s
             why = f"worker ended without finishing (status {g.proc.returncode}) {g.noise.strip()}"
         else:
             why = "missing"
-        if why != "missing" or any(case not in by_name for case in CASES[name]):
+        if why != "missing" or any(case not in by_name for case in table[name]):
             problems.append(f"{name}: {why}")
-        for case in CASES[name]:
+        for case in table[name]:
             found = by_name.get(case, [])
             if len(found) > 1:
                 problems.append(f"{name}: case {case!r} came twice")
@@ -248,13 +260,17 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--server", choices=("inetd", "loopback"), required=True)
     ap.add_argument("--target", required=True)
     ap.add_argument("--group", action="append", choices=sorted(CASES), help="repeat for several groups")
+    ap.add_argument("--repeat", type=int, default=0, metavar="N", help="J2: N runs of ctrl-z, fg, passphrase")
     ap.add_argument("--json", dest="json_file")
     ap.add_argument("--group-timeout", type=float, default=GROUP_TIMEOUT)
     ap.add_argument("--worker", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     if args.worker:
-        return _worker(args.worker, args.server, args.target)
+        return _worker(args.worker, args.server, args.target, args.repeat)
+    if args.repeat < 0 or (args.repeat and args.group):
+        print("run.py: --repeat takes a positive number and no --group", file=sys.stderr)
+        return 2
     try:
         lookup_target(args.target)
     except ValueError as exc:
@@ -265,6 +281,11 @@ def main(argv: list[str]) -> int:
         return 2
 
     wanted = [g for g in CASES if g in args.group] if args.group else list(CASES)  # table order, each once
+    table, limit = CASES, args.group_timeout
+    if args.repeat:
+        wanted = [REPEAT]
+        table = {REPEAT: repeat_cases(args.repeat)}
+        limit = max(limit, REPEAT_SECONDS * args.repeat)
     groups: list[_Group] = []
     timed_out: set[str] = set()
     interrupted = False
@@ -274,8 +295,8 @@ def main(argv: list[str]) -> int:
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        groups = [_spawn(g, args.server, args.target) for g in wanted]
-        timed_out = _collect(groups, args.group_timeout)
+        groups = [_spawn(g, args.server, args.target, args.repeat) for g in wanted]
+        timed_out = _collect(groups, limit)
     except KeyboardInterrupt:
         interrupted = True
     finally:
@@ -290,7 +311,7 @@ def main(argv: list[str]) -> int:
         print("INTERRUPTED: workers ended")
         return 2
 
-    problems, rows = _problems_and_rows(groups, timed_out, wanted)
+    problems, rows = _problems_and_rows(groups, timed_out, wanted, table)
     lines = []
     for row in rows:
         mark = "ok" if row["ok"] else "FAIL"

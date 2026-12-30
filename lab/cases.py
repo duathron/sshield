@@ -133,18 +133,25 @@ def _fault_target(fault: str) -> Target:
     return Target(f"fault:{fault}", command, TARGETS["ssh"].prompt, 143)  # our wrapper dies of SIGTERM: 128 + 15
 
 
+def _early_stop(config: Path) -> str:
+    script = Path(__file__).with_name("early_stop.py")
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(config))} {HOST}"
+
+
 def lookup_target(name: str) -> Target:
     """The one place that turns `--target` into a Target. Raises ValueError for a name we do not know."""
     if name == "shld" and not shld_binary().is_file():
         raise ValueError(f"target 'shld': {shld_binary()} is not a file (build it, or set SHLD_BIN)")
     if name in TARGETS:
         return TARGETS[name]
+    if name == "early-stop":  # the null control of `run.py --repeat`
+        return Target(name, _early_stop, TARGETS["ssh"].prompt, 143)
     if name.startswith("fault:"):
         fault = name.removeprefix("fault:")
         if fault in FAULT_NAMES:
             return _fault_target(fault)
         raise ValueError(f"target {name!r}: unknown fault {fault!r}; known: {', '.join(FAULT_NAMES)}")
-    raise ValueError(f"unknown target {name!r} (known: ssh, ssh-forced, shld, fault:<name>)")
+    raise ValueError(f"unknown target {name!r} (known: ssh, ssh-forced, shld, early-stop, fault:<name>)")
 
 
 Check = Callable[[], tuple[bool, str]]
@@ -482,3 +489,57 @@ def run_group(group: str, target: Target, lab: Lab, on_result: Callable[[Result]
     if got != list(CASES[group]):
         raise RuntimeError(f"group {group!r} ran {got}, expected {list(CASES[group])}")
     return rec.results
+
+
+# --- J2: Ctrl-Z at the passphrase prompt, `fg`, passphrase, many times (`run.py --repeat N`)
+
+
+def _ctrl_z_fg_login(target: Target, lab: Lab) -> tuple[bool, str]:
+    """One run in a shell of its own. The passphrase is typed only after the prompt has come back: `ssh` writes it again
+    when it goes on after a stop."""
+    t = _local(lab)
+    try:
+
+        def shows() -> bool:
+            return lab.passphrase in t.text() or lab.passphrase in t.seen()
+
+        t.send(target.command(lab.config_locked) + "\r")
+        if not t.expect("passphrase", 10):
+            return _verdict(False, t, "no passphrase prompt")
+        _settle(t)
+        t.send("\x1a")
+        if not (t.expect("uspended", 5) and t.expect(LOCAL_PROMPT, 5)):
+            return _verdict(False, t, "not suspended at the passphrase prompt")
+        t.send("fg\r")
+        if not t.expect("passphrase", 10):
+            return _verdict(False, t, "no passphrase prompt again after fg")
+        _settle(t)
+        t.send(lab.passphrase + "\r")
+        remote = t.expect(target.prompt, 20)
+        if shows():
+            return False, "the passphrase showed up in the terminal text"
+        if not remote:
+            return _verdict(False, t, "no remote prompt after the passphrase")
+        t.send("exit\r")
+        if not t.expect(LOCAL_PROMPT, 10):
+            return _verdict(False, t, "no local prompt after exit")
+        t.send('echo "st=$? jobs=($(jobs))"\r')
+        ok = t.expect(r"st=0 jobs=\(\)", 5)
+        if shows():
+            return False, "the passphrase showed up in the terminal text"
+        return _verdict(ok, t, "not ended with status 0 and no job left")
+    finally:
+        t.close()
+
+
+def repeat_cases(runs: int) -> tuple[str, ...]:
+    return tuple(f"ctrl-z fg passphrase {n:02d}" for n in range(1, runs + 1))
+
+
+def run_repeat(runs: int, target: Target, lab: Lab, on_result: Callable[[Result], None] | None = None) -> None:
+    for name in repeat_cases(runs):
+        start = time.monotonic()
+        ok, detail = _ctrl_z_fg_login(target, lab)
+        result = Result(name, ok, detail, round(time.monotonic() - start, 2))
+        if on_result:
+            on_result(result)
