@@ -1,0 +1,891 @@
+//! The session: `ssh` runs in a PTY of its own, and this process copies bytes between that PTY and the user's terminal.
+//!
+//! Three processes:
+//! - the main process (this one) stays in the user's process group, so the shell sees ONE job. It owns the terminal.
+//! - the monitor is the session leader of the PTY. It keeps the process group of `ssh` from being orphaned (an orphaned
+//!   group cannot be stopped), starts `ssh`, and reports over a pipe: its pid, every stop, and its end.
+//! - `ssh` runs in a group of its own, the foreground group of the PTY.
+//!
+//! A second pipe goes the other way and carries no data: the monitor does not reap `ssh` until the main process has read
+//! the end and closed it. Until then `ssh` stays a zombie and its pid cannot belong to anyone else, so a signal the main
+//! process sends to it can never hit a stranger.
+
+mod escape;
+mod sys;
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::raw::c_int;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+use escape::{Action, Escape};
+
+/// How the session ended: `ssh` exited with a status, or it was ended by a signal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ending {
+    Exit(i32),
+    Signal(i32),
+}
+
+/// Run `argv` (`argv[0]` is the program, used as it stands) in a PTY of its own and give it the user's terminal.
+///
+/// `sink` gets every chunk of output of the program before it goes to the terminal. `escape` is the escape character
+/// (`None`: none). Returns when the program has ended and all its output is on the terminal; the terminal is back in
+/// the mode it was in before. If the tool was asked to end by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that
+/// signal, whatever `ssh` did.
+pub fn run(
+    argv: &[CString],
+    escape: Option<u8>,
+    sink: &mut dyn FnMut(&[u8]),
+) -> io::Result<Ending> {
+    let exec = sys::Exec::new(argv, environment())?;
+    let mut term = TermGuard::new(sys::STDIN).map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOTTY | libc::ENODEV | libc::EINVAL) => {
+            io::Error::new(e.kind(), "standard input is not a terminal")
+        }
+        _ => io::Error::new(e.kind(), format!("cannot read the terminal settings: {e}")),
+    })?;
+    let original = Original {
+        hup: sys::disposition(sys::SIGHUP)?,
+        ttou: sys::disposition(sys::SIGTTOU)?,
+    };
+
+    let (wake_r, wake_w) = sys::pipe_cloexec()?;
+    sys::set_nonblocking(wake_r.as_raw_fd())?;
+    sys::set_nonblocking(wake_w.as_raw_fd())?;
+    PENDING.store(0, Ordering::SeqCst);
+    WAKE_FD.store(wake_w.as_raw_fd(), Ordering::SeqCst);
+    for sig in CAUGHT {
+        sys::set_handler(sig, on_signal)?;
+    }
+
+    // Raw mode first: started in the background, this is where the tool stops (SIGTTOU), like `ssh`, before anything else
+    // has been started. After `fg` it goes on from here.
+    term.enter_raw()?;
+    let size = sys::get_winsize(sys::STDIN).unwrap_or_else(|_| sys::Winsize::unknown());
+    let (master, slave) = sys::openpty(&term.saved, &size)?;
+    sys::set_nonblocking(master.as_raw_fd())?;
+    let (ev_r, ev_w) = sys::pipe_cloexec()?;
+    let (ack_r, ack_w) = sys::pipe_cloexec()?;
+    let out = Output::open();
+
+    let mask = sys::block_all()?;
+    let monitor = match sys::fork() {
+        Ok(pid) => pid,
+        Err(e) => {
+            let _ = sys::set_mask(&mask);
+            return Err(e);
+        }
+    };
+    if monitor == 0 {
+        let child = Child {
+            master: master.as_raw_fd(),
+            ev_r: ev_r.as_raw_fd(),
+            ack_w: ack_w.as_raw_fd(),
+            wake_r: wake_r.as_raw_fd(),
+            wake_w: wake_w.as_raw_fd(),
+            slave: slave.as_raw_fd(),
+            ev_w: ev_w.as_raw_fd(),
+            ack_r: ack_r.as_raw_fd(),
+            exec: &exec,
+            original: &original,
+            mask: &mask,
+        };
+        monitor_process(&child);
+    }
+    sys::set_mask(&mask)?;
+    drop((slave, ev_w, ack_r));
+
+    let mut state = State {
+        term,
+        master,
+        events: ev_r,
+        ack: Some(ack_w),
+        original,
+        wake: wake_r,
+        _wake_w: wake_w,
+        out,
+        monitor,
+        ssh: None,
+        ended: None,
+        killed: 0,
+        abandon: false,
+        master_open: true,
+        events_open: true,
+        stdin_open: true,
+        out_q: Queue::new(),
+        in_q: Queue::new(),
+        escape: Escape::new(escape),
+        sink,
+        event_bytes: Vec::new(),
+    };
+    state.copy_size();
+    let result = state.event_loop();
+    state.term.leave_raw();
+    result?;
+    state.finish()
+}
+
+// --- the monitor, in the forked process
+
+// The monitor and the code that starts `ssh` run between `fork` and `exec`: only async-signal-safe calls, nothing is
+// allocated, nothing is formatted, no destructor runs (the process leaves through `exit_now`). `tests/` scans the text
+// between the two marker lines for what must not appear there.
+
+struct Child<'a> {
+    master: sys::Fd,
+    ev_r: sys::Fd,
+    ack_w: sys::Fd,
+    wake_r: sys::Fd,
+    wake_w: sys::Fd,
+    slave: sys::Fd,
+    ev_w: sys::Fd,
+    ack_r: sys::Fd,
+    exec: &'a sys::Exec,
+    original: &'a Original,
+    mask: &'a sys::Mask,
+}
+
+/// What the dispositions of the signals the monitor changes were when the tool started: `ssh` gets them back.
+struct Original {
+    hup: sys::Disposition,
+    ttou: sys::Disposition,
+}
+
+const EV_PID: i32 = 0;
+const EV_STOP: i32 = 1;
+const EV_END: i32 = 2;
+const EV_SIZE: usize = 8;
+
+// async-signal-safe: begin
+
+fn monitor_process(c: &Child) -> ! {
+    let code =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| monitor_body(c))).unwrap_or(1);
+    sys::exit_now(code)
+}
+
+fn monitor_body(c: &Child) -> i32 {
+    for fd in [c.master, c.ev_r, c.ack_w, c.wake_r, c.wake_w] {
+        sys::close(fd);
+    }
+    for sig in CAUGHT {
+        let _ = sys::set_default(sig);
+    }
+    // Hang-ups and background writes must not reach the monitor: it is the session leader, and `ssh` has to be able to
+    // take the foreground of the PTY.
+    let _ = sys::set_ignored(sys::SIGHUP);
+    let _ = sys::set_ignored(sys::SIGTTOU);
+    if sys::set_mask(c.mask).is_err() {
+        return 1;
+    }
+    if sys::setsid().is_err() || sys::set_controlling_tty(c.slave).is_err() {
+        return 1;
+    }
+    // The monitor holds the PTY, not the user's terminal.
+    for fd in 0..3 {
+        if sys::dup2(c.slave, fd).is_err() {
+            return 1;
+        }
+    }
+    let ssh = match sys::fork() {
+        Ok(pid) => pid,
+        Err(_) => return 1,
+    };
+    if ssh == 0 {
+        ssh_process(c);
+    }
+    if !send_event(c.ev_w, EV_PID, ssh) {
+        return 1;
+    }
+    loop {
+        match sys::peek_child(ssh) {
+            Ok(sys::Peek::Stopped) => {
+                let _ = sys::consume_stop(ssh);
+                if !send_event(c.ev_w, EV_STOP, 0) {
+                    return 1;
+                }
+            }
+            Ok(sys::Peek::Ended(status)) => {
+                let _ = send_event(c.ev_w, EV_END, status);
+                wait_for_ack(c.ack_r);
+                let _ = sys::reap(ssh);
+                return 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return 1,
+        }
+    }
+}
+
+fn ssh_process(c: &Child) -> ! {
+    // A group of its own, and the foreground of the PTY. The monitor ignores SIGTTOU, which is what lets this call
+    // through from a group that is not yet the foreground.
+    if sys::new_process_group().is_err() || sys::tcsetpgrp(c.slave, sys::getpid()).is_err() {
+        sys::exit_now(126);
+    }
+    let _ = sys::restore(sys::SIGHUP, &c.original.hup);
+    let _ = sys::restore(sys::SIGTTOU, &c.original.ttou);
+    let _ = sys::set_default(sys::SIGPIPE);
+    // Standard input, output and error are the PTY already (the monitor did that); everything else of ours is
+    // close-on-exec.
+    let _ = c.exec.run();
+    sys::exit_now(127)
+}
+
+fn send_event(fd: sys::Fd, kind: i32, value: i32) -> bool {
+    let mut msg = [0u8; EV_SIZE];
+    let (head, tail) = msg.split_at_mut(4);
+    head.copy_from_slice(&kind.to_le_bytes());
+    tail.copy_from_slice(&value.to_le_bytes());
+    loop {
+        match sys::write(fd, &msg) {
+            Ok(n) => return n == EV_SIZE,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Wait until the main process has read the end and closed its side: the pipe then reads end-of-file.
+fn wait_for_ack(fd: sys::Fd) {
+    let mut b = [0u8; 1];
+    loop {
+        match sys::read(fd, &mut b) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+// async-signal-safe: end
+
+// --- signals of the main process
+
+/// The signals the main process catches. Each one only sets a bit and writes to the wake-up pipe.
+const CAUGHT: [c_int; 6] = [
+    sys::SIGHUP,
+    sys::SIGTERM,
+    sys::SIGINT,
+    sys::SIGQUIT,
+    sys::SIGWINCH,
+    sys::SIGTSTP,
+];
+
+static PENDING: AtomicU32 = AtomicU32::new(0);
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(sig: c_int) {
+    PENDING.fetch_or(1 << (sig as u32 & 31), Ordering::SeqCst);
+    sys::wake(WAKE_FD.load(Ordering::SeqCst));
+}
+
+fn has(pending: u32, sig: c_int) -> bool {
+    pending & (1 << (sig as u32 & 31)) != 0
+}
+
+// --- the terminal
+
+/// The terminal in raw mode for as long as the session runs, and back as it was on every way out, a panic included.
+struct TermGuard {
+    fd: sys::Fd,
+    saved: sys::Termios,
+    raw: sys::Termios,
+    in_raw: bool,
+}
+
+impl TermGuard {
+    fn new(fd: sys::Fd) -> io::Result<TermGuard> {
+        let saved = sys::tcgetattr(fd)?;
+        Ok(TermGuard {
+            fd,
+            saved,
+            raw: saved.raw(),
+            in_raw: false,
+        })
+    }
+
+    /// Started in the background this stops the process (SIGTTOU), like it does for `ssh`.
+    fn enter_raw(&mut self) -> io::Result<()> {
+        sys::tcsetattr(self.fd, &self.raw)?;
+        self.in_raw = true;
+        Ok(())
+    }
+
+    /// Back to the settings from before. SIGTTOU is ignored while it is done: a tool that was put in the background
+    /// must still leave the terminal as it found it.
+    fn leave_raw(&mut self) {
+        if !self.in_raw {
+            return;
+        }
+        self.in_raw = false;
+        let before = sys::disposition(sys::SIGTTOU);
+        let _ = sys::set_ignored(sys::SIGTTOU);
+        let _ = sys::tcsetattr(self.fd, &self.saved);
+        if let Ok(d) = before {
+            let _ = sys::restore(sys::SIGTTOU, &d);
+        }
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        self.leave_raw();
+    }
+}
+
+// --- output to the terminal
+
+/// Where the output goes: a second, non-blocking open of the terminal, so that a slow terminal never holds the tool up
+/// (it goes on reading the keyboard). If the terminal cannot be opened a second time: standard output as it is, in small
+/// pieces.
+struct Output {
+    fd: sys::Fd,
+    _own: Option<OwnedFd>,
+    piece: usize,
+}
+
+const SMALL_PIECE: usize = 1024;
+
+impl Output {
+    fn open() -> Output {
+        match sys::reopen_nonblocking(sys::STDOUT) {
+            Ok(own) => Output {
+                fd: own.as_raw_fd(),
+                _own: Some(own),
+                piece: usize::MAX,
+            },
+            Err(_) => Output {
+                fd: sys::STDOUT,
+                _own: None,
+                piece: SMALL_PIECE,
+            },
+        }
+    }
+}
+
+// --- the state of the loop
+
+/// Bytes waiting to be written; the front is what is written next.
+struct Queue {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Queue {
+    fn new() -> Queue {
+        Queue {
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    fn front(&self) -> &[u8] {
+        self.buf.get(self.pos..).unwrap_or(&[])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.buf.len());
+        if self.pos == self.buf.len() {
+            self.clear();
+        } else if self.pos >= 1 << 16 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.pos = 0;
+    }
+}
+
+/// How much waits before the tool stops reading from the side that fills the queue: the output of `ssh` for the
+/// terminal, the keyboard for `ssh`. What is held back stays in the kernel, so nothing is lost.
+const OUT_LIMIT: usize = 256 * 1024;
+const IN_LIMIT: usize = 256 * 1024;
+const READ_SIZE: usize = 16 * 1024;
+
+const I_STDIN: usize = 0;
+const I_OUT: usize = 1;
+const I_MASTER: usize = 2;
+const I_EVENTS: usize = 3;
+const I_WAKE: usize = 4;
+
+struct State<'a> {
+    term: TermGuard,
+    master: OwnedFd,
+    events: OwnedFd,
+    /// The write side of the pipe that tells the monitor it may reap `ssh`: closing it is the message.
+    ack: Option<OwnedFd>,
+    original: Original,
+    wake: OwnedFd,
+    _wake_w: OwnedFd,
+    out: Output,
+    monitor: sys::Pid,
+    /// The pid of `ssh` while it is known and has not ended: the only process this tool sends signals to.
+    ssh: Option<sys::Pid>,
+    /// The wait status of `ssh`, once the monitor has reported the end.
+    ended: Option<c_int>,
+    /// The first signal that asked the tool to end; the tool ends by it.
+    killed: c_int,
+    /// A signal came after `ssh` had ended: stop waiting for the rest of the output.
+    abandon: bool,
+    master_open: bool,
+    events_open: bool,
+    stdin_open: bool,
+    out_q: Queue,
+    in_q: Queue,
+    escape: Escape,
+    sink: &'a mut dyn FnMut(&[u8]),
+    event_bytes: Vec<u8>,
+}
+
+impl Drop for State<'_> {
+    /// The handlers must not write to a descriptor that is closed, or reused, after this; and the signals are as they were.
+    fn drop(&mut self) {
+        WAKE_FD.store(-1, Ordering::SeqCst);
+        for sig in CAUGHT {
+            let _ = sys::set_default(sig);
+        }
+        let _ = sys::restore(sys::SIGHUP, &self.original.hup);
+    }
+}
+
+impl State<'_> {
+    fn event_loop(&mut self) -> io::Result<()> {
+        let mut buf = vec![0u8; READ_SIZE];
+        loop {
+            self.handle_signals()?;
+            if self.finished() {
+                return Ok(());
+            }
+            if !self.events_open && self.ended.is_none() {
+                return Err(io::Error::other("the session monitor ended unexpectedly"));
+            }
+            let mut fds = self.pollfds();
+            match sys::poll(&mut fds, -1) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            self.dispatch(&fds, &mut buf)?;
+        }
+    }
+
+    /// Done when `ssh` has ended and everything it wrote is on the terminal: the PTY then reads end-of-file (the monitor
+    /// gives up the PTY after the end), and the output queue is empty. A signal after the end cuts the wait short.
+    fn finished(&self) -> bool {
+        self.ended.is_some() && ((!self.master_open && self.out_q.is_empty()) || self.abandon)
+    }
+
+    fn pollfds(&self) -> [libc::pollfd; 5] {
+        let none = libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        };
+        let mut fds = [none; 5];
+        let mut set = |i: usize, fd: sys::Fd, events: i16| {
+            if let Some(slot) = fds.get_mut(i) {
+                *slot = libc::pollfd {
+                    fd: if events == 0 { -1 } else { fd },
+                    events,
+                    revents: 0,
+                };
+            }
+        };
+        let reading = self.stdin_open && self.ended.is_none() && self.in_q.len() < IN_LIMIT;
+        set(I_STDIN, sys::STDIN, if reading { libc::POLLIN } else { 0 });
+        let writing = !self.out_q.is_empty();
+        set(I_OUT, self.out.fd, if writing { libc::POLLOUT } else { 0 });
+        let mut master = 0;
+        if self.master_open && self.out_q.len() < OUT_LIMIT {
+            master |= libc::POLLIN;
+        }
+        if self.master_open && self.ended.is_none() && !self.in_q.is_empty() {
+            master |= libc::POLLOUT;
+        }
+        set(I_MASTER, self.master.as_raw_fd(), master);
+        set(
+            I_EVENTS,
+            self.events.as_raw_fd(),
+            if self.events_open { libc::POLLIN } else { 0 },
+        );
+        set(I_WAKE, self.wake.as_raw_fd(), libc::POLLIN);
+        fds
+    }
+
+    fn dispatch(&mut self, fds: &[libc::pollfd; 5], buf: &mut [u8]) -> io::Result<()> {
+        let seen = |i: usize, mask: i16| fds.get(i).is_some_and(|f| f.revents & mask != 0);
+        let hang = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        if seen(I_WAKE, libc::POLLIN | hang) {
+            self.drain_wake();
+        }
+        if seen(I_EVENTS, libc::POLLIN | hang) {
+            self.read_events()?;
+        }
+        if seen(I_MASTER, libc::POLLIN | hang) {
+            self.read_master(buf);
+        }
+        if seen(I_STDIN, libc::POLLIN | hang) {
+            self.read_keyboard(buf)?;
+        }
+        if seen(I_OUT, libc::POLLOUT | hang) {
+            self.write_terminal();
+        }
+        if seen(I_MASTER, libc::POLLOUT | hang) {
+            self.write_master();
+        }
+        Ok(())
+    }
+
+    fn drain_wake(&mut self) {
+        let mut b = [0u8; 64];
+        while let Ok(n) = sys::read(self.wake.as_raw_fd(), &mut b) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    // --- signals
+
+    fn handle_signals(&mut self) -> io::Result<()> {
+        let pending = PENDING.swap(0, Ordering::SeqCst);
+        if pending == 0 {
+            return Ok(());
+        }
+        if has(pending, sys::SIGWINCH) {
+            self.copy_size();
+        }
+        for sig in [sys::SIGHUP, sys::SIGTERM, sys::SIGINT, sys::SIGQUIT] {
+            if has(pending, sig) {
+                self.terminate(sig);
+            }
+        }
+        if has(pending, sys::SIGTSTP) {
+            self.suspend()?;
+        }
+        Ok(())
+    }
+
+    fn terminate(&mut self, sig: c_int) {
+        if self.killed == 0 {
+            self.killed = sig;
+        }
+        if self.ended.is_some() {
+            self.abandon = true;
+        } else {
+            self.forward(sig);
+        }
+    }
+
+    /// The signal goes on to `ssh`, and so does SIGCONT: a stopped process gets a signal only when it continues.
+    fn forward(&self, sig: c_int) {
+        if let Some(pid) = self.ssh {
+            let _ = sys::kill(pid, sig);
+            let _ = sys::kill(pid, sys::SIGCONT);
+        }
+    }
+
+    /// Hand the terminal back, stop like a job, and take the terminal again after `fg`: raw mode and size first.
+    fn suspend(&mut self) -> io::Result<()> {
+        self.term.leave_raw();
+        let stopped = sys::stop_self(on_signal);
+        self.term.enter_raw()?;
+        self.copy_size();
+        stopped
+    }
+
+    fn copy_size(&self) {
+        if let Ok(size) = sys::get_winsize(sys::STDIN) {
+            let _ = sys::set_winsize(self.master.as_raw_fd(), &size);
+        }
+    }
+
+    // --- the monitor's reports
+
+    fn read_events(&mut self) -> io::Result<()> {
+        let mut b = [0u8; 64];
+        match sys::read(self.events.as_raw_fd(), &mut b) {
+            Ok(0) => self.events_open = false,
+            Ok(n) => self
+                .event_bytes
+                .extend_from_slice(b.get(..n).unwrap_or(&[])),
+            Err(e) if is_retry(&e) => {}
+            Err(e) => return Err(e),
+        }
+        while self.event_bytes.len() >= EV_SIZE {
+            let msg: Vec<u8> = self.event_bytes.drain(..EV_SIZE).collect();
+            let (kind, value) = msg.split_at(4);
+            let kind = i32::from_le_bytes(kind.try_into().unwrap_or([0; 4]));
+            let value = i32::from_le_bytes(value.try_into().unwrap_or([0; 4]));
+            self.on_event(kind, value)?;
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, kind: i32, value: i32) -> io::Result<()> {
+        match kind {
+            EV_PID => {
+                self.ssh = Some(value);
+                if self.killed != 0 {
+                    self.forward(self.killed);
+                }
+            }
+            EV_STOP => {
+                self.suspend()?;
+                if let (Some(pid), true) = (self.ssh, self.ended.is_none()) {
+                    let _ = sys::kill(pid, sys::SIGCONT);
+                }
+            }
+            EV_END => {
+                self.ended = Some(value);
+                self.ssh = None;
+                self.in_q.clear();
+                // Everything `ssh` wrote is in the PTY now. Take it out before the monitor lets go of the PTY: some
+                // systems drop what is unread when the last holder closes.
+                self.drain_master();
+                self.ack = None; // closing it lets the monitor reap `ssh` and go
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // --- bytes
+
+    /// One read of the output of `ssh`. Returns whether more may be there right now.
+    fn read_master(&mut self, buf: &mut [u8]) -> bool {
+        match sys::read(self.master.as_raw_fd(), buf) {
+            Ok(0) => self.master_open = false,
+            Ok(n) => {
+                let data = buf.get(..n).unwrap_or(&[]);
+                (self.sink)(data);
+                self.out_q.push(data);
+                return true;
+            }
+            Err(e) if is_retry(&e) => {}
+            Err(_) => self.master_open = false, // EIO: nobody holds the other end any more
+        }
+        false
+    }
+
+    /// Read what is in the PTY now, without waiting for more and without the limit of the queue.
+    fn drain_master(&mut self) {
+        let mut buf = vec![0u8; READ_SIZE];
+        while self.master_open && self.read_master(&mut buf) {}
+    }
+
+    fn read_keyboard(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let n = match sys::read(sys::STDIN, buf.get_mut(..4096).unwrap_or(&mut [])) {
+            Ok(0) => {
+                self.stdin_open = false;
+                return Ok(());
+            }
+            Ok(n) => n,
+            Err(e) if is_retry(&e) => return Ok(()),
+            Err(_) => {
+                self.stdin_open = false;
+                return Ok(());
+            }
+        };
+        let typed = buf.get(..n).unwrap_or(&[]);
+        for action in self.escape.feed(typed) {
+            match action {
+                Action::Send(bytes) => self.in_q.push(&bytes),
+                Action::Suspend => self.suspend()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn write_terminal(&mut self) {
+        let piece = self.out.piece.min(self.out_q.len());
+        match sys::write(self.out.fd, self.out_q.front().get(..piece).unwrap_or(&[])) {
+            Ok(n) => self.out_q.consume(n),
+            Err(e) if is_retry(&e) => {}
+            Err(_) => self.out_q.clear(), // the terminal is gone: the rest of the output has nowhere to go
+        }
+    }
+
+    fn write_master(&mut self) {
+        match sys::write(self.master.as_raw_fd(), self.in_q.front()) {
+            Ok(n) => self.in_q.consume(n),
+            Err(e) if is_retry(&e) => {}
+            Err(_) => self.in_q.clear(),
+        }
+    }
+
+    // --- the end
+
+    fn finish(self) -> io::Result<Ending> {
+        let _ = sys::reap(self.monitor);
+        if self.killed != 0 {
+            return Ok(Ending::Signal(self.killed));
+        }
+        Ok(match self.ended.map(sys::decode) {
+            Some(sys::Ended::Signal(sig)) => Ending::Signal(sig),
+            Some(sys::Ended::Exit(code)) => Ending::Exit(code),
+            None => Ending::Exit(255),
+        })
+    }
+}
+
+fn is_retry(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+/// The environment of the tool as `NAME=value` strings, built before the fork: `ssh` gets it unchanged.
+fn environment() -> Vec<CString> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| {
+            let mut entry = name.into_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_bytes());
+            CString::new(entry).ok()
+        })
+        .collect()
+}
+
+/// End the way `ssh` ended. A status becomes the exit code. A signal ends this process by the same signal (the exit
+/// status of the shell then shows 128 plus the number, 143 for SIGTERM); only if that does not end it, the code is the
+/// same number.
+pub fn end_like(ending: Ending) -> ExitCode {
+    match ending {
+        Ending::Exit(code) => ExitCode::from(u8::try_from(code & 0xff).unwrap_or(255)),
+        Ending::Signal(sig) => {
+            let _ = sys::set_default(sig);
+            let _ = sys::raise(sig);
+            ExitCode::from(u8::try_from(128 + sig).unwrap_or(255))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size() -> sys::Winsize {
+        sys::Winsize::unknown()
+    }
+
+    #[test]
+    fn the_terminal_is_restored_when_the_code_panics() {
+        let (_master, slave) = sys::test_pty(&size());
+        let fd = slave.as_raw_fd();
+        let before = sys::tcgetattr(fd).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut guard = TermGuard::new(fd).unwrap();
+            guard.enter_raw().unwrap();
+            assert!(
+                !sys::tcgetattr(fd).unwrap().same_as(&before),
+                "raw mode is on"
+            );
+            panic!("the code panics while the terminal is raw");
+        });
+        assert!(result.is_err());
+        assert!(sys::tcgetattr(fd).unwrap().same_as(&before));
+    }
+
+    #[test]
+    fn null_control_a_guard_that_never_runs_leaves_the_terminal_raw() {
+        let (_master, slave) = sys::test_pty(&size());
+        let fd = slave.as_raw_fd();
+        let before = sys::tcgetattr(fd).unwrap();
+        let mut guard = TermGuard::new(fd).unwrap();
+        guard.enter_raw().unwrap();
+        std::mem::forget(guard);
+        assert!(!sys::tcgetattr(fd).unwrap().same_as(&before));
+    }
+
+    #[test]
+    fn leaving_raw_mode_twice_is_harmless_and_does_not_touch_a_changed_terminal() {
+        let (_master, slave) = sys::test_pty(&size());
+        let fd = slave.as_raw_fd();
+        let before = sys::tcgetattr(fd).unwrap();
+        let mut guard = TermGuard::new(fd).unwrap();
+        guard.enter_raw().unwrap();
+        guard.leave_raw();
+        let other = before.raw();
+        sys::tcsetattr(fd, &other).unwrap();
+        guard.leave_raw();
+        drop(guard);
+        assert!(
+            sys::tcgetattr(fd).unwrap().same_as(&other),
+            "a guard that is out of raw mode leaves the terminal alone"
+        );
+    }
+
+    #[test]
+    fn the_queue_gives_back_what_was_put_in_across_partial_writes() {
+        let mut q = Queue::new();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        q.push(&data);
+        let mut got = Vec::new();
+        while !q.is_empty() {
+            let n = q.front().len().min(7919);
+            got.extend_from_slice(q.front().get(..n).unwrap_or(&[]));
+            q.consume(n);
+        }
+        assert_eq!(got, data);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn null_control_the_queue_detects_a_lost_byte() {
+        let mut q = Queue::new();
+        q.push(b"abcdef");
+        q.consume(2);
+        assert_eq!(q.front(), b"cdef");
+        assert_ne!(q.front(), b"bcdef");
+    }
+
+    #[test]
+    fn an_ending_by_exit_becomes_the_exit_code_and_nothing_else() {
+        assert_eq!(
+            format!("{:?}", end_like(Ending::Exit(7))),
+            format!("{:?}", ExitCode::from(7))
+        );
+        assert_ne!(
+            format!("{:?}", end_like(Ending::Exit(7))),
+            format!("{:?}", ExitCode::from(8))
+        );
+    }
+
+    #[test]
+    fn a_signal_in_the_wake_up_pipe_is_a_bit_and_a_byte() {
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        sys::set_nonblocking(r.as_raw_fd()).unwrap();
+        WAKE_FD.store(w.as_raw_fd(), Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        on_signal(sys::SIGWINCH);
+        assert!(has(PENDING.load(Ordering::SeqCst), sys::SIGWINCH));
+        assert!(!has(PENDING.load(Ordering::SeqCst), sys::SIGTERM));
+        let mut b = [0u8; 4];
+        assert_eq!(sys::read(r.as_raw_fd(), &mut b).unwrap(), 1);
+        WAKE_FD.store(-1, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+    }
+}
