@@ -1,0 +1,85 @@
+"""The screen comparison must be able to fail: each fault of the stand-in turns its scenario red. Plain `ssh` stays
+green, and so does the stand-in where its fault does not apply, so the red comes from the fault and not from the
+relay."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import screens
+
+SCRIPT = Path(screens.__file__)
+SERVER = os.environ.get("SHIELD_LAB_SERVER") or ("loopback" if sys.platform == "darwin" else "inetd")
+
+# The CI runner of macOS has no tmux. The lab image has all tools, so there a missing one fails the test.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "darwin" and bool(screens.missing_tools()),
+    reason=f"missing: {', '.join(screens.missing_tools())}",
+)
+
+
+def run(target: str, *only: str) -> subprocess.CompletedProcess[str]:
+    words = [sys.executable, str(SCRIPT), "--server", SERVER, "--target", target, "--only", *only]
+    return subprocess.run(words, capture_output=True, text=True, timeout=100)
+
+
+@pytest.mark.timeout(110)
+@pytest.mark.parametrize("target", ["ssh", "ssh-forced"])
+def test_plain_ssh_is_equal(target: str) -> None:
+    done = run(target, "top", "paste", "kitty")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.timeout(110)
+@pytest.mark.parametrize(
+    ("fault", "scenario", "shown"),
+    [
+        ("swap", "top", "target    |Tasks: 41 total, lapha"),
+        ("drop-paste", "paste", "target    |length 102399 sha256"),
+        ("eat-query", "kitty", "step query: state not reached"),
+    ],
+)
+def test_fault_is_red(fault: str, scenario: str, shown: str) -> None:
+    done = run(f"fault:{fault}", scenario)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert shown in done.stdout
+
+
+@pytest.mark.timeout(110)
+def test_the_stand_in_itself_is_equal() -> None:
+    done = run("fault:drop-paste", "vim", "less", "kitty")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_missing_tool_is_named_before_anything_starts(tmp_path: Path) -> None:
+    words = [sys.executable, str(SCRIPT), "--server", SERVER, "--target", "ssh"]
+    done = subprocess.run(words, capture_output=True, text=True, timeout=20, env={"PATH": str(tmp_path)})
+    assert done.returncode == 2
+    assert "missing tool: " in done.stderr and "tmux" in done.stderr
+    assert not done.stdout
+
+
+def screen(line: str, cursor: str = "0 0 1 0") -> screens.Screen:
+    return screens.Screen(screens.parse_cells([line], 10), cursor)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [screen("\x1b[31mab\x1b[39m"), screen("\x1b[1mab\x1b[0m"), screen("ab\x1b[7m \x1b[0m"), screen("ab", "1 0 1 0")],
+    ids=["colour", "bold", "reverse space", "cursor"],
+)
+def test_a_difference_without_other_text_is_seen(other: screens.Screen) -> None:
+    assert screens.differences("s", screen("ab"), other)
+
+
+def test_unused_cells_and_plain_spaces_are_the_same() -> None:
+    assert not screens.differences("s", screen("ab"), screen("ab   "))
+
+
+def test_attributes_carry_over_to_the_next_line() -> None:
+    first, second = screens.parse_cells(["\x1b[38;5;3ma", "b\x1b[39m"], 1)
+    assert first[0][1] == second[0][1] == ("fg=38;5;3",)
