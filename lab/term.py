@@ -24,6 +24,11 @@ LOCAL_PROMPT = r"ZP\$ $"
 SCAN_WINDOW = 4096  # chars before the old end of the text that a new read may still complete a match in
 TAIL_KEEP = 65536  # chars of cleaned output kept for `seen()`
 KILL_WAIT = 1.5  # seconds between SIGHUP and SIGKILL in close()
+KILL_REAP_WAIT = KILL_WAIT * 4  # seconds after the SIGKILL for the shell to be reaped
+PS_TIMEOUT = 10  # seconds one `ps` may take
+# The longest `Terminal.close()` takes: the process table, the wait for the tree to end (the last `ps` may start just
+# before it is over), the wait for the reap. The wait before a worker is killed (run.py) is built from this.
+CLOSE_BUDGET = PS_TIMEOUT + (KILL_WAIT + PS_TIMEOUT) + KILL_REAP_WAIT
 
 _ESC = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]")
 _RESET_SIGNALS = ("SIGINT", "SIGQUIT", "SIGTERM", "SIGHUP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGPIPE", "SIGCHLD")
@@ -52,7 +57,7 @@ def signal_pid(pid: int, sig: int) -> None:
 def _process_table() -> dict[int, tuple[int, int, str]]:
     """pid -> (ppid, pgid, stat) of every process, from `ps` (same options on macOS and Linux)."""
     out = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,pgid=,stat="], capture_output=True, text=True, timeout=10, check=True
+        ["ps", "-axo", "pid=,ppid=,pgid=,stat="], capture_output=True, text=True, timeout=PS_TIMEOUT, check=True
     ).stdout
     table = {}
     for line in out.splitlines():
@@ -238,7 +243,7 @@ class Terminal:
         for p in below:
             signal_pid(p, signal.SIGKILL)
         signal_pid(self.pid, signal.SIGKILL)
-        end = time.monotonic() + KILL_WAIT * 4
+        end = time.monotonic() + KILL_REAP_WAIT
         while not self._reaped() and time.monotonic() < end:
             self.pump(0.02)
 
@@ -251,6 +256,8 @@ class Terminal:
 
     @staticmethod
     def _running(pid: int) -> bool:
-        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=PS_TIMEOUT
+        ).stdout
         stat = out.strip()
         return bool(stat) and "Z" not in stat

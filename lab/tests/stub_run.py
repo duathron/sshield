@@ -73,6 +73,18 @@ def hold(group, target, lab, on_result=None):
     return []
 
 
+def slowclean(group, target, lab, on_result=None):
+    """Hang; when the worker is ended, take SHIELD_STUB_CLEAN seconds to clean up and only then leave the marker."""
+    base = os.environ["SHIELD_STUB_MARKER"]
+    try:
+        Path(f"{base}.{group}.up").write_text("up")
+        time.sleep(600)
+    finally:
+        time.sleep(float(os.environ["SHIELD_STUB_CLEAN"]))
+        Path(f"{base}.{group}").write_text("cleaned")
+    return []
+
+
 def log(line):
     """Append one line to the file named by SHIELD_STUB_LOG (used by the matrix tests)."""
     path = os.environ.get("SHIELD_STUB_LOG")
@@ -117,6 +129,7 @@ MODES = {
     "leak": leak,
     "hold": hold,
     "faults": faults,
+    "slowclean": slowclean,
 }
 run.run_group = MODES[MODE]
 if MODE != "hold":

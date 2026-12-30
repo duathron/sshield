@@ -251,3 +251,51 @@ def test_null_control_a_json_path_in_a_writable_directory_is_fine(tmp_path):
     assert run.json_path_problem(str(tmp_path / "there.json")) is None
     assert run.write_json(str(tmp_path / "r.json"), "x") is None
     assert (tmp_path / "r.json").read_text() == "x"
+
+
+# --- the wait before SIGKILL covers the cleanup of a worker (F6)
+
+
+def test_the_wait_before_sigkill_is_the_sum_of_the_cleanup_steps_not_a_number_of_its_own():
+    import run
+    import server
+    import term
+
+    close = term.PS_TIMEOUT + (term.KILL_WAIT + term.PS_TIMEOUT) + term.KILL_REAP_WAIT  # the steps of Terminal.close
+    assert term.CLOSE_BUDGET == close
+    assert server.STOP_BUDGET == server.KILL_AFTER + server.STOP_SLACK  # the steps of _stop_group
+    assert run.TERM_WAIT == term.CLOSE_BUDGET + server.STOP_BUDGET + run.CLEANUP_SLACK
+    assert (
+        run.TERM_WAIT > 9.5
+    )  # null control: more than the cleanup the security review measured (and than the old 5 s)
+
+
+def end_stub(tmp_path: Path, *args: str, clean: float, wait: float = 60) -> tuple[float, str]:
+    """Start the stub with a slow cleanup, SIGINT run.py once a worker is up; (seconds until it ended, output)."""
+    base = tmp_path / "marker"
+    proc = start(STUB, *args, mode="slowclean", SHIELD_STUB_MARKER=str(base), SHIELD_STUB_CLEAN=str(clean))
+    try:
+        assert wait_for(lambda: list(tmp_path.glob("marker.*.up")), 20), "no worker came up"
+        time.sleep(0.5)  # the others are up as well
+        started = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        out, _ = proc.communicate(timeout=wait)
+        return time.monotonic() - started, out
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+
+
+def test_a_worker_with_a_cleanup_longer_than_the_old_five_seconds_is_not_killed_before_it_is_done(tmp_path):
+    seconds, out = end_stub(tmp_path, "--group", "session", clean=7)
+    assert (tmp_path / "marker.session").read_text() == "cleaned", out
+    assert 6.5 < seconds < 25, seconds  # null control: the cleanup really took its 7 s
+
+
+def test_all_workers_are_ended_at_the_same_time_not_one_after_the_other(tmp_path):
+    seconds, out = end_stub(tmp_path, clean=3)
+    for group in ("session", "disconnect", "login", "background"):
+        assert (tmp_path / f"marker.{group}").read_text() == "cleaned", (group, out)
+    assert seconds < 8, seconds  # four cleanups of 3 s one after the other would take 12 s
+    assert seconds > 2.5, seconds  # null control: the cleanup took its time

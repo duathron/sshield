@@ -45,3 +45,15 @@ def test_lab_image_is_pinned_to_an_index_digest() -> None:
     assert len(froms) == 1
     # Tag and digest: the digest pins the image, the tag tells Dependabot what to follow.
     assert re.fullmatch(r"debian:trixie-slim@sha256:[0-9a-f]{64}", froms[0]), froms[0]
+
+
+def test_contributing_names_the_sigkill_limit_and_how_to_find_leftovers() -> None:
+    text = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert "Known limit: SIGKILL" in text
+    for word in (
+        "/tmp/shl-",  # noqa: S108  # the text that CONTRIBUTING.md must hold, not a file we use
+        "shl-matrix-",
+        "sshd.*shl-",
+        "kill PID",
+    ):
+        assert word in text, word

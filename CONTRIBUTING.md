@@ -32,6 +32,14 @@ Container (Linux, `sshd -i`, no network, source mounted read-only):
 CI runs the same steps (`linux-lab`, `macos-lab`) next to `rust`; the single required check `check` is red unless
 all three jobs ended with `success`.
 
+### Known limit: SIGKILL
+
+The lab cleans up after SIGINT, SIGTERM, an exception and a time limit. Nothing can clean up after its own SIGKILL
+(`kill -9`, or a worker that is killed from outside): that leaves the lab directory (keys, in `/tmp/shl-*`; for
+`matrix.py` also `shl-matrix-*` in `$TMPDIR`) and, on macOS, possibly the lab `sshd`. Find leftovers with
+`ls -d /tmp/shl-* "${TMPDIR:-/tmp}"/shl-matrix-*` and `ps -axo pid,ppid,command | grep 'sshd.*shl-'`. End a leftover
+`sshd` by its pid (`kill PID`), then remove its directory. Do not use `pkill`.
+
 ## Ending a part: the full run
 
 The last step before the merge, on a clean and committed tree: `sh lab/full.sh PART` (for example `T0`). It refuses

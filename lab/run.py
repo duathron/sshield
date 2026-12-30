@@ -25,11 +25,15 @@ from pathlib import Path
 from typing import Any
 
 from cases import CASES, Result, lookup_target, run_group
-from server import lab
-from term import signal_group
+from server import STOP_BUDGET, lab
+from term import CLOSE_BUDGET, signal_group
 
 GROUP_TIMEOUT = 60.0
-TERM_WAIT = 5.0  # seconds between SIGTERM and SIGKILL for a worker
+# Seconds between SIGTERM and SIGKILL for a worker: its cleanup is one `Terminal.close()` (a worker has one terminal
+# open at a time), then the stop of the lab daemon, then the removal of the directory and the exit (CLEANUP_SLACK).
+# Built from the constants of those steps, so that changing one of them changes this wait too.
+CLEANUP_SLACK = 2.0
+TERM_WAIT = CLOSE_BUDGET + STOP_BUDGET + CLEANUP_SLACK
 SCRIPT = os.path.abspath(sys.argv[0])  # workers start through the same script
 
 
@@ -116,19 +120,24 @@ def exited(proc: subprocess.Popen[bytes]) -> bool:
     return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
-def end_worker(proc: subprocess.Popen[bytes]) -> None:
-    """SIGTERM to the group of a child that started with `start_new_session`, SIGKILL after TERM_WAIT seconds.
-
-    `matrix.py` ends its run.py children the same way.
-    """
-    if not exited(proc):
+def end_workers(procs: list[subprocess.Popen[bytes]], wait: float = TERM_WAIT) -> None:
+    """SIGTERM to the group of every child that started with `start_new_session`, all at once; SIGKILL to those that
+    are still there after `wait` seconds. `matrix.py` ends its run.py children the same way, with a longer wait."""
+    alive = [p for p in procs if not exited(p)]
+    for proc in alive:
         signal_group(proc.pid, signal.SIGTERM)
-        end = time.monotonic() + TERM_WAIT
-        while time.monotonic() < end and not exited(proc):
-            time.sleep(0.05)
+    end = time.monotonic() + wait
+    while time.monotonic() < end and not all(exited(p) for p in alive):
+        time.sleep(0.05)
+    for proc in alive:
         if not exited(proc):
             signal_group(proc.pid, signal.SIGKILL)
-    proc.wait()
+    for proc in procs:
+        proc.wait()
+
+
+def end_worker(proc: subprocess.Popen[bytes], wait: float = TERM_WAIT) -> None:
+    end_workers([proc], wait)
 
 
 class _Group:
@@ -269,8 +278,8 @@ def main(argv: list[str]) -> int:
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # ending the workers must not be cut short
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        end_workers([g.proc for g in groups])
         for g in groups:
-            end_worker(g.proc)
             if g.proc.stdout:
                 g.feed(g.proc.stdout.read() or b"")  # what the worker wrote while it was being ended
                 g.proc.stdout.close()

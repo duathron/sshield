@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from cases import CASES, FAULTS
-from run import end_worker, exited, json_path_problem, scrub, write_json
+from run import TERM_WAIT, end_worker, end_workers, exited, json_path_problem, scrub, write_json
 
 MAX_JOBS = 4
 # A fault can leave the remote shell busy (a `sleep` that ctrl-c did not kill), and then every later case of the group
@@ -38,6 +38,10 @@ MAX_JOBS = 4
 # group ends after GROUP_TIMEOUT seconds, a whole run.py after RUN_TIMEOUT.
 GROUP_TIMEOUT = 150.0
 RUN_TIMEOUT = 175.0
+# What run.py needs after its SIGTERM: it ends all its workers at once and waits TERM_WAIT for them, then leaves. The
+# matrix waits for run.py longer than that, or it would kill run.py while run.py still waits for a worker's cleanup.
+RUN_SLACK = 2.0
+RUN_END_WAIT = TERM_WAIT + RUN_SLACK
 NOT_RUN = "not run: needs"  # the start of the detail of a case that was skipped, not run
 
 
@@ -169,7 +173,7 @@ def run_matrix(kind: str, run_script: Path, jobs: int, run_timeout: float, group
                     job.proc.wait()
                 elif time.monotonic() - job.started > run_timeout:
                     job.timed_out = True
-                    end_worker(job.proc)  # SIGTERM to its group, SIGKILL after a wait
+                    end_worker(job.proc, RUN_END_WAIT)  # SIGTERM to its group, SIGKILL after a wait
                 else:
                     continue
                 running.remove(job)
@@ -180,9 +184,7 @@ def run_matrix(kind: str, run_script: Path, jobs: int, run_timeout: float, group
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # ending the runs must not be cut short
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        for job in running:
-            if job.proc:
-                end_worker(job.proc)
+        end_workers([job.proc for job in running if job.proc], RUN_END_WAIT)
         if interrupted:
             shutil.rmtree(work, ignore_errors=True)
     if interrupted:

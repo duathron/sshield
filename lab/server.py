@@ -3,6 +3,20 @@
 `lab("loopback")`: `sshd -D` on 127.0.0.1 with a free port, as a normal user (macOS and Linux).
 `lab("inetd")`: the client starts `sshd -i` through ProxyCommand; needs root, so only in the container.
 `sshd -i` as a normal user fails on macOS (`setaudit_addr failed`).
+
+Life cycle: `lab()` owns the directory from the moment `mkdtemp` returns and the `sshd` from the moment it exists. An
+exception, or a SIGINT/SIGTERM, at any point of the start ends the daemon and removes the directory. A signal that
+arrives while the daemon is being created is held back until it is recorded and delivered right after (main thread
+only; signals reach no other thread). A daemon that has already ended is neither signalled nor waited for in vain.
+SIGKILL cannot be caught: it leaves the directory and possibly the daemon behind (see CONTRIBUTING.md).
+
+What the daemon allows (the lab runs as the real user in the loopback case): public key only; `AllowUsers` the current
+user; `DisableForwarding yes`, `PermitUserRC no`, `PermitUserEnvironment no`; `LoginGraceTime 20`, `MaxAuthTries 2`;
+both keys carry `restrict,pty`; root may log in only where the lab runs as root (the container), and only by key.
+`SetEnv ZDOTDIR=<lab directory>` makes a zsh login shell look for its start-up files in the lab directory, not in the
+home directory of the user. Still read: `/etc/zshenv` (zsh reads it before anything else), and for a bash login shell
+its own start-up file (bash started by sshd reads `~/.bashrc`). The lab never starts such a shell for a case: the
+remote command is `bash --norc --noprofile`, and `HISTFILE` is emptied.
 """
 
 from __future__ import annotations
@@ -15,6 +29,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,7 +40,9 @@ from typing import Literal
 HOST = "lab"
 READY_SECONDS = 5.0
 PORT_TRIES = 5
-KILL_AFTER = 2.0
+KILL_AFTER = 2.0  # seconds between SIGTERM and SIGKILL for the daemon's group
+STOP_SLACK = 0.5  # polling steps and the final wait after the SIGKILL
+STOP_BUDGET = KILL_AFTER + STOP_SLACK  # the longest `_stop_group` takes; the worker's wait before SIGKILL counts on it
 
 
 @dataclass(frozen=True)
@@ -68,8 +85,15 @@ def _sshd_config(d: Path, port: int | None) -> str:
         "PubkeyAuthentication yes",
         "PasswordAuthentication no",
         "KbdInteractiveAuthentication no",
-        "PermitRootLogin yes",
+        f"PermitRootLogin {'prohibit-password' if os.geteuid() == 0 else 'no'}",
         "PidFile none",
+        f"AllowUsers {getpass.getuser()}",
+        "DisableForwarding yes",
+        "PermitUserRC no",
+        "PermitUserEnvironment no",
+        "LoginGraceTime 20",
+        "MaxAuthTries 2",
+        f"SetEnv ZDOTDIR={d}",
     ]
     if port is not None:
         lines += ["ListenAddress 127.0.0.1", f"Port {port}"]
@@ -101,7 +125,8 @@ def _make_keys(d: Path, passphrase: str) -> None:
     _keygen(d / "host")
     _keygen(d / "key")
     _keygen(d / "locked", passphrase)
-    (d / "authorized_keys").write_text((d / "key.pub").read_text() + (d / "locked.pub").read_text())
+    keys = (d / "key.pub").read_text() + (d / "locked.pub").read_text()
+    (d / "authorized_keys").write_text("".join(f"restrict,pty {line}\n" for line in keys.splitlines()))
     (d / "known_hosts").write_text(f"{HOST} {(d / 'host.pub').read_text()}")
 
 
@@ -127,10 +152,13 @@ def _login_works(config: Path) -> bool:
 
 
 def _wait_ready(config: Path, server: subprocess.Popen[bytes] | None) -> bool:
-    """Ready = a test login `true` gives exit 0. No fixed sleep; give up after READY_SECONDS."""
+    """Ready = a test login `true` gives exit 0. No fixed sleep; give up after READY_SECONDS.
+
+    The daemon is looked at without reaping it (`_exited`), so that its owner can still stop it the usual way.
+    """
     end = time.monotonic() + READY_SECONDS
     while True:
-        if server is not None and server.poll() is not None:
+        if server is not None and _exited(server):
             return False  # sshd ended on its own, e.g. the port was taken
         if _login_works(config):
             return True
@@ -139,8 +167,25 @@ def _wait_ready(config: Path, server: subprocess.Popen[bytes] | None) -> bool:
         time.sleep(0.05)
 
 
+def _exited(proc: subprocess.Popen[bytes]) -> bool:
+    """True if the process has ended. One that is not yet reaped stays a zombie, so its pid is still ours."""
+    if proc.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True  # reaped by someone else
+
+
 def _stop_group(proc: subprocess.Popen[bytes]) -> None:
-    """End the whole process group we created: SIGTERM, then SIGKILL after KILL_AFTER seconds."""
+    """End the whole process group we created: SIGTERM, then SIGKILL after KILL_AFTER seconds.
+
+    A daemon that has already ended is not signalled (its group id may belong to someone else by now) and does not
+    raise: it is only reaped.
+    """
+    if _exited(proc):
+        proc.wait()
+        return
     pgid = proc.pid  # start_new_session=True made the child its own group leader
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -159,19 +204,67 @@ def _stop_group(proc: subprocess.Popen[bytes]) -> None:
     proc.wait()
 
 
-def _start_loopback(d: Path, sshd: str, passphrase: str) -> tuple[Lab, subprocess.Popen[bytes]]:
+@contextmanager
+def _signals_deferred() -> Iterator[None]:
+    """Hold SIGINT and SIGTERM back while the body runs; deliver them right after, to the handlers that were set.
+
+    For the moment between "a process or directory exists" and "its owner has recorded it". Signals only reach the
+    main thread; in any other thread this does nothing. A signal that was set to the default action ends the program
+    as `SystemExit(128 + signal)` instead, so that `finally` blocks run.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    held: list[int] = []
+    sigs = (signal.SIGINT, signal.SIGTERM)
+    old = {sig: signal.signal(sig, lambda signum, _frame: held.append(signum)) for sig in sigs}
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)  # None: set by C code, not by Python
+        for signum in held:
+            if old[signal.Signals(signum)] in (None, signal.SIG_DFL):
+                raise SystemExit(128 + signum)
+            signal.raise_signal(signum)
+
+
+class _Owned:
+    """What a lab owns and must give back: its directory and its daemon, recorded the moment they exist."""
+
+    def __init__(self) -> None:
+        self.dir: Path | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+
+    def release(self) -> None:
+        """Stop the daemon, then remove the directory. The directory goes even if stopping the daemon failed."""
+        try:
+            if self.proc is not None:
+                _stop_group(self.proc)
+                self.proc = None
+        finally:
+            if self.dir is not None:
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.dir = None
+
+
+def _start_loopback(owned: _Owned, sshd: str, passphrase: str) -> Lab:
+    assert owned.dir is not None
+    d = owned.dir
     for _ in range(PORT_TRIES):
         made = _write_configs(d, _free_port(), sshd, passphrase)
-        proc = subprocess.Popen(
-            [sshd, "-D", "-f", str(d / "sshd_config"), "-E", str(d / "sshd.log")],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        if _wait_ready(made.config, proc):
-            return made, proc
-        _stop_group(proc)
+        with _signals_deferred():
+            owned.proc = subprocess.Popen(
+                [sshd, "-D", "-f", str(d / "sshd_config"), "-E", str(d / "sshd.log")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        if _wait_ready(made.config, owned.proc):
+            return made
+        _stop_group(owned.proc)
+        owned.proc = None
     raise RuntimeError(f"sshd did not become ready after {PORT_TRIES} tries")
 
 
@@ -180,20 +273,19 @@ def lab(kind: Literal["inetd", "loopback"]) -> Iterator[Lab]:
     if kind not in ("inetd", "loopback"):
         raise ValueError(f"unknown lab kind: {kind!r}")
     sshd = _sshd_path()
-    d = Path(tempfile.mkdtemp(prefix="shl-", dir="/tmp"))  # noqa: S108  # short path: control sockets have a limit
-    d.chmod(0o700)
-    proc: subprocess.Popen[bytes] | None = None
+    owned = _Owned()
     try:
+        with _signals_deferred():
+            owned.dir = Path(tempfile.mkdtemp(prefix="shl-", dir="/tmp"))  # noqa: S108  # short path: control sockets have a limit
+        owned.dir.chmod(0o700)
         passphrase = secrets.token_hex(8)
-        _make_keys(d, passphrase)
+        _make_keys(owned.dir, passphrase)
         if kind == "inetd":
-            made = _write_configs(d, None, sshd, passphrase)
+            made = _write_configs(owned.dir, None, sshd, passphrase)
             if not _wait_ready(made.config, None):
                 raise RuntimeError("inetd lab not ready")
         else:
-            made, proc = _start_loopback(d, sshd, passphrase)
+            made = _start_loopback(owned, sshd, passphrase)
         yield made
     finally:
-        if proc is not None:
-            _stop_group(proc)
-        shutil.rmtree(d, ignore_errors=True)
+        owned.release()

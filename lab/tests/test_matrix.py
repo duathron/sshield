@@ -404,3 +404,34 @@ def test_null_control_a_matrix_that_is_as_expected_prints_no_detail_lines_and_ha
     assert code == 0, out
     assert detail_lines(out) == []
     assert all(f["details"] == [] for f in json.loads(out_file.read_text())["faults"])
+
+
+# --- the matrix waits longer than run.py for the same reason (F6)
+
+
+def test_the_matrix_waits_for_run_py_longer_than_run_py_waits_for_its_workers():
+    import run
+
+    assert matrix.RUN_END_WAIT == run.TERM_WAIT + matrix.RUN_SLACK
+    assert matrix.RUN_END_WAIT > run.TERM_WAIT
+
+
+def test_sigint_to_the_matrix_lets_every_worker_finish_a_slow_cleanup(tmp_path, monkeypatch):
+    base = tmp_path / "marker"
+    monkeypatch.setenv("SHIELD_STUB_MARKER", str(base))
+    monkeypatch.setenv("SHIELD_STUB_CLEAN", "7")
+    proc = start_matrix(mode="slowclean")
+    try:
+        assert wait_for(lambda: list(tmp_path.glob("marker.*.up")), 30), "no worker came up"
+        time.sleep(1.0)
+        up = {p.name.removesuffix(".up") for p in tmp_path.glob("marker.*.up")}
+        proc.send_signal(signal.SIGINT)
+        out, _ = proc.communicate(timeout=90)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+    assert proc.returncode == 2 and "INTERRUPTED" in out, out
+    assert up, "null control: workers were up when the matrix was interrupted"
+    for name in up:
+        assert (tmp_path / name).read_text() == "cleaned", (name, out)
