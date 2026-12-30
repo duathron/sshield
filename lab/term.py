@@ -26,9 +26,9 @@ TAIL_KEEP = 65536  # chars of cleaned output kept for `seen()`
 KILL_WAIT = 1.5  # seconds between SIGHUP and SIGKILL in close()
 KILL_REAP_WAIT = KILL_WAIT * 4  # seconds after the SIGKILL for the shell to be reaped
 PS_TIMEOUT = 10  # seconds one `ps` may take
-# The longest `Terminal.close()` takes: the process table, the wait for the tree to end (one `ps` per pass, and the
-# last one may start just before the wait is over), the wait for the reap. The wait before a worker is killed
-# (run.py) is built from this.
+# The longest `Terminal.close()` takes: the process table (tried again inside this time), the wait for the tree to end
+# (one `ps` per pass, and the last one may start just before the wait is over), the wait for the reap.
+# The wait before a worker is killed (run.py) is built from this.
 CLOSE_BUDGET = PS_TIMEOUT + (KILL_WAIT + PS_TIMEOUT) + KILL_REAP_WAIT
 
 _ESC = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]")
@@ -55,10 +55,14 @@ def signal_pid(pid: int, sig: int) -> None:
         pass
 
 
-def _process_table() -> dict[int, tuple[int, int, str]]:
+def _process_table(timeout: float | None = None) -> dict[int, tuple[int, int, str]]:
     """pid -> (ppid, pgid, stat) of every process, from `ps` (same options on macOS and Linux)."""
     out = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,pgid=,stat="], capture_output=True, text=True, timeout=PS_TIMEOUT, check=True
+        ["ps", "-axo", "pid=,ppid=,pgid=,stat="],
+        capture_output=True,
+        text=True,
+        timeout=PS_TIMEOUT if timeout is None else timeout,
+        check=True,
     ).stdout
     table = {}
     for line in out.splitlines():
@@ -66,6 +70,13 @@ def _process_table() -> dict[int, tuple[int, int, str]]:
         if len(parts) == 4:
             table[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3])
     return table
+
+
+def _in_group(pid: int, pgid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pgid
+    except OSError:
+        return False
 
 
 def _any_running(pids: list[int]) -> bool:
@@ -234,31 +245,62 @@ class Terminal:
                 pass
 
     def _end_tree(self) -> None:
-        try:
-            table = _process_table()
-        except (subprocess.SubprocessError, OSError):
-            table = {}
-        below = _descendants(table, self.pid)
-        groups = sorted({table[p][1] for p in below if table[p][1] > 1 and table[p][1] != os.getpgrp()})
-        for sig in (signal.SIGHUP, signal.SIGCONT):  # HUP first; a stopped job gets it when it continues
-            for g in groups:
-                signal_group(g, sig)
-            for p in below:
-                signal_pid(p, sig)
-            signal_pid(self.pid, sig)
+        table = self._table_until(time.monotonic() + PS_TIMEOUT)
+        if table is None:
+            # No process table: what is certainly ours is the shell, its own group and the foreground group of the
+            # terminal (recorded by its leader and group id, like the processes of a table).
+            fg = self._foreground_group()
+            below = {fg: fg} if fg else {}
+        else:
+            below = {p: table[p][1] for p in _descendants(table, self.pid)}  # pid -> process group, as recorded now
+        self._signal_known(self._groups(below), below, table is None, signal.SIGHUP, signal.SIGCONT)
         end = time.monotonic() + KILL_WAIT
         while time.monotonic() < end:
-            if self._reaped() and not _any_running(below):
+            if table is not None and self._reaped() and not _any_running(list(below)):  # no table: no proof, wait
                 return
             self.pump(0.02)  # read what the shell still writes: a PTY nobody reads can keep it from exiting
-        for g in groups:
-            signal_group(g, signal.SIGKILL)
-        for p in below:
-            signal_pid(p, signal.SIGKILL)
-        signal_pid(self.pid, signal.SIGKILL)
+        # SIGKILL: the shell only if it is not reaped (its pid may be someone else's after that); the others only if
+        # the system still puts each pid in the group recorded before (a system call, so it works when `ps` does not):
+        # a reused pid is not touched, and a group is signalled only while one verified pid is in it.
+        still = {p: g for p, g in below.items() if _in_group(p, g)}
+        self._signal_known(self._groups(still), still, table is None, signal.SIGKILL)
         end = time.monotonic() + KILL_REAP_WAIT
         while not self._reaped() and time.monotonic() < end:
             self.pump(0.02)
+
+    def _foreground_group(self) -> int | None:
+        try:
+            fg = os.tcgetpgrp(self.fd)
+        except OSError:
+            return None
+        return fg if fg > 1 and fg != os.getpgrp() else None
+
+    @staticmethod
+    def _groups(below: dict[int, int]) -> set[int]:
+        return {g for g in below.values() if g > 1 and g != os.getpgrp()}
+
+    @staticmethod
+    def _table_until(deadline: float) -> dict[int, tuple[int, int, str]] | None:
+        """The process table, tried again until `deadline`; None if there was none by then."""
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                return _process_table(left)
+            except (subprocess.SubprocessError, OSError):
+                time.sleep(min(0.1, max(left, 0)))
+        return None
+
+    def _signal_known(self, groups: set[int], pids: dict[int, int], own_group: bool, *sigs: signal.Signals) -> None:
+        """Send each signal to the groups, the pids and the shell (and its own group if `own_group`), the shell only
+        while it is not reaped."""
+        for sig in sigs:  # HUP first; a stopped job gets it when it continues
+            for g in sorted(groups):
+                signal_group(g, sig)
+            for p in pids:
+                signal_pid(p, sig)
+            if not self._reaped():
+                if own_group:
+                    signal_group(self.pid, sig)
+                signal_pid(self.pid, sig)
 
     def _reaped(self) -> bool:
         try:

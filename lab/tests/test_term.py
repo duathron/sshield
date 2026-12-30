@@ -1,6 +1,7 @@
 """Tests for the terminal driver `term.Terminal`. No ssh: a local zsh in a PTY is enough."""
 
 import os
+import signal
 import subprocess
 import time
 
@@ -206,3 +207,96 @@ def test_close_asks_for_one_process_table_per_pass_not_one_ps_per_process(term, 
     passes = int(term_module.KILL_WAIT / 0.2) + 2
     assert slow.calls <= 1 + passes, slow.calls
     assert wait_for(lambda: not any(alive(p) for p in below))
+
+
+class _PsFailsFirst:
+    """Stand-in for `subprocess` in term.py: the first `fails` calls of `ps` run into their time limit at once."""
+
+    def __init__(self, fails: float) -> None:
+        self.fails = fails
+        self.calls = 0
+
+    def run(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls <= self.fails:
+            raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
+        return subprocess.run(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+
+def test_close_tries_the_process_table_again_and_ends_a_job_that_ignores_sighup(term, monkeypatch):
+    term.send("(trap '' HUP; exec sleep 307) &\r", 1.0)
+    (job,) = term_module._descendants(term_module._process_table(), term.pid)
+    shim = _PsFailsFirst(1)
+    monkeypatch.setattr(term_module, "subprocess", shim)
+    term.close()
+    monkeypatch.undo()
+    assert shim.calls >= 2, "null control: the first table failed and was asked for again"
+    assert wait_for(lambda: not alive(job)), "a job that ignores SIGHUP survived close() after the first ps failed"
+
+
+def test_close_without_any_process_table_ends_the_shell_and_the_foreground_job(term, monkeypatch):
+    term.send("sh -c \"trap '' HUP; exec sleep 308\"\r", 1.0)
+    (job,) = term_module._descendants(term_module._process_table(), term.pid)
+    assert alive(job)
+    monkeypatch.setattr(term_module, "PS_TIMEOUT", 0.5)
+    shim = _PsFailsFirst(10**6)
+    monkeypatch.setattr(term_module, "subprocess", shim)
+    start = time.monotonic()
+    term.close()
+    took = time.monotonic() - start
+    monkeypatch.undo()
+    assert wait_for(lambda: not alive(job)), "the foreground job survived close() without a process table"
+    assert not alive(term.pid)
+    limit = 0.5 + (term_module.KILL_WAIT + 0.5) + term_module.KILL_REAP_WAIT
+    assert took <= limit, f"close() took {took:.1f} s, its limit is {limit:.1f} s"
+
+
+def _record_signals(monkeypatch):
+    calls: list[tuple[str, int, int]] = []
+    real_pid, real_group = term_module.signal_pid, term_module.signal_group
+
+    def pid(p, sig):
+        calls.append(("pid", p, sig))
+        real_pid(p, sig)
+
+    def group(g, sig):
+        calls.append(("group", g, sig))
+        real_group(g, sig)
+
+    monkeypatch.setattr(term_module, "signal_pid", pid)
+    monkeypatch.setattr(term_module, "signal_group", group)
+    return calls
+
+
+def test_close_sends_no_signal_to_the_shell_once_it_is_reaped(term, monkeypatch):
+    term.send("(trap '' HUP; exec sleep 309) &\r", 1.0)
+    (job,) = term_module._descendants(term_module._process_table(), term.pid)
+    calls = _record_signals(monkeypatch)
+    term.close()
+    monkeypatch.undo()
+    assert ("pid", term.pid, signal.SIGHUP) in calls, "null control: the shell got SIGHUP"
+    assert ("pid", job, signal.SIGKILL) in calls or ("group", job, signal.SIGKILL) in calls, (
+        "null control: SIGKILL stage"
+    )
+    assert ("pid", term.pid, signal.SIGKILL) not in calls, "SIGKILL went to a shell that was reaped"
+
+
+def test_close_does_not_kill_a_pid_that_is_no_longer_in_the_recorded_group(term, monkeypatch):
+    term.send("(trap '' HUP; exec sleep 310) &\r", 1.0)
+    (job,) = term_module._descendants(term_module._process_table(), term.pid)
+    group = os.getpgid(job)
+    real = os.getpgid
+    monkeypatch.setattr(os, "getpgid", lambda p: group + 1 if p == job else real(p))  # a reused pid, as seen from here
+    calls = _record_signals(monkeypatch)
+    try:
+        term.close()
+        monkeypatch.undo()
+        assert ("pid", job, signal.SIGHUP) in calls, "null control: the job was recorded"
+        assert ("pid", job, signal.SIGKILL) not in calls
+        assert ("group", group, signal.SIGKILL) not in calls
+    finally:
+        if alive(job):
+            os.kill(job, signal.SIGKILL)
