@@ -789,6 +789,11 @@ def test_force_command_runs_whatever_the_client_asks_for():
         assert (res.returncode, res.stdout) == (0, "FORCED\n"), res.stderr
 
 
+def test_the_sftp_subsystem_is_configured_and_the_old_configuration_has_none(tmp_path):
+    assert "Subsystem sftp internal-sftp\n" in server._sshd_config(tmp_path, 4000)
+    assert "Subsystem" not in old_sshd_config(tmp_path, 4000)  # null control
+
+
 def test_null_control_without_force_command_the_asked_command_runs():
     with lab(KIND) as lb:
         res = ssh(lb.config, lb.host, "echo", "asked")

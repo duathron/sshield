@@ -12,7 +12,8 @@ SIGKILL cannot be caught: it leaves the directory and possibly the daemon behind
 
 What the daemon allows (the lab runs as the real user in the loopback case): public key only; `AllowUsers` the current
 user; `DisableForwarding yes`, `PermitUserRC no`, `PermitUserEnvironment no`; `LoginGraceTime 20`, `MaxAuthTries 2`;
-both keys carry `restrict,pty`; root may log in only where the lab runs as root (the container), and only by key.
+both keys carry `restrict,pty`; root may log in only where the lab runs as root (the container), and only by key;
+`Subsystem sftp internal-sftp`.
 `SetEnv ZDOTDIR=<lab directory>` makes a zsh login shell look for its start-up files in the lab directory, not in the
 home directory of the user. Still read: `/etc/zshenv` (zsh reads it before anything else), and for a bash login shell
 its own start-up file (bash started by sshd reads `~/.bashrc`). The lab never starts such a shell for a case: the
@@ -107,6 +108,7 @@ def _sshd_config(d: Path, port: int | None, force_command: str | None = None) ->
         "LoginGraceTime 20",
         "MaxAuthTries 2",
         f"SetEnv ZDOTDIR={d}",
+        "Subsystem sftp internal-sftp",  # `scp` and `sftp` use it; `internal-sftp` needs no file outside `sshd`
     ]
     if force_command is not None:
         lines.append(f"ForceCommand {force_command}")  # the rest of the line, as it stands
