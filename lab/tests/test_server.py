@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from helpers import lab_processes, sshd_pids, wait_for
 from server import Lab, lab
 
 KIND = os.environ.get("SHIELD_LAB_SERVER") or ("loopback" if sys.platform == "darwin" else "inetd")
@@ -24,35 +25,6 @@ def ssh(config: Path, *args: str, timeout: float = 15) -> subprocess.CompletedPr
         text=True,
         timeout=timeout,
     )
-
-
-def lab_processes(directory: Path) -> list[str]:
-    """Command lines of all processes that mention the lab directory."""
-    out = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=10, check=True).stdout
-    return [ln for ln in out.splitlines() if str(directory) in ln]
-
-
-def sshd_pids() -> set[int]:
-    """Pids of live sshd processes (zombies do not count: in the container pid 1 does not reap).
-
-    Children rewrite their title, so the lab directory is not always visible; the name is.
-    """
-    out = subprocess.run(["ps", "-axo", "pid=,stat=,command="], capture_output=True, text=True, timeout=10, check=True)
-    found = set()
-    for ln in out.stdout.splitlines():
-        parts = ln.split(None, 2)
-        if len(parts) == 3 and not parts[1].startswith("Z") and "sshd" in parts[2].split(" ")[0]:
-            found.add(int(parts[0]))
-    return found
-
-
-def wait_for(predicate, seconds: float = 5.0) -> bool:
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    return predicate()
 
 
 def test_login_runs_command():
@@ -171,3 +143,47 @@ def test_no_sshd_left_after_client_ends():
             client.wait(timeout=10)
         assert wait_for(lambda: not sshd_pids() - before), sshd_pids() - before
         assert not lab_processes(lb.dir)
+
+
+def _busy_port_then(monkeypatch, busy: int, *, always: bool):
+    """Make `_free_port` return the busy port first (or on every try when `always`)."""
+    import server
+
+    real = server._free_port
+    calls = []
+
+    def fake() -> int:
+        calls.append(1)
+        return busy if always or len(calls) == 1 else real()
+
+    monkeypatch.setattr(server, "_free_port", fake)
+    return calls
+
+
+def test_busy_port_is_skipped(monkeypatch):
+    import socket
+
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        calls = _busy_port_then(monkeypatch, port, always=False)
+        monkeypatch.setattr("server.READY_SECONDS", 1.5)  # the busy socket never answers: do not wait 5 s
+        with lab("loopback") as lb:
+            assert len(calls) >= 2, "the busy port was never offered"
+            assert f"Port {port}\n" not in (lb.dir / "sshd_config").read_text()
+            assert ssh(lb.config, lb.host, "echo", "ok").stdout.strip() == "ok"
+
+
+def test_busy_port_on_every_try_raises(monkeypatch):
+    """Null control for the test above: when every try gets the busy port, `lab()` must give up."""
+    import socket
+
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        _busy_port_then(monkeypatch, busy.getsockname()[1], always=True)
+        monkeypatch.setattr("server.READY_SECONDS", 1.0)
+        monkeypatch.setattr("server.PORT_TRIES", 3)
+        with pytest.raises(RuntimeError, match="did not become ready"), lab("loopback"):
+            pass
