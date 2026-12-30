@@ -694,3 +694,81 @@ def test_a_signal_at_any_step_of_the_release_still_ends_the_daemon_and_removes_t
         signal.signal(sig, old)
     assert fired, "null control: the signal was sent at this point"
     assert_nothing_left(made_dirs, before)
+
+
+# --- the passphrase does not leave through an exception (H3)
+
+THROWAWAY = "THROWAWAY-SECRET"
+RUN_PY = Path(__file__).resolve().parents[1] / "run.py"
+
+
+def _fake_keygen(tmp_path: Path, behaviour: str) -> Path:
+    """A directory with an `ssh-keygen` that fails (`fail`) or hangs (`hang`) when it is given a passphrase and runs the
+    real one otherwise, so that the lab gets as far as the locked key."""
+    real = shutil.which("ssh-keygen")
+    assert real
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "ssh-keygen"
+    action = "exit 3" if behaviour == "fail" else "exec sleep 60"
+    script.write_text(
+        '#!/bin/sh\nprev=""\nfor a in "$@"; do\n'
+        f'  if [ "$prev" = "-N" ] && [ -n "$a" ]; then {action}; fi\n'
+        '  prev="$a"\ndone\n'
+        f'exec {real} "$@"\n'
+    )
+    script.chmod(0o755)
+    return bin_dir
+
+
+def _carried(exc: BaseException) -> list[str]:
+    """Every text an exception carries: message, args, cmd and the chain."""
+    texts = []
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        texts += [str(exc), repr(exc), *[repr(a) for a in exc.args], repr(getattr(exc, "cmd", ""))]
+        exc = exc.__cause__ or exc.__context__
+    return texts
+
+
+@pytest.mark.parametrize("behaviour", ["fail", "hang"])
+def test_a_failing_keygen_raises_nothing_that_carries_the_passphrase(tmp_path, monkeypatch, behaviour):
+    monkeypatch.setenv("PATH", f"{_fake_keygen(tmp_path, behaviour)}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(server, "KEYGEN_TIMEOUT", 1, raising=False)
+    with pytest.raises(Exception) as caught:  # noqa: PT011  # the type is not the point, the content is
+        server._keygen(tmp_path / "key", THROWAWAY)
+    assert not any(THROWAWAY in text for text in _carried(caught.value)), _carried(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "ssh-keygen" in str(caught.value)
+    if behaviour == "fail":
+        assert "status 3" in str(caught.value)
+
+
+def test_null_control_keygen_without_passphrase_works(tmp_path):
+    server._keygen(tmp_path / "key")
+    assert (tmp_path / "key.pub").exists()
+
+
+def test_the_worker_prints_an_error_line_without_the_passphrase(tmp_path, monkeypatch):
+    bin_dir = _fake_keygen(tmp_path, "fail")
+    log = tmp_path / "args.log"
+    # the fake also logs every passphrase it was given, so that the test knows what must not appear
+    script = bin_dir / "ssh-keygen"
+    script.write_text(script.read_text().replace("then exit 3;", f'then echo "$a" > {log}; exit 3;'))
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    res = subprocess.run(
+        [sys.executable, str(RUN_PY), "--worker", "login", "--server", KIND, "--target", "ssh"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    passphrase = log.read_text().strip()
+    assert len(passphrase) >= 8, "null control: the fake saw the passphrase"
+    assert res.stdout.startswith("E "), res.stdout + res.stderr
+    assert passphrase not in res.stdout + res.stderr
+    assert "ssh-keygen failed" in res.stdout
+    assert res.returncode == 2

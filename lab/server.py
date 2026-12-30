@@ -54,6 +54,9 @@ class Lab:
     host: str  # always "lab"
 
 
+KEYGEN_TIMEOUT = 30  # seconds one ssh-keygen may take
+
+
 def _sshd_path() -> str:
     for candidate in ("/usr/sbin/sshd", shutil.which("sshd")):
         if candidate and os.access(candidate, os.X_OK):
@@ -62,12 +65,22 @@ def _sshd_path() -> str:
 
 
 def _keygen(path: Path, passphrase: str = "") -> None:
-    subprocess.run(
-        ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", "lab", "-f", str(path)],
-        check=True,
-        stdin=subprocess.DEVNULL,
-        timeout=30,
-    )
+    """Make a key. The passphrase is on the command line, and a CalledProcessError or TimeoutExpired carries the whole
+    command line, so neither leaves from here: the error says only that ssh-keygen failed and how."""
+    try:
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", "lab", "-f", str(path)],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            timeout=KEYGEN_TIMEOUT,
+        )
+    except subprocess.CalledProcessError as exc:
+        failure = f"ssh-keygen failed with status {exc.returncode}"
+    except subprocess.TimeoutExpired:
+        failure = f"ssh-keygen did not finish in {KEYGEN_TIMEOUT} s"
+    else:
+        return
+    raise RuntimeError(failure)  # outside the `except`: no __context__ that holds the original error
 
 
 def _free_port() -> int:
