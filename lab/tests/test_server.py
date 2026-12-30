@@ -435,7 +435,7 @@ def test_an_sshd_that_ended_at_once_is_not_signalled_and_the_next_try_works(monk
 # --- what the lab sshd allows (F5)
 
 
-def old_sshd_config(d: Path, port: int | None) -> str:
+def old_sshd_config(d: Path, port: int | None, force_command: str | None = None) -> str:
     """The configuration of the first version of the lab: the null control for the tests of the options below."""
     lines = [
         f"HostKey {d}/host",
