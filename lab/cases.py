@@ -59,6 +59,12 @@ FAULT_SCRIPT = Path(__file__).resolve().parent / "fault.py"
 
 TILDE_DOT_STATUS = 255  # exit status of ssh after `~.`; checked on macOS and in the container
 
+# ssh shows the passphrase prompt before it starts to read the answer; a Ctrl-C typed in that gap is lost. Measured
+# with plain ssh in the container (prompt_race.py: 4 parallel clients, Ctrl-C after the text "passphrase" was read,
+# 300 tries per delay, 2 CPUs): no pause 5 of 300 lost, 0.05 s 0 of 300, 0.3 s 0 of 300. Every case that types a key
+# at the prompt waits PROMPT_SETTLE first, through `_settle()`, the one place for it.
+PROMPT_SETTLE = 0.3
+
 FLOOD_LINES = 1_000_000
 FLOOD_SECONDS = 40.0
 DETAIL_CHARS = 300
@@ -154,6 +160,13 @@ def _login(target: Target, lab: Lab, config: Path) -> Terminal:
     t.send(f"stty -a > {lab.dir}/stty.before\r", 0.4)
     t.send(target.command(config) + "\r")
     return t
+
+
+def _settle(t: Terminal) -> None:
+    """Keep reading for PROMPT_SETTLE seconds (the text stays), so that ssh is reading before a key is typed."""
+    end = time.monotonic() + PROMPT_SETTLE
+    while (left := end - time.monotonic()) > 0:
+        t.pump(left)
 
 
 def _status(t: Terminal) -> int | None:
@@ -351,6 +364,7 @@ def _login_group(rec: _Recorder, target: Target, lab: Lab) -> None:
         rec.run("passphrase prompt", lambda: _verdict(t.expect("passphrase", 10), t, "no passphrase prompt"))
 
         def ctrl_z() -> tuple[bool, str]:
+            _settle(t)
             t.send("\x1a")
             ok = t.expect("uspended", 5) and t.expect(LOCAL_PROMPT, 5)
             return _verdict(ok, t, "not suspended at the passphrase prompt")
@@ -377,11 +391,12 @@ def _login_group(rec: _Recorder, target: Target, lab: Lab) -> None:
             t2.send(f"for i in 1 2 3; do echo run$i; {target.command(lab.config_locked)}; done; echo after\r")
             if not t2.expect("passphrase", 10):  # the first run must reach the prompt, or ctrl-c has nothing to do
                 return _verdict(False, t2, "no passphrase prompt in run1")
+            _settle(t2)
             t2.send("\x03", 2)
             # `send` drops the text before it, so a `run2` that came before the ctrl-c is looked for in seen()
             if "run1" not in t2.seen() or "run2" in t2.seen():
                 return _verdict(False, t2, "run1 did not come first, or run2 appeared: the loop went on")
-            ok = re.search(LOCAL_PROMPT, t2.text()) is not None
+            ok = t2.expect(LOCAL_PROMPT, 5)  # not a single look: a slow machine may print the prompt later than 2 s
             return _verdict(ok, t2, "no local prompt after ctrl-c")
         finally:
             t2.close()
