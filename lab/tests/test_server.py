@@ -1,10 +1,12 @@
 """Tests for the lab ssh server. Kind comes from SHIELD_LAB_SERVER (inetd or loopback)."""
 
+import contextlib
 import getpass
 import glob
 import os
 import pwd
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -615,3 +617,80 @@ def test_null_control_without_setenv_the_zshenv_of_the_lab_directory_is_not_read
     use_old_config(monkeypatch)
     with lab(KIND) as lb:
         assert not zshenv_marker(lb).exists()
+
+
+# --- a signal during the release (G1)
+
+
+def _release_points(monkeypatch, armed: list[bool], fire):
+    """Make `fire()` run just before: the first look at the daemon, the SIGTERM, the SIGKILL, the removal."""
+    real_exited, real_killpg, real_rmtree = server._exited, os.killpg, shutil.rmtree
+    kills = []
+
+    def exited(proc):
+        if armed and not kills and not getattr(exited, "done", False):
+            exited.done = True
+            fire()
+        return real_exited(proc)
+
+    def killpg(pgid, sig):
+        if armed:
+            kills.append(sig)
+            if len(kills) == RELEASE_POINTS[armed[0]]:
+                fire()
+        return real_killpg(pgid, sig)
+
+    def rmtree(path, *a, **k):
+        if armed and armed[0] == "rmtree":
+            fire()
+        return real_rmtree(path, *a, **k)
+
+    monkeypatch.setattr(server, "_exited", exited)
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+
+RELEASE_POINTS = {"first-look": 0, "sigterm": 1, "sigkill": 2, "rmtree": 0}
+
+
+@pytest.mark.skipif(KIND != "loopback", reason="loopback only: there is a daemon to end")
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "sigint"])
+@pytest.mark.parametrize("point", ["gap", "first-look", "sigterm", "sigkill", "rmtree"])
+def test_a_signal_at_any_step_of_the_release_still_ends_the_daemon_and_removes_the_directory(
+    monkeypatch, made_dirs, sig, point
+):
+    def handler(_n, _f):
+        raise Hit
+
+    old = signal.signal(sig, handler)
+    before = sshd_pids()
+    armed: list = []
+    fired = []
+
+    def fire():
+        fired.append(1)
+        os.kill(os.getpid(), sig)
+
+    if point == "gap":
+        # Between the end of the body and the hold of release(): the signal comes as the hold is entered.
+        real_deferred = server._signals_deferred
+        once = []
+
+        @contextlib.contextmanager
+        def deferred():
+            if armed and not once:
+                once.append(1)
+                fire()
+            with real_deferred():
+                yield
+
+        monkeypatch.setattr(server, "_signals_deferred", deferred)
+    else:
+        _release_points(monkeypatch, armed, fire)
+    try:
+        with pytest.raises(Hit), lab("loopback"):
+            armed.append(point)
+    finally:
+        signal.signal(sig, old)
+    assert fired, "null control: the signal was sent at this point"
+    assert_nothing_left(made_dirs, before)

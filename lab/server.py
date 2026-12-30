@@ -237,15 +237,20 @@ class _Owned:
         self.proc: subprocess.Popen[bytes] | None = None
 
     def release(self) -> None:
-        """Stop the daemon, then remove the directory. The directory goes even if stopping the daemon failed."""
-        try:
-            if self.proc is not None:
-                _stop_group(self.proc)
-                self.proc = None
-        finally:
-            if self.dir is not None:
-                shutil.rmtree(self.dir, ignore_errors=True)
-                self.dir = None
+        """Stop the daemon, then remove the directory. The directory goes even if stopping the daemon failed.
+
+        SIGINT and SIGTERM are held back meanwhile (it takes at most STOP_BUDGET) and take effect afterwards. Safe to
+        call again: what is already given back is not touched.
+        """
+        with _signals_deferred():
+            try:
+                if self.proc is not None:
+                    _stop_group(self.proc)
+                    self.proc = None
+            finally:
+                if self.dir is not None:
+                    shutil.rmtree(self.dir, ignore_errors=True)
+                    self.dir = None
 
 
 def _start_loopback(owned: _Owned, sshd: str, passphrase: str) -> Lab:
@@ -288,4 +293,10 @@ def lab(kind: Literal["inetd", "loopback"]) -> Iterator[Lab]:
             made = _start_loopback(owned, sshd, passphrase)
         yield made
     finally:
-        owned.release()
+        try:
+            owned.release()
+        except BaseException:
+            # A signal can still hit in the few bytecodes before the hold in release() starts. Nothing is held then,
+            # so the second call does the work (it does nothing if the first one finished), and the signal goes on.
+            owned.release()
+            raise
