@@ -7,6 +7,7 @@ for what changed.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import signal
@@ -76,6 +77,7 @@ class Target:
     command: Callable[[Path], str]  # ssh config -> shell line that opens the remote shell
     prompt: str  # regex of the remote prompt
     sigterm_status: int  # status of the local client after SIGTERM: ssh 255, our own wrapper 143
+    force_command: str | None = None  # `ForceCommand` of the lab sshd; None: the command line carries the remote shell
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,31 @@ def _plain_ssh(config: Path) -> str:
     return f"ssh -F {shlex.quote(str(config))} -t {HOST} {shlex.quote(REMOTE_COMMAND)}"
 
 
-TARGETS = {"ssh": Target("ssh", _plain_ssh, r"remote-bash# $", 255)}
+PROMPT = r"remote-bash# $"
+
+
+def _forced_ssh(config: Path) -> str:
+    """Plain `ssh -t` without a remote command: the lab sshd runs REMOTE_COMMAND through `ForceCommand`."""
+    return f"ssh -F {shlex.quote(str(config))} -t {HOST}"
+
+
+def shld_binary() -> Path:
+    """The binary of the target `shld`: `SHLD_BIN`, or `target/debug/shld` of this repository."""
+    given = os.environ.get("SHLD_BIN")
+    return Path(given) if given else Path(__file__).resolve().parent.parent / "target" / "debug" / "shld"
+
+
+def _shld(config: Path) -> str:
+    return f"{shlex.quote(str(shld_binary()))} -F {shlex.quote(str(config))} {HOST}"
+
+
+TARGETS = {
+    "ssh": Target("ssh", _plain_ssh, PROMPT, 255),
+    # Same sshd and same remote shell as `shld`, only the client is plain ssh: 19 of 19 here proves that ForceCommand
+    # changes nothing in what the cases measure.
+    "ssh-forced": Target("ssh-forced", _forced_ssh, PROMPT, 255, REMOTE_COMMAND),
+    "shld": Target("shld", _shld, PROMPT, 143, REMOTE_COMMAND),  # our wrapper dies of SIGTERM: 128 + 15
+}
 
 
 def _fault_target(fault: str) -> Target:
@@ -109,6 +135,8 @@ def _fault_target(fault: str) -> Target:
 
 def lookup_target(name: str) -> Target:
     """The one place that turns `--target` into a Target. Raises ValueError for a name we do not know."""
+    if name == "shld" and not shld_binary().is_file():
+        raise ValueError(f"target 'shld': {shld_binary()} is not a file (build it, or set SHLD_BIN)")
     if name in TARGETS:
         return TARGETS[name]
     if name.startswith("fault:"):
@@ -116,7 +144,7 @@ def lookup_target(name: str) -> Target:
         if fault in FAULT_NAMES:
             return _fault_target(fault)
         raise ValueError(f"target {name!r}: unknown fault {fault!r}; known: {', '.join(FAULT_NAMES)}")
-    raise ValueError(f"unknown target {name!r} (known: ssh, fault:<name>)")
+    raise ValueError(f"unknown target {name!r} (known: ssh, ssh-forced, shld, fault:<name>)")
 
 
 Check = Callable[[], tuple[bool, str]]
