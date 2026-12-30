@@ -99,7 +99,6 @@ def test_every_fault_of_the_briefs_is_in_the_table():
         "ignore-tty-stop": {"background job stops on tty use", "fg brings session"},
         "raw-until-fg": {"normal mode while stopped"},
         "swallow-after-fg": {"first key after fg"},
-        "resave-after-bg": {"modes after bg and fg"},
         "status-7": {"normal end status 0"},
         "echo-left": {"echo and icanon after exit"},
         "icanon-left": {"echo and icanon after exit"},

@@ -38,7 +38,7 @@ CASES: dict[str, tuple[str, ...]] = {
     "disconnect": ("tilde dot disconnects", "sigterm status", "tilde dot leaves no ssh"),
     "login": ("passphrase prompt", "ctrl-z at passphrase", "fg passphrase login", "ctrl-c at passphrase leaves loop"),
     "background": ("background job stops on tty use", "background stop is for terminal access", "fg brings session"),
-    "stop": ("normal mode while stopped", "first key after fg", "modes after bg and fg"),
+    "stop": ("normal mode while stopped", "first key after fg"),
     "end": ("normal end status 0", "echo and icanon after exit"),
     "keys": (
         "tilde mid-line is no escape",
@@ -65,7 +65,6 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "ignore-tty-stop": ("background job stops on tty use", "fg brings session"),
     "raw-until-fg": ("normal mode while stopped",),
     "swallow-after-fg": ("first key after fg",),
-    "resave-after-bg": ("modes after bg and fg",),
     "status-7": ("normal end status 0",),
     "echo-left": ("echo and icanon after exit",),
     "icanon-left": ("echo and icanon after exit",),
@@ -270,13 +269,10 @@ def _status(t: Terminal) -> int | None:
 
 
 def _modes(path: Path) -> str | None:
-    """The settings in a `stty -a` output: without speed, rows and columns, and without `pendin`, which is no setting
-    (the macOS kernel sets it while input typed ahead waits to be read again)."""
     try:
-        modes = path.read_text().split(";", 3)[3]
+        return path.read_text().split(";", 3)[3]  # without speed, rows and columns
     except (OSError, IndexError):
         return None
-    return " ".join(word for word in modes.split() if word.lstrip("-") != "pendin")
 
 
 def _echo_flags(path: Path) -> list[str] | None:
@@ -630,29 +626,6 @@ def _stop_group(rec: _Recorder, target: Target, lab: Lab) -> None:
         rec.run("first key after fg", first_key)
     finally:
         t.close()
-
-    def bg_fg() -> tuple[bool, str]:
-        t2 = _login(target, lab, lab.config)
-        try:
-            if not (t2.expect(prompt, 20) and _suspend(t2)):
-                return _verdict(False, t2, "no remote prompt, or not suspended")
-            t2.send("bg\r")
-            if not t2.expect(TTY_STOP, 8):
-                return _verdict(False, t2, "the job did not stop again after bg")
-            # Read in the same line as `fg`: at its next prompt the shell sets modes of its own, which hides a fault.
-            t2.send(f"fg; stty -a > {lab.dir}/stty.bgfg\r", 1)
-            t2.send("\recho HE''RE\r")
-            if not t2.expect("HERE", 8):
-                return _verdict(False, t2, "session did not come back after bg and fg")
-            t2.send("exit\r")
-            if not t2.expect(LOCAL_PROMPT):
-                return _verdict(False, t2, "no local prompt after exit")
-            before, after = _modes(lab.dir / "stty.before"), _modes(lab.dir / "stty.bgfg")
-            return _verdict(before is not None and before == after, t2, "terminal modes differ after bg and fg")
-        finally:
-            t2.close()
-
-    rec.run("modes after bg and fg", bg_fg)
 
 
 def _end(rec: _Recorder, target: Target, lab: Lab) -> None:

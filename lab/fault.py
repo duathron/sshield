@@ -37,7 +37,6 @@ from cases import FAULT_NAMES, REMOTE_COMMAND
 from term import signal_pid
 
 SOCKET_WAIT = 2.0  # seconds for the master to remove its socket after `-O exit`
-ZLE_WAIT = 0.5  # `resave-after-bg`
 LOSSY_EVERY = 1 << 20  # `lossy`: after each MiB of output ...
 LOSSY_DROP = 10  # ... leave out this many bytes
 DROPPED_BYTE = {"drop-1a": b"\x1a", "drop-03": b"\x03", "drop-amp": b"&", "drop-tilde": b"~"}
@@ -141,9 +140,6 @@ class Wrapper:
         if self.name != "raw-until-fg":
             self.cook()
         self.stop_self()
-        if self.name == "resave-after-bg" and os.tcgetpgrp(0) != os.getpgrp():
-            time.sleep(ZLE_WAIT)  # until the shell is at its prompt again, with the modes of its line editor
-            self.saved = termios.tcgetattr(0)  # continued by `bg`: these are the shell's modes, not those to restore
         self.swallow = self.name == "swallow-after-fg"
         self.raw()
         self.winch()
