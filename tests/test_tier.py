@@ -210,6 +210,46 @@ def test_non_utf8_name_does_not_raise(tmp_path, monkeypatch, capsys, _git_env):
     assert out[1].endswith("  (not on the LIGHT list)")
 
 
+def _high_lines(tmp_path, monkeypatch, capsys, name: str) -> list[str]:
+    repo = make_repo(tmp_path)
+    (repo / name).write_text("a")
+    commit_all(repo)
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    return capsys.readouterr().out.split("\n")
+
+
+def test_newline_in_a_name_cannot_start_a_workflow_command(tmp_path, monkeypatch, capsys, _git_env):
+    """The CI step pipes this output to the runner, which acts on lines that start with `::`."""
+    lines = _high_lines(tmp_path, monkeypatch, capsys, "x\n::error title=pwned::fake\n::add-mask::main")
+    assert lines[0] == "HIGH"
+    assert len(lines) == 3 and lines[2] == ""  # HIGH, one line for the file, the end of the last line
+    assert lines[1].startswith("x\\x0a::error title=pwned::fake\\x0a::add-mask::main  (")
+    assert not [ln for ln in lines if ln.startswith("::")]
+
+
+def test_null_control_a_plain_name_is_printed_as_it_is(tmp_path, monkeypatch, capsys, _git_env):
+    """The escape must not touch a normal name, so the rows around it are about control characters only."""
+    lines = _high_lines(tmp_path, monkeypatch, capsys, "plain-name.txt")
+    assert lines[1] == "plain-name.txt  (not on the LIGHT list)"
+
+
+CONTROL_CHARS = [*map(chr, range(0x20)), chr(0x7F), *map(chr, range(0x80, 0xA0)), "\u2028", "\u2029"]
+
+
+@pytest.mark.parametrize("char", CONTROL_CHARS, ids=lambda c: f"U+{ord(c):04X}")
+def test_every_control_character_is_escaped(char):
+    out = tier._printable(f"a{char}b")
+    assert out.startswith("a") and out.endswith("b") and len(out) > 3
+    assert char not in out
+    assert out.isprintable()
+
+
+def test_null_control_text_that_must_stay_is_not_escaped():
+    for text in ("plain.py", "dir/sub file.py", "t\u00e4st.py", "\u20ac.txt", "a\\b"):
+        assert tier._printable(text) == text
+
+
 def test_main_bad_base_exits_2(tmp_path, monkeypatch, capsys, _git_env):
     repo = make_repo(tmp_path)
     monkeypatch.chdir(repo)

@@ -134,9 +134,20 @@ def changed(base: str) -> tuple[list[str], frozenset[str]]:
     return paths, frozenset(special)
 
 
+def _escape_one(ch: str) -> str:
+    code = ord(ch)
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+# Every C0 and C1 control character (and DEL) plus the two Unicode line separators.
+_CONTROL = re.compile("[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]")
+
+
 def _printable(path: str) -> str:
-    """Escape undecodable bytes (surrogates) so printing cannot raise."""
-    return path.encode("utf-8", "backslashreplace").decode("utf-8")
+    """Make a path safe to print: no line break or control character (a CI log acts on lines that start
+    with `::`), and undecodable bytes (surrogates) are escaped so printing cannot raise."""
+    text = path.encode("utf-8", "backslashreplace").decode("utf-8")
+    return _CONTROL.sub(lambda m: _escape_one(m.group()), text)
 
 
 DECLARED_LINE = re.compile(r"^Tier: (LIGHT|HIGH)[ \t\r]*$", re.MULTILINE)
