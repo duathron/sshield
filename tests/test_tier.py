@@ -212,6 +212,7 @@ def test_non_utf8_name_does_not_raise(tmp_path, monkeypatch, capsys, _git_env):
 
 def _high_lines(tmp_path, monkeypatch, capsys, name: str) -> list[str]:
     repo = make_repo(tmp_path)
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
     (repo / name).write_text("a")
     commit_all(repo)
     monkeypatch.chdir(repo)
@@ -226,6 +227,25 @@ def test_newline_in_a_name_cannot_start_a_workflow_command(tmp_path, monkeypatch
     assert len(lines) == 3 and lines[2] == ""  # HIGH, one line for the file, the end of the last line
     assert lines[1].startswith("x\\x0a::error title=pwned::fake\\x0a::add-mask::main  (")
     assert not [ln for ln in lines if ln.startswith("::")]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["::error::fake", "  ::error::fake", "::add-mask::main", "a/##[add-mask]main", "##[error]x", "x ##[group]y"],
+)
+def test_a_name_cannot_be_read_as_a_workflow_command_without_a_control_character(
+    tmp_path, monkeypatch, capsys, _git_env, name
+):
+    lines = _high_lines(tmp_path, monkeypatch, capsys, name)
+    shown = lines[1]
+    assert "(not on the LIGHT list)" in shown
+    assert not shown.lstrip().startswith("::"), shown
+    assert "##[" not in shown, shown
+
+
+def test_null_control_names_with_a_single_colon_or_a_bracket_stay_as_they_are():
+    for text in ("a:b.py", ":x", "dir/::x", "a#b[1].py", "#[x]"):
+        assert tier._printable(text) == text
 
 
 def test_null_control_a_plain_name_is_printed_as_it_is(tmp_path, monkeypatch, capsys, _git_env):

@@ -147,7 +147,12 @@ def _printable(path: str) -> str:
     """Make a path safe to print: no line break or control character (a CI log acts on lines that start
     with `::`), and undecodable bytes (surrogates) are escaped so printing cannot raise."""
     text = path.encode("utf-8", "backslashreplace").decode("utf-8")
-    return _CONTROL.sub(lambda m: _escape_one(m.group()), text)
+    text = _CONTROL.sub(lambda m: _escape_one(m.group()), text)
+    # The runner also reads `::command::` at the start of a line (after white space) and `##[command]` anywhere.
+    lead = len(text) - len(text.lstrip())
+    if text[lead:].startswith("::"):
+        text = text[: lead + 1] + _escape_one(":") + text[lead + 2 :]
+    return text.replace("##[", "##" + _escape_one("["))
 
 
 DECLARED_LINE = re.compile(r"^Tier: (LIGHT|HIGH)[ \t\r]*$", re.MULTILINE)
