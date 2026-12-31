@@ -1,0 +1,97 @@
+"""Split the lab tests into shards that run in parallel jobs.
+
+    python3 -I lab/shard.py K/N [--dir lab/tests]    print the test files of shard K of N, one per line
+
+The split is by test file: every test file of the directory (`test_*.py`, `*_test.py`) goes into exactly one shard.
+The files are dealt out by weight, heaviest first, each to the shard with the least weight so far (ties: the lowest
+number). `WEIGHTS` holds a rough measured duration in seconds per file; a file that is not in it (a new file) counts as
+`DEFAULT_WEIGHT`, so a new test file is covered without an edit. The result depends only on the file names and on
+`WEIGHTS`.
+Python 3.12+, standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+# Seconds per file, measured on macOS (lab/tests of T1, one worker). Rough on purpose: only the balance matters.
+WEIGHTS: dict[str, int] = {
+    "test_login.py": 112,
+    "test_matrix.py": 95,
+    "test_session_ignored.py": 74,
+    "test_screens.py": 73,
+    "test_repeat.py": 55,
+    "test_server.py": 52,
+    "test_session.py": 41,
+    "test_run.py": 39,
+    "test_cases.py": 35,
+    "test_term.py": 24,
+    "test_passthrough.py": 13,
+    "test_result.py": 11,
+    "test_d2.py": 9,
+    "test_d1_tools.py": 6,
+    "test_session_hardkill.py": 4,
+    "test_session_fixes.py": 2,
+    "test_session_stty.py": 2,
+    "test_ssh_options.py": 1,
+    "test_source_rules.py": 1,
+}
+DEFAULT_WEIGHT = 30
+SPEC = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
+
+
+def test_files(directory: Path) -> list[str]:
+    """The names of the test files of `directory`, sorted: what pytest collects by default."""
+    return sorted({p.name for pattern in ("test_*.py", "*_test.py") for p in directory.glob(pattern) if p.is_file()})
+
+
+def split(names: list[str], count: int, weights: dict[str, int] | None = None) -> list[list[str]]:
+    """`count` lists of file names; each name is in exactly one list."""
+    known = WEIGHTS if weights is None else weights
+    shards: list[list[str]] = [[] for _ in range(count)]
+    load = [0] * count
+    for name in sorted(names, key=lambda n: (-known.get(n, DEFAULT_WEIGHT), n)):
+        at = load.index(min(load))
+        shards[at].append(name)
+        load[at] += known.get(name, DEFAULT_WEIGHT)
+    return [sorted(s) for s in shards]
+
+
+def coverage_problems(shards: list[list[str]], names: list[str]) -> list[str]:
+    """What is wrong with `shards` as a split of `names`: a name missing from all shards, or in more than one."""
+    seen = [n for s in shards for n in s]
+    bad = [f"missing: {n}" for n in sorted(set(names) - set(seen))]
+    bad += [f"twice: {n}" for n in sorted({n for n in seen if seen.count(n) > 1})]
+    bad += [f"unknown: {n}" for n in sorted(set(seen) - set(names))]
+    return bad
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="shard.py")
+    ap.add_argument("spec", help="K/N: shard K of N (K from 1)")
+    ap.add_argument("--dir", default=str(Path(__file__).resolve().parent / "tests"))
+    args = ap.parse_args(argv)
+    m = SPEC.match(args.spec)
+    if not m or int(m.group(1)) > int(m.group(2)):
+        print(f"shard.py: bad shard {args.spec!r}, want K/N with 1 <= K <= N", file=sys.stderr)
+        return 2
+    k, n = int(m.group(1)), int(m.group(2))
+    directory = Path(args.dir)
+    names = test_files(directory)
+    if not names:
+        print(f"shard.py: no test files in {directory}", file=sys.stderr)
+        return 1
+    mine = split(names, n)[k - 1]
+    if not mine:  # pytest without file arguments would run something else
+        print(f"shard.py: shard {args.spec} has no file ({len(names)} files)", file=sys.stderr)
+        return 1
+    for name in mine:
+        print(directory / name)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

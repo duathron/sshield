@@ -1,0 +1,976 @@
+//! How `shld` reads its command line: like OpenSSH. Pure logic, no system calls.
+//!
+//! `parse` decides, from the arguments alone, whether this is a session of our own or `ssh` unchanged (group 1 of the
+//! rules). A session is then checked once more against the output of `ssh -G` (group 2, `read_config`), which only the
+//! caller can obtain.
+
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+
+/// What to do with a command line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Print the version of the tool.
+    Version,
+    /// Print this text on stderr and end with status 2.
+    Usage(String),
+    /// Become `ssh` with the arguments of `passthrough_args`.
+    PassThrough,
+    /// An interactive session of our own.
+    Session(Request),
+}
+
+/// The arguments of a session.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Request {
+    /// The options for `ssh` in the order the user gave them, also those after the host; without the host, without `--`.
+    pub ssh_args: Vec<OsString>,
+    pub host: OsString,
+}
+
+/// What the output of `ssh -G` says about a session.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    PassThrough,
+    /// Stay in the session; `escape` is the escape character of `ssh` (`None`: switched off).
+    Session {
+        escape: Option<u8>,
+    },
+}
+
+/// Options of `ssh` with a value, and without one. The value is the rest of the word or, when nothing follows the letter,
+/// the next word, whatever that looks like. `lab/tests/test_ssh_options.py` checks both against the installed `ssh`.
+pub const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+pub const WITHOUT_VALUE: &str = "46AaCfGgKkMNnqsTtVvXxYy";
+
+/// Options that make `ssh` run as it is: no session of our own can follow them.
+const PASS_THROUGH_OPTIONS: &str = "fGMNnOQSsTVW";
+/// Own options and subcommands that are not built yet.
+const NOT_YET_OPTIONS: [&str; 8] = [
+    "--case",
+    "--ir",
+    "--no-record",
+    "--facts",
+    "--no-facts",
+    "--no-history",
+    "--no-filter",
+    "--tmux",
+];
+/// The own options of the list above that take a value.
+const OWN_WITH_VALUE: [&str; 2] = ["--case", "--tmux"];
+const SUBCOMMANDS: [&str; 10] = [
+    "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+];
+
+const USAGE: &str = "usage: shld [options] [user@]host [command]";
+const HOST_MESSAGE: &str = "shld: this host name is not supported in a session, use --plain";
+
+/// What the arguments hold, read once. The decisions are in `parse` and `passthrough_args`.
+#[derive(Default)]
+struct Scan {
+    ssh_args: Vec<OsString>,
+    host: Option<OsString>,
+    command: bool,
+    /// An option that `ssh` has to judge: a letter or a long option that is not in the tables, or a missing value.
+    unknown: bool,
+    /// One of the options in `PASS_THROUGH_OPTIONS`.
+    group_1: bool,
+    version: bool,
+    not_yet: Option<&'static str>,
+    /// Places of the own `--plain` in the arguments.
+    plain_at: Vec<usize>,
+}
+
+fn scan(args: &[OsString]) -> Scan {
+    let mut s = Scan::default();
+    if let Some(name) = args
+        .first()
+        .and_then(|first| SUBCOMMANDS.iter().find(|n| first == **n))
+    {
+        s.not_yet = Some(name);
+        return s;
+    }
+    let mut ended = false; // `--` was seen: every word is a word, not an option
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let bytes = arg.as_bytes();
+        i += 1;
+        if !ended && bytes == b"--" {
+            ended = true;
+        } else if !ended && bytes.len() > 1 && bytes[0] == b'-' {
+            if bytes.starts_with(b"--") {
+                i += long_option(&mut s, i - 1, bytes);
+            } else {
+                let value_next = short_options(&mut s, bytes);
+                s.ssh_args.push(arg.clone());
+                if value_next {
+                    match args.get(i) {
+                        Some(value) => s.ssh_args.push(value.clone()),
+                        None => s.unknown = true,
+                    }
+                    i += 1;
+                }
+            }
+        } else if s.host.is_none() {
+            s.host = Some(arg.clone());
+        } else {
+            s.command = true;
+            break;
+        }
+    }
+    s
+}
+
+/// A `--name` at `at`. Returns how many words after it belong to it.
+fn long_option(s: &mut Scan, at: usize, bytes: &[u8]) -> usize {
+    if s.host.is_some() {
+        s.unknown = true; // after the host nothing is ours
+        return 0;
+    }
+    if bytes == b"--plain" {
+        s.plain_at.push(at);
+    } else if bytes == b"--version" {
+        s.version = true;
+    } else if let Some(name) = NOT_YET_OPTIONS.iter().find(|n| n.as_bytes() == bytes) {
+        s.not_yet.get_or_insert(name);
+        return usize::from(OWN_WITH_VALUE.contains(name));
+    } else {
+        s.unknown = true;
+    }
+    0
+}
+
+/// The letters of one `-xyz` word. Returns true when the next word is the value of the last letter.
+fn short_options(s: &mut Scan, bytes: &[u8]) -> bool {
+    for (at, letter) in bytes.iter().enumerate().skip(1) {
+        let known_with_value = WITH_VALUE.as_bytes().contains(letter);
+        if known_with_value || WITHOUT_VALUE.as_bytes().contains(letter) {
+            s.group_1 |= PASS_THROUGH_OPTIONS.as_bytes().contains(letter);
+        } else {
+            s.unknown = true;
+        }
+        if known_with_value {
+            return at + 1 == bytes.len();
+        }
+    }
+    false
+}
+
+/// Whether the command line makes a session of our own, runs `ssh` as it is, or has to be refused. `tty` says for
+/// stdin, stdout and stderr whether it is a terminal.
+pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
+    if args.is_empty() {
+        return Plan::Usage(USAGE.to_string());
+    }
+    let s = scan(args);
+    if let Some(name) = s.not_yet {
+        return Plan::Usage(format!("shld: {name} is not available yet"));
+    }
+    if s.version {
+        return Plan::Version;
+    }
+    let no_terminal = tty.contains(&false) || term.is_none_or(|t| t.is_empty() || t == "dumb");
+    let Some(host) = s.host else {
+        return Plan::PassThrough;
+    };
+    if !s.plain_at.is_empty() || s.unknown || s.command || s.group_1 || no_terminal {
+        return Plan::PassThrough;
+    }
+    if !valid_host(host.as_bytes()) {
+        return Plan::Usage(HOST_MESSAGE.to_string());
+    }
+    Plan::Session(Request {
+        ssh_args: s.ssh_args,
+        host,
+    })
+}
+
+/// The arguments for `ssh` when the plan is `PassThrough`: the user's, without the own `--plain`.
+pub fn passthrough_args(args: &[OsString]) -> Vec<OsString> {
+    let plain = scan(args).plain_at;
+    args.iter()
+        .enumerate()
+        .filter(|(at, _)| !plain.contains(at))
+        .map(|(_, arg)| arg.clone())
+        .collect()
+}
+
+fn valid_host(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name[0] != b'-'
+        && name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@%[]-".contains(b))
+}
+
+/// Group 2: what the output of `ssh -G` says. A key that is not printed has its default.
+pub fn read_config(output: &[u8]) -> Outcome {
+    let is =
+        |key: &[u8], values: &[&[u8]]| value_of(output, key).is_some_and(|v| values.contains(&v));
+    let stays = value_of(output, b"remotecommand").is_none_or(|v| v == b"none")
+        && value_of(output, b"sessiontype").is_none_or(|v| v == b"default")
+        && !is(b"forkafterauthentication", &[b"yes"])
+        && !is(b"stdinnull", &[b"yes"])
+        && !is(b"requesttty", &[b"no", b"false"]);
+    let escape = value_of(output, b"escapechar").map_or(Some(Some(b'~')), escape_char);
+    match (stays, escape) {
+        (true, Some(escape)) => Outcome::Session { escape },
+        _ => Outcome::PassThrough,
+    }
+}
+
+/// The value of the first line `key value` (or `key` alone, with an empty value).
+fn value_of<'a>(output: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    output.split(|b| *b == b'\n').find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        if rest.is_empty() {
+            Some(rest)
+        } else {
+            rest.strip_prefix(b" ")
+        }
+    })
+}
+
+/// How `ssh -G` prints the escape character: `none`, one character, or `^X` (as `ssh` reads it, with a backslash
+/// before it in the output of current OpenSSH). `None` for anything else.
+fn escape_char(value: &[u8]) -> Option<Option<u8>> {
+    match value {
+        b"none" => Some(None),
+        [c] => Some(Some(*c)),
+        [b'^', c] | [b'\\', b'^', c] if (64..128).contains(c) => Some(Some(c & 31)),
+        _ => None,
+    }
+}
+
+/// The options whose work the login has done, and that must not be asked for a second time over the shared connection.
+const LOGIN_ONLY: &[u8] = b"JLRDw";
+
+/// The user's options for the session over the shared connection: all of them but `-J -L -R -D -w` and their values.
+pub fn session_args(ssh_args: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::new();
+    let mut words = ssh_args.iter();
+    while let Some(word) = words.next() {
+        let bytes = word.as_bytes();
+        let with_value =
+            bytes.iter().enumerate().skip(1).find(|(_, letter)| {
+                bytes.starts_with(b"-") && WITH_VALUE.as_bytes().contains(letter)
+            });
+        let Some((at, letter)) = with_value else {
+            kept.push(word.clone());
+            continue;
+        };
+        // The value is the rest of the word, or the next word whatever it looks like.
+        let value = (at + 1 == bytes.len()).then(|| words.next()).flatten();
+        if !LOGIN_ONLY.contains(letter) {
+            kept.push(word.clone());
+            kept.extend(value.cloned());
+        } else if let Some(before) = bytes.get(..at).filter(|before| before.len() > 1) {
+            kept.push(OsStr::from_bytes(before).to_os_string());
+        }
+    }
+    kept
+}
+
+/// `TERM` for the session.
+pub fn session_term(current: Option<&OsStr>) -> &'static str {
+    match current.and_then(OsStr::to_str) {
+        Some("screen-256color") => "screen-256color",
+        Some("tmux-256color") => "tmux-256color",
+        _ => "xterm-256color",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    const TTY: [bool; 3] = [true; 3];
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    fn plan(words: &[&str]) -> Plan {
+        parse(&os(words), TTY, Some(OsStr::new("xterm")))
+    }
+
+    fn session(ssh_args: &[&str], host: &str) -> Plan {
+        Plan::Session(Request {
+            ssh_args: os(ssh_args),
+            host: OsString::from(host),
+        })
+    }
+
+    fn usage(text: &str) -> Plan {
+        Plan::Usage(text.to_string())
+    }
+
+    /// The letters of the table that make `ssh` run directly (`f G M N n O Q S s T V W`).
+    const GROUP_1: &str = "fGMNnOQSsTVW";
+
+    fn letters(table: &str) -> Vec<char> {
+        table.chars().collect()
+    }
+
+    #[test]
+    fn fork_after_authentication_and_stdin_null_pass_through() {
+        for key in ["forkafterauthentication", "stdinnull"] {
+            assert_eq!(
+                read_config(&conf(&[&format!("{key} yes")])),
+                Outcome::PassThrough,
+                "{key}"
+            );
+            assert_eq!(read_config(&conf(&[&format!("{key} no")])), STAY, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_session_gets_the_users_options_without_those_of_the_login() {
+        for l in ["J", "L", "R", "D", "w"] {
+            let apart = format!("-{l}");
+            let joined = format!("-{l}a,b");
+            let bundled = format!("-vC{l}");
+            for (words, left) in [
+                (vec![apart.as_str(), "x"], vec![]),
+                (vec![joined.as_str()], vec![]),
+                (vec![bundled.as_str(), "x"], vec!["-vC"]),
+                (vec![apart.as_str(), "-v"], vec![]),
+            ] {
+                let mut given = words.clone();
+                given.extend(["-l", "-L"]);
+                let mut wanted = left.clone();
+                wanted.extend(["-l", "-L"]);
+                assert_eq!(session_args(&os(&given)), os(&wanted), "{given:?}");
+                let mut given = vec!["-p22", "-o", "-Jx"];
+                given.extend(&words);
+                let mut wanted = vec!["-p22", "-o", "-Jx"];
+                wanted.extend(&left);
+                assert_eq!(session_args(&os(&given)), os(&wanted), "{given:?}");
+            }
+        }
+        let kept = [
+            "-4",
+            "-i",
+            "key",
+            "-oProxyJump=a",
+            "-o",
+            "LocalForward 1 h:2",
+            "-F",
+            "-L",
+            "-vvl",
+            "-D",
+        ];
+        assert_eq!(session_args(&os(&kept)), os(&kept));
+    }
+
+    #[test]
+    fn the_session_term_is_xterm_except_for_screen_and_tmux() {
+        for (given, wanted) in [
+            (Some("screen-256color"), "screen-256color"),
+            (Some("tmux-256color"), "tmux-256color"),
+            (Some("screen"), "xterm-256color"),
+            (Some("vt100"), "xterm-256color"),
+            (None, "xterm-256color"),
+        ] {
+            assert_eq!(session_term(given.map(OsStr::new)), wanted, "{given:?}");
+        }
+    }
+
+    // --- rule 1: the table of options
+
+    #[test]
+    fn the_two_tables_hold_every_letter_of_the_spec_once() {
+        let mut all: Vec<char> = letters(WITH_VALUE);
+        all.extend(letters(WITHOUT_VALUE));
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            all.len(),
+            "a letter is in both tables or twice"
+        );
+        assert_eq!(WITH_VALUE.len(), 22);
+        assert_eq!(WITHOUT_VALUE.len(), 23);
+        for g in letters(GROUP_1) {
+            assert!(all.contains(&g), "{g}");
+        }
+    }
+
+    #[test]
+    fn an_option_with_a_value_takes_the_next_word_whatever_it_looks_like() {
+        for l in letters(WITH_VALUE) {
+            let flag = format!("-{l}");
+            for odd in ["--case", "--plain", "-G", "get", "--"] {
+                let got = plan(&[&flag, odd, "web01"]);
+                if GROUP_1.contains(l) {
+                    assert_eq!(got, Plan::PassThrough, "{flag} {odd}");
+                } else {
+                    assert_eq!(got, session(&[&flag, odd], "web01"), "{flag} {odd}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_option_with_a_value_takes_the_rest_of_the_word_when_it_is_attached() {
+        for l in letters(WITH_VALUE) {
+            let word = format!("-{l}22");
+            let got = plan(&[&word, "web01"]);
+            if GROUP_1.contains(l) {
+                assert_eq!(got, Plan::PassThrough, "{word}");
+            } else {
+                assert_eq!(got, session(&[&word], "web01"), "{word}");
+            }
+        }
+        // The attached value may look like anything: it is not read as an option.
+        assert_eq!(plan(&["-o-G", "web01"]), session(&["-o-G"], "web01"));
+        assert_eq!(
+            plan(&["-F--plain", "web01"]),
+            session(&["-F--plain"], "web01")
+        );
+    }
+
+    #[test]
+    fn an_option_without_a_value_leaves_the_next_word_to_be_the_host() {
+        for l in letters(WITHOUT_VALUE) {
+            let flag = format!("-{l}");
+            let got = plan(&[&flag, "web01"]);
+            if GROUP_1.contains(l) {
+                assert_eq!(got, Plan::PassThrough, "{flag}");
+            } else {
+                assert_eq!(got, session(&[&flag], "web01"), "{flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn bundles_are_read_letter_by_letter() {
+        assert_eq!(plan(&["-tt", "web01"]), session(&["-tt"], "web01"));
+        assert_eq!(plan(&["-vA", "web01"]), session(&["-vA"], "web01"));
+        assert_eq!(plan(&["-vp22", "web01"]), session(&["-vp22"], "web01"));
+        assert_eq!(plan(&["-4p22", "web01"]), session(&["-4p22"], "web01"));
+        // The value letter ends the bundle: what follows it is the value, not letters.
+        assert_eq!(
+            plan(&["-vp", "22", "web01"]),
+            session(&["-vp", "22"], "web01")
+        );
+        assert_eq!(plan(&["-pN", "web01"]), session(&["-pN"], "web01"));
+        assert_eq!(plan(&["-oN=1", "web01"]), session(&["-oN=1"], "web01"));
+        assert_eq!(plan(&["-lget", "web01"]), session(&["-lget"], "web01"));
+    }
+
+    #[test]
+    fn each_option_of_group_1_alone_in_a_bundle_and_after_the_host_makes_ssh_run_directly() {
+        for l in letters(GROUP_1) {
+            // A value letter needs its value as the next word; the others need nothing.
+            let value: Vec<&str> = if WITH_VALUE.contains(l) {
+                vec!["x"]
+            } else {
+                vec![]
+            };
+            let alone = format!("-{l}");
+            let bundle = format!("-v{l}");
+            let attached = format!("-{l}v");
+            let words = |parts: &[&[&str]]| -> Vec<String> {
+                parts
+                    .iter()
+                    .flat_map(|p| p.iter().map(|s| s.to_string()))
+                    .collect()
+            };
+            let cases = [
+                words(&[&[&alone], &value, &["web01"]]),
+                words(&[&[&bundle], &value, &["web01"]]),
+                words(&[&[&attached], &["web01"]]),
+                words(&[&["web01"], &[&alone], &value]),
+                words(&[&["web01"], &[&bundle], &value]),
+                words(&[&["-v", "web01"], &[&alone], &value]),
+            ];
+            for case in cases {
+                let refs: Vec<&str> = case.iter().map(String::as_str).collect();
+                assert_eq!(plan(&refs), Plan::PassThrough, "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn options_after_the_host_are_kept_in_order() {
+        assert_eq!(plan(&["web01", "-v"]), session(&["-v"], "web01"));
+        assert_eq!(
+            plan(&["web01", "-p", "22"]),
+            session(&["-p", "22"], "web01")
+        );
+        assert_eq!(
+            plan(&["-v", "web01", "-p", "22", "-A"]),
+            session(&["-v", "-p", "22", "-A"], "web01")
+        );
+        assert_eq!(plan(&["web01", "-vp22"]), session(&["-vp22"], "web01"));
+    }
+
+    #[test]
+    fn a_word_after_the_host_starts_the_command_and_ends_the_options() {
+        assert_eq!(plan(&["web01", "ls"]), Plan::PassThrough);
+        assert_eq!(plan(&["web01", "-v", "ls"]), Plan::PassThrough);
+        assert_eq!(plan(&["web01", "ls", "-v"]), Plan::PassThrough);
+        assert_eq!(plan(&["-v", "web01", "uname", "-a"]), Plan::PassThrough);
+    }
+
+    #[test]
+    fn double_dash_ends_the_options() {
+        assert_eq!(plan(&["--", "web01"]), session(&[], "web01"));
+        assert_eq!(plan(&["-v", "--", "web01"]), session(&["-v"], "web01"));
+        assert_eq!(plan(&["web01", "--"]), session(&[], "web01"));
+        assert_eq!(plan(&["web01", "--", "ls"]), Plan::PassThrough);
+        assert_eq!(plan(&["--", "web01", "ls"]), Plan::PassThrough);
+        // A word after `--` is never an option, whatever it looks like.
+        assert_eq!(plan(&["--", "--plain"]), usage(HOST_MESSAGE));
+        assert_eq!(plan(&["web01", "--", "-v"]), Plan::PassThrough);
+    }
+
+    #[test]
+    fn a_missing_value_or_host_or_an_unknown_letter_passes_through() {
+        assert_eq!(plan(&["-p"]), Plan::PassThrough);
+        assert_eq!(plan(&["web01", "-p"]), Plan::PassThrough);
+        assert_eq!(plan(&["-v"]), Plan::PassThrough);
+        assert_eq!(plan(&["-h", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["-?", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["-Z", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["-vZ", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["-1", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["web01", "-Z"]), Plan::PassThrough);
+    }
+
+    #[test]
+    fn an_option_value_that_looks_like_a_flag_or_a_host_is_a_value() {
+        assert_eq!(
+            plan(&["-o", "-G", "web01"]),
+            session(&["-o", "-G"], "web01")
+        );
+        assert_eq!(
+            plan(&["-l", "get", "web01"]),
+            session(&["-l", "get"], "web01")
+        );
+        assert_eq!(
+            plan(&["-F", "--plain", "web01"]),
+            session(&["-F", "--plain"], "web01")
+        );
+        assert_eq!(
+            plan(&["-i", "-N", "web01"]),
+            session(&["-i", "-N"], "web01")
+        );
+        assert_eq!(
+            plan(&["-p", "--", "web01"]),
+            session(&["-p", "--"], "web01")
+        );
+        assert_eq!(
+            plan(&["-J", "bad host", "web01"]),
+            session(&["-J", "bad host"], "web01")
+        );
+    }
+
+    // --- rule 4 and 5: own options, subcommands, other long options
+
+    const HOST_MESSAGE: &str = "shld: this host name is not supported in a session, use --plain";
+
+    #[test]
+    fn version_prints_the_version_only_before_the_host() {
+        assert_eq!(plan(&["--version"]), Plan::Version);
+        assert_eq!(plan(&["-v", "--version"]), Plan::Version);
+        assert_eq!(plan(&["-p", "22", "--version", "web01"]), Plan::Version);
+        assert_eq!(plan(&["web01", "--version"]), Plan::PassThrough);
+        assert_eq!(plan(&["-V"]), Plan::PassThrough);
+        assert_eq!(
+            plan(&["-o", "--version", "web01"]),
+            session(&["-o", "--version"], "web01")
+        );
+    }
+
+    #[test]
+    fn an_option_that_is_not_built_yet_ends_with_a_message_before_anything_is_started() {
+        for name in [
+            "--ir",
+            "--no-record",
+            "--facts",
+            "--no-facts",
+            "--no-history",
+            "--no-filter",
+        ] {
+            let message = format!("shld: {name} is not available yet");
+            assert_eq!(plan(&[name, "web01"]), usage(&message), "{name}");
+            assert_eq!(
+                plan(&["-p", "22", name, "web01"]),
+                usage(&message),
+                "{name}"
+            );
+            assert_eq!(plan(&["--plain", name, "web01"]), usage(&message), "{name}");
+            assert_eq!(plan(&[name, "web01", "ls"]), usage(&message), "{name}");
+            assert_eq!(plan(&["-N", name, "web01"]), usage(&message), "{name}");
+            assert_eq!(plan(&["--version", name]), usage(&message), "{name}");
+        }
+        for name in ["--case", "--tmux"] {
+            let message = format!("shld: {name} is not available yet");
+            assert_eq!(plan(&[name, "acme", "web01"]), usage(&message), "{name}");
+            assert_eq!(plan(&[name]), usage(&message), "{name}");
+            assert_eq!(
+                plan(&["--plain", name, "x", "web01", "ls"]),
+                usage(&message),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn own_options_count_only_before_the_host() {
+        for name in ["--ir", "--case", "--tmux", "--plain", "--no-record"] {
+            assert_eq!(plan(&["web01", name]), Plan::PassThrough, "{name}");
+            assert_eq!(plan(&["web01", "ls", name]), Plan::PassThrough, "{name}");
+            assert_eq!(plan(&["web01", "--", name]), Plan::PassThrough, "{name}");
+            assert_eq!(plan(&["--", "web01", name]), Plan::PassThrough, "{name}");
+        }
+        // A value of an ssh option is never an own option.
+        assert_eq!(
+            plan(&["-o", "--ir", "web01"]),
+            session(&["-o", "--ir"], "web01")
+        );
+    }
+
+    #[test]
+    fn a_subcommand_counts_only_as_the_very_first_argument() {
+        for name in [
+            "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+        ] {
+            let message = format!("shld: {name} is not available yet");
+            assert_eq!(plan(&[name]), usage(&message), "{name}");
+            assert_eq!(plan(&[name, "x", "--plain"]), usage(&message), "{name}");
+            assert_eq!(plan(&["--", name]), session(&[], name), "{name}");
+            assert_eq!(
+                plan(&["-p", "22", name]),
+                session(&["-p", "22"], name),
+                "{name}"
+            );
+            assert_eq!(plan(&["web01", name]), Plan::PassThrough, "{name}");
+        }
+        assert_eq!(plan(&["getx"]), session(&[], "getx"));
+        assert_eq!(plan(&["GET"]), session(&[], "GET"));
+    }
+
+    #[test]
+    fn any_other_long_option_passes_through() {
+        assert_eq!(plan(&["--frobnicate", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["--case=acme", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["--version=1", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["--help"]), Plan::PassThrough);
+        // Own options are checked first, wherever the unknown one is.
+        assert_eq!(
+            plan(&["--frobnicate", "--ir"]),
+            usage("shld: --ir is not available yet")
+        );
+    }
+
+    #[test]
+    fn plain_passes_through_and_is_taken_out() {
+        assert_eq!(plan(&["--plain", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["--plain"]), Plan::PassThrough);
+        assert_eq!(passthrough_args(&os(&["--plain", "web01"])), os(&["web01"]));
+        assert_eq!(
+            passthrough_args(&os(&["-v", "--plain", "web01", "ls"])),
+            os(&["-v", "web01", "ls"])
+        );
+        assert_eq!(
+            passthrough_args(&os(&["--plain", "--plain", "web01"])),
+            os(&["web01"])
+        );
+        assert_eq!(
+            passthrough_args(&os(&["--plain", "--", "web01"])),
+            os(&["--", "web01"])
+        );
+    }
+
+    #[test]
+    fn only_the_own_plain_is_taken_out() {
+        for words in [
+            vec!["web01", "--plain"],
+            vec!["-o", "--plain", "web01"],
+            vec!["-F", "--plain", "web01"],
+            vec!["--", "--plain"],
+            vec!["web01", "ls", "--plain"],
+            vec!["-F--plain", "web01"],
+        ] {
+            assert_eq!(passthrough_args(&os(&words)), os(&words), "{words:?}");
+        }
+        let odd = vec![
+            OsString::from_vec(vec![0xff, 0xfe]),
+            OsString::new(),
+            OsString::from("a\nb"),
+        ];
+        assert_eq!(passthrough_args(&odd), odd);
+    }
+
+    // --- rule 6: no arguments
+
+    #[test]
+    fn no_arguments_gives_one_line_of_usage() {
+        assert_eq!(
+            plan(&[]),
+            usage("usage: shld [options] [user@]host [command]")
+        );
+    }
+
+    // --- rule 7: host names of a session
+
+    #[test]
+    fn host_names_of_a_session_use_a_small_alphabet() {
+        for host in [
+            "web01",
+            "user@web01",
+            "web-01.example.com",
+            "10.0.0.1",
+            "[::1]",
+            "fe80::1%en0",
+            "a_b",
+            "A.B",
+            "u@h:22",
+            "x@[2001:db8::1]",
+        ] {
+            assert_eq!(plan(&[host]), session(&[], host), "{host}");
+        }
+    }
+
+    #[test]
+    fn other_host_names_end_with_a_message_that_does_not_show_the_name() {
+        for host in [
+            "",
+            "-x",
+            "--",
+            "-",
+            "a b",
+            "a;b",
+            "a\nb",
+            "a/b",
+            "$(id)",
+            "`id`",
+            "é",
+            "a=b",
+            "a,b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a\tb",
+            "a\u{1b}[31m",
+            "a|b",
+            "a&b",
+            "a*",
+            "a?",
+            "~",
+            "a\u{7f}",
+            "-oProxyCommand=x",
+        ] {
+            // After `--` a word is the host whatever it looks like; the text is the same for every name.
+            assert_eq!(plan(&["-v", "--", host]), usage(HOST_MESSAGE), "{host:?}");
+        }
+        let bad = OsString::from_vec(vec![b'a', 0xff]);
+        assert_eq!(
+            parse(&[bad], TTY, Some(OsStr::new("xterm"))),
+            usage(HOST_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn the_host_rule_is_for_the_session_only() {
+        assert_eq!(plan(&["a b", "ls"]), Plan::PassThrough);
+        assert_eq!(plan(&["-N", "a;b"]), Plan::PassThrough);
+        assert_eq!(plan(&["--plain", "a;b"]), Plan::PassThrough);
+        let none = parse(
+            &os(&["a;b"]),
+            [true, false, true],
+            Some(OsStr::new("xterm")),
+        );
+        assert_eq!(none, Plan::PassThrough);
+        let dumb = parse(&os(&["a;b"]), TTY, Some(OsStr::new("dumb")));
+        assert_eq!(dumb, Plan::PassThrough);
+    }
+
+    // --- rule 2: terminal handles and TERM
+
+    #[test]
+    fn each_handle_without_a_terminal_passes_through() {
+        let words = os(&["web01"]);
+        let term = Some(OsStr::new("xterm"));
+        assert_eq!(
+            parse(&words, [true, true, true], term),
+            session(&[], "web01")
+        );
+        for (i, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
+            let mut tty = TTY;
+            tty[i] = false;
+            assert_eq!(parse(&words, tty, term), Plan::PassThrough, "{name}");
+        }
+        assert_eq!(parse(&words, [false; 3], term), Plan::PassThrough);
+    }
+
+    #[test]
+    fn a_missing_empty_or_dumb_term_passes_through() {
+        let words = os(&["web01"]);
+        assert_eq!(parse(&words, TTY, None), Plan::PassThrough);
+        assert_eq!(parse(&words, TTY, Some(OsStr::new(""))), Plan::PassThrough);
+        assert_eq!(
+            parse(&words, TTY, Some(OsStr::new("dumb"))),
+            Plan::PassThrough
+        );
+        assert_eq!(
+            parse(&words, TTY, Some(OsStr::new("xterm-256color"))),
+            session(&[], "web01")
+        );
+        assert_eq!(
+            parse(&words, TTY, Some(OsStr::new("DUMB"))),
+            session(&[], "web01")
+        );
+    }
+
+    #[test]
+    fn own_options_win_over_the_terminal_check() {
+        let words = os(&["--ir", "web01"]);
+        assert_eq!(
+            parse(&words, [false; 3], None),
+            usage("shld: --ir is not available yet")
+        );
+        assert_eq!(parse(&os(&["--version"]), [false; 3], None), Plan::Version);
+    }
+
+    // --- rule 3: the output of `ssh -G`
+
+    fn conf(lines: &[&str]) -> Vec<u8> {
+        let mut out = lines.join("\n").into_bytes();
+        out.push(b'\n');
+        out
+    }
+
+    const STAY: Outcome = Outcome::Session { escape: Some(b'~') };
+
+    #[test]
+    fn an_ordinary_configuration_stays_in_the_session() {
+        assert_eq!(read_config(b""), STAY);
+        let usual = conf(&[
+            "host web01",
+            "remotecommand none",
+            "sessiontype default",
+            "requesttty auto",
+            "escapechar ~",
+        ]);
+        assert_eq!(read_config(&usual), STAY);
+        // A key that older OpenSSH does not print counts as its default.
+        assert_eq!(read_config(&conf(&["host web01", "requesttty yes"])), STAY);
+        assert_eq!(read_config(&conf(&["requesttty force"])), STAY);
+    }
+
+    #[test]
+    fn a_remote_command_passes_through() {
+        assert_eq!(
+            read_config(&conf(&["remotecommand ls -l"])),
+            Outcome::PassThrough
+        );
+        assert_eq!(
+            read_config(&conf(&["remotecommand none x"])),
+            Outcome::PassThrough
+        );
+        assert_eq!(read_config(&conf(&["remotecommand"])), Outcome::PassThrough);
+        assert_eq!(
+            read_config(&conf(&["remotecommand "])),
+            Outcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn a_session_type_other_than_default_passes_through() {
+        for value in ["none", "subsystem", "other", ""] {
+            let line = format!("sessiontype {value}");
+            assert_eq!(
+                read_config(&conf(&[&line])),
+                Outcome::PassThrough,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_terminal_requested_passes_through() {
+        for value in ["no", "false"] {
+            let line = format!("requesttty {value}");
+            assert_eq!(
+                read_config(&conf(&[&line])),
+                Outcome::PassThrough,
+                "{value}"
+            );
+        }
+        for value in ["auto", "yes", "true", "force"] {
+            let line = format!("requesttty {value}");
+            assert_eq!(read_config(&conf(&[&line])), STAY, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_escape_character_comes_from_the_output() {
+        let escape = |value: &[u8]| {
+            let mut out = b"escapechar ".to_vec();
+            out.extend_from_slice(value);
+            out.push(b'\n');
+            read_config(&out)
+        };
+        let stay = |c: Option<u8>| Outcome::Session { escape: c };
+        assert_eq!(escape(b"~"), stay(Some(b'~')));
+        assert_eq!(escape(b"x"), stay(Some(b'x')));
+        assert_eq!(escape(b" "), stay(Some(b' ')));
+        assert_eq!(escape(b"none"), stay(None));
+        assert_eq!(escape(b"\\^A"), stay(Some(1)));
+        assert_eq!(escape(b"^A"), stay(Some(1)));
+        assert_eq!(escape(b"^["), stay(Some(0x1b)));
+        assert_eq!(escape(b"\\^]"), stay(Some(0x1d)));
+        assert_eq!(escape(b"^a"), stay(Some(1)));
+        assert_eq!(escape(b"^"), stay(Some(b'^')));
+        assert_eq!(escape(b"\\"), stay(Some(b'\\')));
+        assert_eq!(escape(&[0x01]), stay(Some(1)));
+        assert_eq!(escape(&[0xe9]), stay(Some(0xe9)));
+        for bad in [
+            &b"^?"[..],
+            b"^^^",
+            b"ab",
+            b"None",
+            b"",
+            "é".as_bytes(),
+            b"\\^",
+            b"^\xe9",
+        ] {
+            assert_eq!(escape(bad), Outcome::PassThrough, "{bad:?}");
+        }
+        assert_eq!(read_config(b"escapechar"), Outcome::PassThrough);
+    }
+
+    #[test]
+    fn the_first_line_of_a_key_counts_and_a_longer_key_does_not() {
+        assert_eq!(
+            read_config(&conf(&["requesttty no", "requesttty yes"])),
+            Outcome::PassThrough
+        );
+        assert_eq!(
+            read_config(&conf(&["requesttty yes", "requesttty no"])),
+            STAY
+        );
+        assert_eq!(
+            read_config(&conf(&["remotecommandx ls", "xremotecommand ls"])),
+            STAY
+        );
+        assert_eq!(read_config(&conf(&["hostname remotecommand ls"])), STAY);
+    }
+
+    #[test]
+    fn a_single_dash_is_a_word_and_not_an_option() {
+        let found = scan(&os(&["-"]));
+        assert_eq!(found.host, Some(OsString::from("-")));
+        assert!(found.ssh_args.is_empty() && !found.unknown);
+        let found = scan(&os(&["-4"]));
+        assert_eq!(found.host, None);
+        assert_eq!(found.ssh_args, os(&["-4"]));
+    }
+}

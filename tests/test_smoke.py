@@ -28,4 +28,4 @@ def test_version_through_entry_point() -> None:
 
 def test_null_control_no_arguments_fails() -> None:
     p = run()
-    assert (p.returncode, p.stdout, p.stderr) == (2, b"", b"shld: not implemented yet\n")
+    assert (p.returncode, p.stdout, p.stderr) == (2, b"", b"usage: shld [options] [user@]host [command]\n")

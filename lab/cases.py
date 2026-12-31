@@ -1,4 +1,4 @@
-"""The 19 terminal cases, in four groups. Python 3.12+, standard library only.
+"""The terminal cases, in groups (`CASES` is the one list of them). Python 3.12+, standard library only.
 
 Each group runs in its own terminal(s) against one `Target`. A case that needs an earlier case of its group is
 red when that case is red, never green by luck. The cases come from the old driver `drive3.py`; see the report
@@ -7,9 +7,11 @@ for what changed.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -17,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from server import HOST, Lab
-from term import LOCAL_PROMPT, Terminal, signal_pid
+from term import LOCAL_PROMPT, PS_TIMEOUT, Terminal, signal_pid
 
 CASES: dict[str, tuple[str, ...]] = {
     "session": (
@@ -33,9 +35,17 @@ CASES: dict[str, tuple[str, ...]] = {
         "exit status 7",
         "terminal modes restored",
     ),
-    "disconnect": ("tilde dot disconnects", "sigterm status"),
+    "disconnect": ("tilde dot disconnects", "sigterm status", "tilde dot leaves no ssh"),
     "login": ("passphrase prompt", "ctrl-z at passphrase", "fg passphrase login", "ctrl-c at passphrase leaves loop"),
-    "background": ("background job stops on tty use", "fg brings session"),
+    "background": ("background job stops on tty use", "background stop is for terminal access", "fg brings session"),
+    "stop": ("normal mode while stopped", "first key after fg"),
+    "end": ("normal end status 0", "echo and icanon after exit"),
+    "keys": (
+        "tilde mid-line is no escape",
+        "third ctrl-c arrives",
+        "tilde hash and help",
+        "tilde command and background",
+    ),
 }
 
 # The fault table, the one place for "which fault must turn which cases red". `fault.py` takes its names from it,
@@ -53,6 +63,17 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "raw-left": ("terminal modes restored",),
     "login-detached": ("ctrl-z at passphrase", "ctrl-c at passphrase leaves loop"),
     "ignore-tty-stop": ("background job stops on tty use", "fg brings session"),
+    "raw-until-fg": ("normal mode while stopped",),
+    "swallow-after-fg": ("first key after fg",),
+    "status-7": ("normal end status 0",),
+    "echo-left": ("echo and icanon after exit",),
+    "icanon-left": ("echo and icanon after exit",),
+    "selfstop-bg": ("background stop is for terminal access",),
+    "tilde-anywhere": ("tilde mid-line is no escape",),
+    "ctrlc3-quits": ("third ctrl-c arrives",),
+    "eat-help": ("tilde hash and help",),
+    "eat-command": ("tilde command and background",),
+    "leave-master": ("tilde dot leaves no ssh",),
 }
 FAULT_NAMES = ("none", *FAULTS)  # `none` is the wrapper without a fault
 FAULT_SCRIPT = Path(__file__).resolve().parent / "fault.py"
@@ -68,6 +89,38 @@ PROMPT_SETTLE = 0.3
 FLOOD_LINES = 1_000_000
 FLOOD_SECONDS = 40.0
 DETAIL_CHARS = 300
+LEFTOVER_SECONDS = 5.0  # after `~.` every ssh of the lab, a background one included, is gone within this time
+TTY_STOP = r"suspended \(tty (in|out)put\)"  # zsh names the cause; a job that stops itself shows none
+
+
+@dataclass(frozen=True)
+class Escapes:
+    """What the escape characters of the client show. A client of a shared connection (`ssh -S`) is OpenSSH code with
+    fewer escapes than a client with its own connection; both texts are those of OpenSSH."""
+
+    help_lines: tuple[str, ...]  # lines of `~?` that only this kind of client shows like this
+    command: str  # what `~C` shows
+    background: str  # what `~&` shows
+    background_ends: bool  # `~&` ends the shell session; else the session goes on
+
+
+OWN_CONNECTION = Escapes(
+    (
+        "~.   - terminate connection (and any multiplexed sessions)",
+        "~^Z  - suspend ssh",
+        "~&   - background ssh (when waiting for connections to terminate)",
+    ),
+    "commandline disabled",
+    "~& [backgrounded]",
+    True,
+)
+SHARED_CONNECTION = Escapes(
+    ("~.   - terminate session",),
+    "~C escape not available to multiplexed sessions",
+    "~& escape not available to multiplexed sessions",
+    False,
+)
+HELP_LINES = ("Supported escape sequences:", "~#   - list forwarded connections", "~?   - this message")
 
 
 @dataclass(frozen=True)
@@ -76,6 +129,8 @@ class Target:
     command: Callable[[Path], str]  # ssh config -> shell line that opens the remote shell
     prompt: str  # regex of the remote prompt
     sigterm_status: int  # status of the local client after SIGTERM: ssh 255, our own wrapper 143
+    force_command: str | None = None  # `ForceCommand` of the lab sshd; None: the command line carries the remote shell
+    escapes: Escapes = OWN_CONNECTION
 
 
 @dataclass(frozen=True)
@@ -95,7 +150,32 @@ def _plain_ssh(config: Path) -> str:
     return f"ssh -F {shlex.quote(str(config))} -t {HOST} {shlex.quote(REMOTE_COMMAND)}"
 
 
-TARGETS = {"ssh": Target("ssh", _plain_ssh, r"remote-bash# $", 255)}
+PROMPT = r"remote-bash# $"
+
+
+def _forced_ssh(config: Path) -> str:
+    """Plain `ssh -t` without a remote command: the lab sshd runs REMOTE_COMMAND through `ForceCommand`."""
+    return f"ssh -F {shlex.quote(str(config))} -t {HOST}"
+
+
+def shld_binary() -> Path:
+    """The binary of the target `shld`: `SHLD_BIN`, or `target/debug/shld` of this repository."""
+    given = os.environ.get("SHLD_BIN")
+    return Path(given) if given else Path(__file__).resolve().parent.parent / "target" / "debug" / "shld"
+
+
+def _shld(config: Path) -> str:
+    return f"{shlex.quote(str(shld_binary()))} -F {shlex.quote(str(config))} {HOST}"
+
+
+TARGETS = {
+    "ssh": Target("ssh", _plain_ssh, PROMPT, 255),
+    # Same sshd and same remote shell as `shld`, only the client is plain ssh: all green here proves that ForceCommand
+    # changes nothing in what the cases measure.
+    "ssh-forced": Target("ssh-forced", _forced_ssh, PROMPT, 255, REMOTE_COMMAND),
+    # our wrapper dies of SIGTERM: 128 + 15
+    "shld": Target("shld", _shld, PROMPT, 143, REMOTE_COMMAND, SHARED_CONNECTION),
+}
 
 
 def _fault_target(fault: str) -> Target:
@@ -104,19 +184,29 @@ def _fault_target(fault: str) -> Target:
             f"{shlex.quote(sys.executable)} {shlex.quote(str(FAULT_SCRIPT))} {fault} {shlex.quote(str(config))} {HOST}"
         )
 
-    return Target(f"fault:{fault}", command, TARGETS["ssh"].prompt, 143)  # our wrapper dies of SIGTERM: 128 + 15
+    # our wrapper dies of SIGTERM: 128 + 15
+    return Target(f"fault:{fault}", command, TARGETS["ssh"].prompt, 143, escapes=SHARED_CONNECTION)
+
+
+def _early_stop(config: Path) -> str:
+    script = Path(__file__).with_name("early_stop.py")
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(config))} {HOST}"
 
 
 def lookup_target(name: str) -> Target:
     """The one place that turns `--target` into a Target. Raises ValueError for a name we do not know."""
+    if name == "shld" and not shld_binary().is_file():
+        raise ValueError(f"target 'shld': {shld_binary()} is not a file (build it, or set SHLD_BIN)")
     if name in TARGETS:
         return TARGETS[name]
+    if name == "early-stop":  # the null control of `run.py --repeat`
+        return Target(name, _early_stop, TARGETS["ssh"].prompt, 143, escapes=SHARED_CONNECTION)
     if name.startswith("fault:"):
         fault = name.removeprefix("fault:")
         if fault in FAULT_NAMES:
             return _fault_target(fault)
         raise ValueError(f"target {name!r}: unknown fault {fault!r}; known: {', '.join(FAULT_NAMES)}")
-    raise ValueError(f"unknown target {name!r} (known: ssh, fault:<name>)")
+    raise ValueError(f"unknown target {name!r} (known: ssh, ssh-forced, shld, early-stop, fault:<name>)")
 
 
 Check = Callable[[], tuple[bool, str]]
@@ -155,10 +245,11 @@ def _local(lab: Lab) -> Terminal:
     return Terminal(lab.dir, masks=((lab.passphrase, "PASSPHRASE"), (str(lab.dir), "LAB")))
 
 
-def _login(target: Target, lab: Lab, config: Path) -> Terminal:
+def _login(target: Target, lab: Lab, config: Path, then: str = "") -> Terminal:
+    """`then` is the rest of the command line: the shell runs it as soon as the client has ended or stopped."""
     t = _local(lab)
     t.send(f"stty -a > {lab.dir}/stty.before\r", 0.4)
-    t.send(target.command(config) + "\r")
+    t.send(target.command(config) + then + "\r")
     return t
 
 
@@ -182,6 +273,40 @@ def _modes(path: Path) -> str | None:
         return path.read_text().split(";", 3)[3]  # without speed, rows and columns
     except (OSError, IndexError):
         return None
+
+
+def _echo_flags(path: Path) -> list[str] | None:
+    """The words for ECHO and ICANON in a `stty -a` output."""
+    modes = _modes(path)
+    return None if modes is None else sorted(w for w in modes.split() if w.lstrip("-") in ("echo", "icanon"))
+
+
+def _lab_ssh(lab: Lab) -> list[int]:
+    """Pids of the live `ssh` processes of this lab: `ssh` with a path of the lab directory on its command line, which
+    the background `ssh` of a shared connection has too (`-F LAB/config`; seen on macOS and in the container)."""
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,stat=,command="], capture_output=True, text=True, timeout=PS_TIMEOUT, check=True
+    ).stdout
+    found = []
+    for line in out.splitlines():
+        parts = line.split(maxsplit=3)
+        if len(parts) == 4 and "Z" not in parts[1] and os.path.basename(parts[2]) == "ssh" and str(lab.dir) in parts[3]:
+            found.append(int(parts[0]))
+    return found
+
+
+def _suspend(t: Terminal) -> bool:
+    """`~^Z` at the start of a line; True when the local prompt is back."""
+    t.send("\r", 0.3)
+    t.send("~", 0.2)
+    t.send("\x1a")
+    return t.expect("uspended", 4) and t.expect(LOCAL_PROMPT, 5)
+
+
+def _escape(t: Terminal, key: str) -> None:
+    t.send("\r", 0.3)
+    t.send("~", 0.2)
+    t.send(key)
 
 
 def _flood(t: Terminal, deadline: float) -> tuple[bool, str]:
@@ -356,6 +481,29 @@ def _disconnect(rec: _Recorder, target: Target, lab: Lab) -> None:
 
     rec.run("sigterm status", sigterm)
 
+    def no_leftover() -> tuple[bool, str]:
+        t = _login(target, lab, lab.config)
+        try:
+            if not t.expect(prompt, 20):
+                return _verdict(False, t, "no remote prompt")
+            if not _lab_ssh(lab):
+                return _verdict(False, t, "no ssh of this lab found before ~.: the check would prove nothing")
+            _escape(t, ".")
+            if not t.expect(LOCAL_PROMPT, 8):
+                return _verdict(False, t, "no local prompt after ~.")
+            end = time.monotonic() + LEFTOVER_SECONDS
+            while left := _lab_ssh(lab):
+                if time.monotonic() >= end:
+                    for pid in left:  # started by this run, and named by its lab directory
+                        signal_pid(pid, signal.SIGTERM)
+                    return _verdict(False, t, f"{len(left)} ssh left {LEFTOVER_SECONDS:.0f} s after ~.: {left}")
+                t.pump(0.1)
+            return True, ""
+        finally:
+            t.close()
+
+    rec.run("tilde dot leaves no ssh", no_leftover)
+
 
 def _login_group(rec: _Recorder, target: Target, lab: Lab) -> None:
     t = _login(target, lab, lab.config_locked)
@@ -417,6 +565,13 @@ def _background(rec: _Recorder, target: Target, lab: Lab) -> None:
 
         rec.run("background job stops on tty use", stops)
 
+        def cause() -> tuple[bool, str]:
+            t.send("jobs\r")
+            ok = t.expect(TTY_STOP, 5) and t.expect(LOCAL_PROMPT)
+            return _verdict(ok, t, "the shell does not report a stop for terminal access")
+
+        rec.run("background stop is for terminal access", cause)
+
         def fg() -> tuple[bool, str]:
             # Own check instead of "needs": a target that never stops the job must make this case red for its own
             # reason (nothing to bring back), not be skipped.
@@ -438,11 +593,138 @@ def _background(rec: _Recorder, target: Target, lab: Lab) -> None:
         t.close()
 
 
+def _stop_group(rec: _Recorder, target: Target, lab: Lab) -> None:
+    prompt = target.prompt
+    stopped = False
+    t = _login(target, lab, lab.config, f"; stty -a > {lab.dir}/stty.stopped")
+    try:
+
+        def normal_mode() -> tuple[bool, str]:
+            nonlocal stopped
+            if not t.expect(prompt, 20):
+                return _verdict(False, t, "no remote prompt")
+            stopped = _suspend(t)
+            if not stopped:
+                return _verdict(False, t, "ssh not suspended or no local prompt")
+            before, during = _modes(lab.dir / "stty.before"), _modes(lab.dir / "stty.stopped")
+            return _verdict(before is not None and before == during, t, "terminal modes differ while stopped")
+
+        rec.run("normal mode while stopped", normal_mode)
+
+        def first_key() -> tuple[bool, str]:
+            # Own check instead of "needs": this case is about the key, not about the modes during the stop.
+            if not stopped:
+                return _verdict(False, t, "the client was not stopped")
+            t.send("fg\r", 1)
+            t.send("echo FI''RST\r")  # no `\r` before it: `e` is the first key after `fg`
+            ok = t.expect("FIRST", 5)
+            if ok:
+                t.send("exit\r")
+                t.expect(LOCAL_PROMPT)
+            return _verdict(ok, t, "the first key after fg did not reach the remote")
+
+        rec.run("first key after fg", first_key)
+    finally:
+        t.close()
+
+
+def _end(rec: _Recorder, target: Target, lab: Lab) -> None:
+    # The rest of the line runs right after the client, before the shell gets to its prompt and sets modes of its own.
+    t = _login(target, lab, lab.config, f"; st=$?; stty -a > {lab.dir}/stty.end; echo end=$st")
+    try:
+        ended = False
+
+        def status_zero() -> tuple[bool, str]:
+            nonlocal ended
+            if not t.expect(target.prompt, 20):
+                return _verdict(False, t, "no remote prompt")
+            t.send("exit\r")
+            ended = t.expect(r"end=\d+") and t.expect(LOCAL_PROMPT)
+            found = re.findall(r"end=(\d+)", t.text())
+            return _verdict(ended and found[-1] == "0", t, "no end, or status not 0")
+
+        rec.run("normal end status 0", status_zero)
+
+        def flags() -> tuple[bool, str]:
+            before, after = _echo_flags(lab.dir / "stty.before"), _echo_flags(lab.dir / "stty.end")
+            ok = ended and before is not None and before == after
+            return _verdict(ok, t, f"ECHO/ICANON before {before}, after {after}")
+
+        rec.run("echo and icanon after exit", flags)
+    finally:
+        t.close()
+
+
+def _keys(rec: _Recorder, target: Target, lab: Lab) -> None:
+    t = _login(target, lab, lab.config)
+    prompt, escapes = target.prompt, target.escapes
+    try:
+        logged_in = t.expect(prompt, 20)
+
+        def mid_line() -> tuple[bool, str]:
+            if not logged_in:
+                return _verdict(False, t, "no remote prompt")
+            t.send("\r", 0.3)
+            t.send("echo a", 0.2)
+            t.send("~", 0.2)
+            t.send("\x1a", 1)
+            if "uspended" in t.text() or re.search(LOCAL_PROMPT, t.text()):
+                t.send("fg\r", 1)
+                return _verdict(False, t, "`~^Z` in the middle of a line stopped the client")
+            t.send("\x15echo STILL''HERE\r")
+            ok = t.expect("STILLHERE", 5) and t.expect(prompt, 5)
+            return _verdict(ok, t, "the remote did not answer after `~^Z` in the middle of a line")
+
+        rec.run("tilde mid-line is no escape", mid_line)
+
+        def three_ctrl_c() -> tuple[bool, str]:
+            if not logged_in:
+                return _verdict(False, t, "no remote prompt")
+            for n in (1, 2, 3):
+                t.send("\x03")
+                if not t.expect(prompt, 5):
+                    return _verdict(False, t, f"no new prompt after ctrl-c number {n}")
+            t.send("echo AL''IVE\r")
+            return _verdict(t.expect("ALIVE", 5), t, "session gone after three ctrl-c")
+
+        rec.run("third ctrl-c arrives", three_ctrl_c)
+
+        def hash_and_help() -> tuple[bool, str]:
+            _escape(t, "#")
+            if not (t.expect("The following connections are open:", 5) and t.expect("client-session", 5)):
+                return _verdict(False, t, "`~#` did not list the session")
+            _escape(t, "?")
+            t.expect("may only|only recognized immediately after newline", 5)
+            missing = [line for line in (*HELP_LINES, *escapes.help_lines) if line not in t.text()]
+            return _verdict(not missing, t, f"`~?` lacks {missing}")
+
+        rec.run("tilde hash and help", hash_and_help)
+
+        def command_and_background() -> tuple[bool, str]:
+            _escape(t, "C")
+            if not t.expect(re.escape(escapes.command), 5):
+                return _verdict(False, t, f"`~C` did not show {escapes.command!r}")
+            _escape(t, "&")
+            if not t.expect(re.escape(escapes.background), 5):
+                return _verdict(False, t, f"`~&` did not show {escapes.background!r}")
+            if escapes.background_ends:
+                return _verdict(t.expect(LOCAL_PROMPT, 8), t, "no local prompt after `~&`")
+            t.send("\recho ST''ILL\r")
+            return _verdict(t.expect("STILL", 5), t, "the session did not go on after `~&`")
+
+        rec.run("tilde command and background", command_and_background)
+    finally:
+        t.close()
+
+
 _GROUPS: dict[str, Callable[[_Recorder, Target, Lab], None]] = {
     "session": _session,
     "disconnect": _disconnect,
     "login": _login_group,
     "background": _background,
+    "stop": _stop_group,
+    "end": _end,
+    "keys": _keys,
 }
 
 
@@ -454,3 +736,57 @@ def run_group(group: str, target: Target, lab: Lab, on_result: Callable[[Result]
     if got != list(CASES[group]):
         raise RuntimeError(f"group {group!r} ran {got}, expected {list(CASES[group])}")
     return rec.results
+
+
+# --- J2: Ctrl-Z at the passphrase prompt, `fg`, passphrase, many times (`run.py --repeat N`)
+
+
+def _ctrl_z_fg_login(target: Target, lab: Lab) -> tuple[bool, str]:
+    """One run in a shell of its own. The passphrase is typed only after the prompt has come back: `ssh` writes it again
+    when it goes on after a stop."""
+    t = _local(lab)
+    try:
+
+        def shows() -> bool:
+            return lab.passphrase in t.text() or lab.passphrase in t.seen()
+
+        t.send(target.command(lab.config_locked) + "\r")
+        if not t.expect("passphrase", 10):
+            return _verdict(False, t, "no passphrase prompt")
+        _settle(t)
+        t.send("\x1a")
+        if not (t.expect("uspended", 5) and t.expect(LOCAL_PROMPT, 5)):
+            return _verdict(False, t, "not suspended at the passphrase prompt")
+        t.send("fg\r")
+        if not t.expect("passphrase", 10):
+            return _verdict(False, t, "no passphrase prompt again after fg")
+        _settle(t)
+        t.send(lab.passphrase + "\r")
+        remote = t.expect(target.prompt, 20)
+        if shows():
+            return False, "the passphrase showed up in the terminal text"
+        if not remote:
+            return _verdict(False, t, "no remote prompt after the passphrase")
+        t.send("exit\r")
+        if not t.expect(LOCAL_PROMPT, 10):
+            return _verdict(False, t, "no local prompt after exit")
+        t.send('echo "st=$? jobs=($(jobs))"\r')
+        ok = t.expect(r"st=0 jobs=\(\)", 5)
+        if shows():
+            return False, "the passphrase showed up in the terminal text"
+        return _verdict(ok, t, "not ended with status 0 and no job left")
+    finally:
+        t.close()
+
+
+def repeat_cases(runs: int) -> tuple[str, ...]:
+    return tuple(f"ctrl-z fg passphrase {n:02d}" for n in range(1, runs + 1))
+
+
+def run_repeat(runs: int, target: Target, lab: Lab, on_result: Callable[[Result], None] | None = None) -> None:
+    for name in repeat_cases(runs):
+        start = time.monotonic()
+        ok, detail = _ctrl_z_fg_login(target, lab)
+        result = Result(name, ok, detail, round(time.monotonic() - start, 2))
+        if on_result:
+            on_result(result)

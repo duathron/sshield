@@ -294,9 +294,10 @@ def test_close_does_not_kill_a_pid_that_is_no_longer_in_the_recorded_group(term,
     try:
         term.close()
         monkeypatch.undo()
-        assert ("pid", job, signal.SIGHUP) in calls, "null control: the job was recorded"
-        assert ("pid", job, signal.SIGKILL) not in calls
-        assert ("group", group, signal.SIGKILL) not in calls
+        assert ("pid", term.pid, signal.SIGHUP) in calls, "null control: the signals went out, to the shell"
+        for sig in (signal.SIGHUP, signal.SIGCONT, signal.SIGKILL):  # the same check for every signal
+            assert ("pid", job, sig) not in calls, sig
+            assert ("group", group, sig) not in calls, sig
     finally:
         if alive(job):
             os.kill(job, signal.SIGKILL)

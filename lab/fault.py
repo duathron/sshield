@@ -2,7 +2,7 @@
 
     python3 lab/fault.py NAME SSH_CONFIG HOST
 
-It is the proof that the 19 terminal cases can fail: `matrix.py` runs every case against every fault. `none` has no
+It is the proof that the terminal cases can fail: `matrix.py` runs every case against every fault. `none` has no
 fault; the names of the others are the keys of `cases.FAULTS`, where the cases each fault must turn red are listed.
 
 Process layout (the layout that kept Ctrl-Z, Ctrl-C and `&` working in the measurements):
@@ -40,6 +40,7 @@ SOCKET_WAIT = 2.0  # seconds for the master to remove its socket after `-O exit`
 LOSSY_EVERY = 1 << 20  # `lossy`: after each MiB of output ...
 LOSSY_DROP = 10  # ... leave out this many bytes
 DROPPED_BYTE = {"drop-1a": b"\x1a", "drop-03": b"\x03", "drop-amp": b"&", "drop-tilde": b"~"}
+EATEN = {"eat-help": b"?#", "eat-command": b"C&"}  # escapes that reach neither side
 _RESET = (
     signal.SIGINT,
     signal.SIGQUIT,
@@ -75,6 +76,7 @@ class Wrapper:
         self.sent = 0  # `lossy`: bytes of output passed on
         self.skip = 0  # `lossy`: bytes still to leave out
         self.mark = LOSSY_EVERY
+        self.swallow = False  # `swallow-after-fg`: the next byte typed is lost
 
     # --- the end
 
@@ -82,6 +84,8 @@ class Wrapper:
         """End the way `ssh` ended: with its exit status, or by the signal that ended it."""
         if self.name == "exit-0":
             os._exit(0)
+        if self.name == "status-7" and status == 0:
+            os._exit(7)
         if os.WIFSIGNALED(status):
             sig = os.WTERMSIG(status)
             signal.signal(sig, signal.SIG_DFL)
@@ -91,6 +95,8 @@ class Wrapper:
 
     def cleanup(self) -> None:
         """End the master we started and remove the directory we made. Nothing else."""
+        if self.name == "leave-master":
+            return  # the master stays until ControlPersist ends it
         if self.sock and os.path.exists(self.sock):
             subprocess.run(
                 [self.ssh, "-F", self.config, "-S", self.sock, "-O", "exit", self.host],
@@ -131,8 +137,10 @@ class Wrapper:
 
     def suspend(self) -> None:
         """In the session: hand the terminal back, stop, and take the terminal again after `fg`."""
-        self.cook()
+        if self.name != "raw-until-fg":
+            self.cook()
         self.stop_self()
+        self.swallow = self.name == "swallow-after-fg"
         self.raw()
         self.winch()
 
@@ -150,6 +158,14 @@ class Wrapper:
     def cook(self) -> None:
         if self.saved:
             termios.tcsetattr(0, termios.TCSADRAIN, self.saved)
+
+    def leave_off(self) -> None:
+        """`echo-left`, `icanon-left`: one flag stays off at the end."""
+        flag = {"echo-left": termios.ECHO, "icanon-left": termios.ICANON}.get(self.name)
+        if flag:
+            modes = termios.tcgetattr(0)
+            modes[3] &= ~flag
+            termios.tcsetattr(0, termios.TCSADRAIN, modes)
 
     def winch(self, *_: object) -> None:
         if self.name != "no-winsize" and self.master_fd >= 0:
@@ -250,13 +266,17 @@ class Wrapper:
             self.sent, self.mark, self.skip = self.sent + room, self.mark + LOSSY_EVERY, LOSSY_DROP
         return out
 
-    def filter_input(self, data: bytes, state: dict[str, bool]) -> bytes:
+    def filter_input(self, data: bytes, state: dict[str, int]) -> bytes:
         """Bytes typed by the user -> bytes for the remote side. Handles `~^Z`; applies the `drop-*` faults."""
         drop = DROPPED_BYTE.get(self.name)
         out = b""
         for i in range(len(data)):
             b = data[i : i + 1]
             if b == drop:
+                continue
+            state["ctrlc"] = state["ctrlc"] + 1 if b == b"\x03" else 0
+            if self.name == "ctrlc3-quits" and state["ctrlc"] == 3:
+                self.forward(signal.SIGTERM, None)
                 continue
             if state["held"]:
                 state["held"] = False
@@ -269,8 +289,11 @@ class Wrapper:
                         self.freeze()
                     state["bol"] = True
                     continue
+                if b in EATEN.get(self.name, b""):
+                    state["bol"] = False
+                    continue
                 out += b"~" + b
-            elif state["bol"] and b == b"~":
+            elif (state["bol"] or self.name == "tilde-anywhere") and b == b"~":
                 state["held"] = True
                 continue
             else:
@@ -280,6 +303,8 @@ class Wrapper:
 
     def session(self) -> int:
         """Run the shell session over the master. Returns the wait status of `ssh`."""
+        if self.name == "selfstop-bg" and os.tcgetpgrp(0) != os.getpgrp():
+            self.stop_self()  # in the background: stops before it touches the terminal
         args = ["-F", self.config, "-S", self.sock, "-o", "ControlMaster=no", "-o", "ProxyCommand=false"]
         args += ["-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-t", "--", self.host]
         return self.in_pty([*args, REMOTE_COMMAND])
@@ -303,6 +328,7 @@ class Wrapper:
         finally:
             if self.name != "raw-left":
                 self.cook()
+            self.leave_off()
             os.close(master)
             os.close(reader)
             self.master_fd = -1
@@ -315,7 +341,7 @@ class Wrapper:
         self.on_tstp = signal.SIG_DFL
         end: int | None = None
         fds = [master, reader, 0]
-        state = {"held": False, "bol": True}
+        state = {"held": False, "bol": True, "ctrlc": 0}
         while True:
             # `no-resume`: after the first stop we neither read the session nor pass the user's input on
             watch = [f for f in fds if not (self.frozen and f in (master, 0))]
@@ -341,6 +367,10 @@ class Wrapper:
                     data = os.read(0, 4096)
                 except OSError:  # in the background, with SIGTTIN ignored, a read fails
                     data = b""
+                if data and self.swallow:
+                    data, self.swallow = data[1:], False
+                    if not data:
+                        continue
                 if data:
                     out = self.filter_input(data, state)
                     if out:

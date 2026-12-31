@@ -1,3 +1,5 @@
 [toolchain]
 channel = "1.101.0"
 components = ["rustfmt", "clippy"]
+# The other system that scripts/check.sh runs clippy for (on macOS: Linux), so that rustup installs it by itself.
+targets = ["aarch64-unknown-linux-gnu"]

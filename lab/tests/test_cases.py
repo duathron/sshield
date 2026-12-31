@@ -148,3 +148,43 @@ def test_null_control_the_passphrase_inside_the_window_is_replaced(tmp_path):
         t.close()
     assert HIDDEN_TEXT not in detail
     assert "PASSPHRASE" in detail
+
+
+# --- the targets `shld` and `ssh-forced`
+
+
+def test_target_shld_takes_the_binary_from_shld_bin(tmp_path, monkeypatch):
+    binary = tmp_path / "shld"
+    binary.write_text("")
+    monkeypatch.setenv("SHLD_BIN", str(binary))
+    target = cases.lookup_target("shld")
+    assert target.sigterm_status == 143
+    assert target.force_command == cases.REMOTE_COMMAND
+    command = target.command(Path("/x/config"))
+    assert command == f"{binary} -F /x/config lab"
+    assert cases.REMOTE_COMMAND not in command  # the remote shell comes from ForceCommand, not from the command line
+
+
+def test_target_shld_defaults_to_the_debug_build_of_this_repository(monkeypatch):
+    monkeypatch.delenv("SHLD_BIN", raising=False)
+    assert cases.shld_binary() == Path(cases.__file__).resolve().parent.parent / "target" / "debug" / "shld"
+
+
+def test_target_shld_without_a_binary_is_a_clear_error_not_a_red_case(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHLD_BIN", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="not a file"):
+        cases.lookup_target("shld")
+
+
+def test_target_ssh_forced_is_plain_ssh_with_the_forced_remote_shell():
+    target = cases.lookup_target("ssh-forced")
+    assert target.sigterm_status == 255
+    assert target.force_command == cases.REMOTE_COMMAND
+    assert target.command(Path("/x/config")) == "ssh -F /x/config -t lab"
+
+
+def test_null_control_the_targets_without_force_command_still_carry_the_remote_shell_on_the_command_line():
+    plain = cases.lookup_target("ssh")
+    assert plain.force_command is None
+    assert shlex.quote(cases.REMOTE_COMMAND) in plain.command(Path("/x/config"))
+    assert cases.lookup_target("fault:none").force_command is None

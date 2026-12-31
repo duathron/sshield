@@ -86,8 +86,30 @@ def test_check_script_runs_the_count_step_after_pytest() -> None:
 
 
 def test_check_script_step_order() -> None:
-    steps = re.findall(r"^step (\S+) ", SCRIPT, re.MULTILINE)
-    assert steps == ["fmt", "clippy", "cargo-test", "deny", "sync", "format", "lint", "pytest", "count", "results"]
+    steps = re.findall(r"^\s*step (\S+) ", SCRIPT, re.MULTILINE)
+    assert steps == [
+        "fmt",
+        "clippy",
+        "clippy-linux",
+        "cargo-test",
+        "deny",
+        "sync",
+        "format",
+        "lint",
+        "pytest",
+        "count",
+        "results",
+    ]
+
+
+def test_check_script_lints_the_linux_target_on_macos_and_the_toolchain_lists_it() -> None:
+    assert (
+        'if [ "$(uname -s)" = Darwin ]; then\n    step clippy-linux cargo clippy --all-targets --locked'
+        " --target aarch64-unknown-linux-gnu -- -D warnings\nfi"
+    ) in SCRIPT
+    assert SCRIPT.index("step clippy ") < SCRIPT.index("step clippy-linux ") < SCRIPT.index("step cargo-test ")
+    toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+    assert 'targets = ["aarch64-unknown-linux-gnu"]' in toolchain
 
 
 def test_check_script_checks_changed_result_files_against_origin_main() -> None:
@@ -135,12 +157,12 @@ def test_unreadable_junit_says_so(tmp_path: Path, xml: str) -> None:
     assert "junit unreadable" in p.stderr
 
 
-# --- the lab jobs run the same count: a lab/tests module that ends the process must make the step red
+# --- the lab test jobs run the same count: a lab/tests module that ends the process must make the step red
 
 
 def shipped_lab_step(job: str) -> str:
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    runs = [s["run"] for s in wf["jobs"][job]["steps"] if "lab/tests" in s.get("run", "")]
+    runs = [s["run"] for s in wf["jobs"][job]["steps"] if "pytest" in s.get("run", "")]
     assert len(runs) == 1, runs
     return runs[0]
 
@@ -151,17 +173,23 @@ def run_lab_step(job: str, tmp_path: Path, test_module: str) -> subprocess.Compl
     (tmp_path / "lab" / "tests" / "test_probe.py").write_text(test_module, encoding="utf-8")
     (tmp_path / "scripts").mkdir()
     shutil.copy(JUNIT_COUNT, tmp_path / "scripts" / "junit_count.py")
+    shutil.copy(ROOT / "lab" / "shard.py", tmp_path / "lab" / "shard.py")  # the step asks it for the files of its shard
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shim = bin_dir / "python3"  # a script, not a symlink: a venv python must keep its own path to find its packages
     shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
     shim.chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RUNNER_TEMP": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "RUNNER_TEMP": str(tmp_path),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "SHARD": "1/1",  # the shard of the real step comes from the matrix; here the one shard holds the probe
+    }
     step = shipped_lab_step(job)
-    if job == "macos-lab":
+    if job == "macos-tests":
         script = step.replace("uv run pytest", "python3 -m pytest")
     else:
-        tokens = shlex.split(step)  # docker run ... sshield-lab sh -c '<script>'
+        tokens = shlex.split(step.replace("\\\n", " "))  # docker run ... sshield-lab sh -c '<script>'
         inner = tokens[tokens.index("sshield-lab") + 3]
         script = inner.replace("/tmp/junit.xml", str(tmp_path / "junit.xml"))  # noqa: S108  # the container path
     return subprocess.run(
@@ -173,14 +201,14 @@ HOLLOW = "import os\n\nos._exit(0)\n"
 HEALTHY = "def test_one():\n    assert True\n"
 
 
-@pytest.mark.parametrize("job", ["linux-lab", "macos-lab"])
+@pytest.mark.parametrize("job", ["linux-tests", "macos-tests"])
 def test_a_lab_test_module_that_ends_the_process_makes_the_step_red(job: str, tmp_path: Path) -> None:
     p = run_lab_step(job, tmp_path, HOLLOW)
     assert p.returncode != 0, p.stdout + p.stderr
     assert "junit unreadable" in p.stderr, p.stdout + p.stderr
 
 
-@pytest.mark.parametrize("job", ["linux-lab", "macos-lab"])
+@pytest.mark.parametrize("job", ["linux-tests", "macos-tests"])
 def test_null_control_a_healthy_lab_test_module_makes_the_step_green(job: str, tmp_path: Path) -> None:
     p = run_lab_step(job, tmp_path, HEALTHY)
     assert p.returncode == 0, p.stdout + p.stderr

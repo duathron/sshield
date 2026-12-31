@@ -20,5 +20,5 @@ fn unknown_use_fails() {
     let out = run(&[]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(out.stdout, b"");
-    assert_eq!(out.stderr, b"shld: not implemented yet\n");
+    assert_eq!(out.stderr, b"usage: shld [options] [user@]host [command]\n");
 }

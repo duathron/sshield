@@ -65,8 +65,8 @@ def block(out: str, fault: str) -> str:
 # --- the table
 
 
-def test_table_covers_all_19_cases_and_names_only_real_ones():
-    assert len(ALL_CASES) == 19
+def test_table_covers_all_cases_and_names_only_real_ones():
+    assert len(ALL_CASES) == sum(len(g) for g in cases.CASES.values())  # no name twice
     assert matrix.table_problems(cases.FAULTS) == []
     assert {c for row in cases.FAULTS.values() for c in row} == ALL_CASES
 
@@ -83,7 +83,7 @@ def test_table_problems_see_a_missing_case_an_unknown_case_and_an_empty_row():
     assert any("extra-fault" in p for p in matrix.table_problems(empty))
 
 
-def test_the_twelve_faults_of_the_brief_are_in_the_table():
+def test_every_fault_of_the_briefs_is_in_the_table():
     expected = {
         "dead": {"login prompt", "passphrase prompt"},
         "drop-1a": {"remote ctrl-z", "tilde ctrl-z suspends"},
@@ -97,6 +97,17 @@ def test_the_twelve_faults_of_the_brief_are_in_the_table():
         "raw-left": {"terminal modes restored"},
         "login-detached": {"ctrl-z at passphrase", "ctrl-c at passphrase leaves loop"},
         "ignore-tty-stop": {"background job stops on tty use", "fg brings session"},
+        "raw-until-fg": {"normal mode while stopped"},
+        "swallow-after-fg": {"first key after fg"},
+        "status-7": {"normal end status 0"},
+        "echo-left": {"echo and icanon after exit"},
+        "icanon-left": {"echo and icanon after exit"},
+        "selfstop-bg": {"background stop is for terminal access"},
+        "tilde-anywhere": {"tilde mid-line is no escape"},
+        "ctrlc3-quits": {"third ctrl-c arrives"},
+        "eat-help": {"tilde hash and help"},
+        "eat-command": {"tilde command and background"},
+        "leave-master": {"tilde dot leaves no ssh"},
     }
     assert set(cases.FAULTS) == set(expected)
     for name, brief in expected.items():
@@ -185,10 +196,10 @@ def test_runs_are_at_most_four_at_once_and_each_fault_gets_only_its_groups(tmp_p
             groups[target] = [rest[i + 1] for i, a in enumerate(rest) if a == "--group"]
         else:
             ends[pid] = float(stamp)
-    assert len(starts) == 13 and set(starts) == set(ends)
+    assert len(starts) == len(cases.FAULTS) + 1 and set(starts) == set(ends)
     peak = max(sum(1 for q in starts if starts[q] <= t < ends[q]) for t in starts.values())
     assert 2 <= peak <= 4, peak  # at least 2: null control, the runs really overlap
-    assert groups["none"] == []  # no --group: all four
+    assert groups["none"] == []  # no --group: every group
     for name in cases.FAULTS:
         assert groups[name] == matrix.groups_for(name), name
 
@@ -393,9 +404,11 @@ def test_none_that_is_not_all_ok_prints_the_detail_of_every_red_case(tmp_path):
     code, out = run_matrix("--json", str(out_file), arg="extra:none")
     assert code == 1, out
     shown = detail_lines(out)
-    assert len(shown) == 4 and all(ln.endswith("extra red") for ln in shown), shown
+    assert len(shown) == len(cases.CASES) and all(ln.endswith("extra red") for ln in shown), shown
     entry = {f["name"]: f for f in json.loads(out_file.read_text())["faults"]}["none"]
-    assert len(entry["details"]) == 4 and all(d["detail"] == "extra red" and not d["ok"] for d in entry["details"])
+    assert len(entry["details"]) == len(cases.CASES) and all(
+        d["detail"] == "extra red" and not d["ok"] for d in entry["details"]
+    )
 
 
 def test_null_control_a_matrix_that_is_as_expected_prints_no_detail_lines_and_has_empty_details(tmp_path):

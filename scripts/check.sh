@@ -35,6 +35,12 @@ fi
 # Rust first: tests/test_smoke.py runs the binary that `cargo test` builds into target/debug/.
 step fmt cargo fmt --check
 step clippy cargo clippy --all-targets --locked -- -D warnings
+# The code that is compiled only on the other system (cfg(target_os)) is linted too: CI runs clippy on Linux, so on macOS
+# the Linux target is checked here. On Linux the macOS jobs of CI compile the rest. A missing target fails this step (the
+# error says which), it is never skipped; rust-toolchain.toml lists it, so rustup installs it.
+if [ "$(uname -s)" = Darwin ]; then
+    step clippy-linux cargo clippy --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
+fi
 step cargo-test cargo test --locked
 step deny cargo deny check
 # shellcheck disable=SC2086  # $pydirs is a fixed, space-separated list of directory names

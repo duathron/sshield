@@ -12,7 +12,8 @@ SIGKILL cannot be caught: it leaves the directory and possibly the daemon behind
 
 What the daemon allows (the lab runs as the real user in the loopback case): public key only; `AllowUsers` the current
 user; `DisableForwarding yes`, `PermitUserRC no`, `PermitUserEnvironment no`; `LoginGraceTime 20`, `MaxAuthTries 2`;
-both keys carry `restrict,pty`; root may log in only where the lab runs as root (the container), and only by key.
+both keys carry `restrict,pty`; root may log in only where the lab runs as root (the container), and only by key;
+`Subsystem sftp internal-sftp`.
 `SetEnv ZDOTDIR=<lab directory>` makes a zsh login shell look for its start-up files in the lab directory, not in the
 home directory of the user. Still read: `/etc/zshenv` (zsh reads it before anything else), and for a bash login shell
 its own start-up file (bash started by sshd reads `~/.bashrc`). The lab never starts such a shell for a case: the
@@ -31,7 +32,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,8 +90,9 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _sshd_config(d: Path, port: int | None) -> str:
+def _sshd_config(d: Path, port: int | None, force_command: str | None = None, options: tuple[str, ...] = ()) -> str:
     lines = [
+        *(line.replace("{dir}", str(d)) for line in options),  # first: `sshd` keeps the first value of a keyword
         f"HostKey {d}/host",
         f"AuthorizedKeysFile {d}/authorized_keys",
         "StrictModes no",
@@ -107,7 +109,10 @@ def _sshd_config(d: Path, port: int | None) -> str:
         "LoginGraceTime 20",
         "MaxAuthTries 2",
         f"SetEnv ZDOTDIR={d}",
+        "Subsystem sftp internal-sftp",  # `scp` and `sftp` use it; `internal-sftp` needs no file outside `sshd`
     ]
+    if force_command is not None:
+        lines.append(f"ForceCommand {force_command}")  # the rest of the line, as it stands
     if port is not None:
         lines += ["ListenAddress 127.0.0.1", f"Port {port}"]
     return "\n".join(lines) + "\n"
@@ -143,9 +148,11 @@ def _make_keys(d: Path, passphrase: str) -> None:
     (d / "known_hosts").write_text(f"{HOST} {(d / 'host.pub').read_text()}")
 
 
-def _write_configs(d: Path, port: int | None, sshd: str, passphrase: str) -> Lab:
+def _write_configs(
+    d: Path, port: int | None, sshd: str, passphrase: str, force_command: str | None, options: tuple[str, ...]
+) -> Lab:
     """The files that carry the port; rewritten on every new try."""
-    (d / "sshd_config").write_text(_sshd_config(d, port))
+    (d / "sshd_config").write_text(_sshd_config(d, port, force_command, options))
     (d / "config").write_text(_client_config(d, "key", port, sshd))
     (d / "config_locked").write_text(_client_config(d, "locked", port, sshd))
     return Lab(d, d / "config", d / "config_locked", passphrase, HOST)
@@ -266,11 +273,13 @@ class _Owned:
                     self.dir = None
 
 
-def _start_loopback(owned: _Owned, sshd: str, passphrase: str) -> Lab:
+def _start_loopback(
+    owned: _Owned, sshd: str, passphrase: str, force_command: str | None, options: tuple[str, ...]
+) -> Lab:
     assert owned.dir is not None
     d = owned.dir
     for _ in range(PORT_TRIES):
-        made = _write_configs(d, _free_port(), sshd, passphrase)
+        made = _write_configs(d, _free_port(), sshd, passphrase, force_command, options)
         with _signals_deferred():
             owned.proc = subprocess.Popen(
                 [sshd, "-D", "-f", str(d / "sshd_config"), "-E", str(d / "sshd.log")],
@@ -287,7 +296,18 @@ def _start_loopback(owned: _Owned, sshd: str, passphrase: str) -> Lab:
 
 
 @contextmanager
-def lab(kind: Literal["inetd", "loopback"]) -> Iterator[Lab]:
+def lab(
+    kind: Literal["inetd", "loopback"],
+    force_command: str | None = None,
+    sshd_options: tuple[str, ...] = (),
+    prepare: Callable[[Path], None] | None = None,
+) -> Iterator[Lab]:
+    """`force_command` becomes the `ForceCommand` of the lab `sshd`: every login then runs it, whatever the client asks
+    for. The readiness check is the same test login (`true`, exit 0): it needs a working login AND a forced command that
+    ends with 0 when it reads nothing, so a forced command that fails to run keeps the lab from becoming ready.
+
+    `sshd_options` are lines of `sshd_config` that win over the defaults above; `{dir}` in them is the lab directory.
+    `prepare(dir)` runs once, after the keys are made and before the first `sshd`: it may change the key files."""
     if kind not in ("inetd", "loopback"):
         raise ValueError(f"unknown lab kind: {kind!r}")
     sshd = _sshd_path()
@@ -298,12 +318,14 @@ def lab(kind: Literal["inetd", "loopback"]) -> Iterator[Lab]:
         owned.dir.chmod(0o700)
         passphrase = secrets.token_hex(8)
         _make_keys(owned.dir, passphrase)
+        if prepare:
+            prepare(owned.dir)
         if kind == "inetd":
-            made = _write_configs(owned.dir, None, sshd, passphrase)
+            made = _write_configs(owned.dir, None, sshd, passphrase, force_command, sshd_options)
             if not _wait_ready(made.config, None):
                 raise RuntimeError("inetd lab not ready")
         else:
-            made = _start_loopback(owned, sshd, passphrase)
+            made = _start_loopback(owned, sshd, passphrase, force_command, sshd_options)
         yield made
     finally:
         try:

@@ -1,5 +1,7 @@
 """Helpers shared by the lab tests: process lookups that do not depend on one platform's `ps`."""
 
+import fcntl
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -40,3 +42,63 @@ def wait_for(predicate: Callable[[], object], seconds: float = 5.0) -> bool:
             return True
         time.sleep(0.05)
     return bool(predicate())
+
+
+def session_words(argv: list[str]) -> list[str]:
+    """What follows the tool's own options in the call of `ssh` for a session over the shared connection."""
+    assert argv[0] == "-S" and argv[1].startswith("/tmp/sshield-") and argv[1].endswith("/s"), argv  # noqa: S108
+    own = ["ControlMaster=no", "ProxyCommand=false", "ClearAllForwardings=yes", "PermitLocalCommand=no"]
+    assert argv[2:10] == [word for option in own for word in ("-o", option)], argv
+    return argv[10:]
+
+
+_SOCKET = re.compile(r"(/tmp/sshield-[0-9]+-[0-9a-f]{8})/s")
+
+
+def runtime_dirs_in(text: str) -> set[Path]:
+    """The runtime directories that a command line, or a record of one, names."""
+    return {Path(found) for found in _SOCKET.findall(text)}
+
+
+def discard_runtime_dirs(made: set[Path]) -> None:
+    """Remove what a tool that a test killed left behind. `made` holds only directories seen in the calls of that
+    test's own tool. One whose lock is held is in use and stays."""
+    for directory in made:
+        try:
+            with (directory / "lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                socket = directory / "s"
+                if socket.is_socket():  # ends a real background `ssh`
+                    command = ["ssh", "-F", "/dev/null", "-S", str(socket), "-O", "exit", "--", "shld"]
+                    subprocess.run(command, capture_output=True, timeout=10, check=False)
+                socket.unlink(missing_ok=True)
+                (directory / "lock").unlink()
+                directory.rmdir()
+        except OSError:
+            continue
+
+
+def process_table() -> dict[int, tuple[int, str, str]]:
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,stat=,command="], capture_output=True, text=True, timeout=10, check=True
+    ).stdout
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            table[int(parts[0])] = (int(parts[1]), parts[2], parts[3])
+    return table
+
+
+def below(pid: int) -> list[int]:
+    """All live descendants of `pid` (zombies do not count)."""
+    table = process_table()
+    found, todo = [], [pid]
+    while todo:
+        parent = todo.pop()
+        for child, (ppid, stat, _) in table.items():
+            if ppid == parent and child not in found:
+                todo.append(child)
+                if not stat.startswith("Z"):
+                    found.append(child)
+    return found

@@ -263,7 +263,10 @@ class Terminal:
             below = {fg: fg} if fg else {}
         else:
             below = {p: table[p][1] for p in _descendants(table, self.pid)}  # pid -> process group, as recorded now
-        self._signal_known(self._groups(below), below, table is None, signal.SIGHUP, signal.SIGCONT)
+        # The same check as for SIGKILL below: a pid of the earlier snapshot that the system no longer puts in its group
+        # is someone else's now, and gets nothing.
+        now = {p: g for p, g in below.items() if _in_group(p, g)}
+        self._signal_known(self._groups(now), now, table is None, signal.SIGHUP, signal.SIGCONT)
         end = time.monotonic() + KILL_WAIT
         while time.monotonic() < end:
             if table is not None and self._reaped() and not _any_running(list(below)):  # no table: no proof, wait

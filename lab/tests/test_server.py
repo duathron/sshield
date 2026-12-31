@@ -435,7 +435,7 @@ def test_an_sshd_that_ended_at_once_is_not_signalled_and_the_next_try_works(monk
 # --- what the lab sshd allows (F5)
 
 
-def old_sshd_config(d: Path, port: int | None) -> str:
+def old_sshd_config(d: Path, port: int | None, force_command: str | None = None, *_: object) -> str:
     """The configuration of the first version of the lab: the null control for the tests of the options below."""
     lines = [
         f"HostKey {d}/host",
@@ -772,3 +772,35 @@ def test_the_worker_prints_an_error_line_without_the_passphrase(tmp_path, monkey
     assert passphrase not in res.stdout + res.stderr
     assert "ssh-keygen failed" in res.stdout
     assert res.returncode == 2
+
+
+# --- ForceCommand
+
+
+def test_sshd_config_carries_the_force_command_as_the_rest_of_the_line(tmp_path):
+    text = server._sshd_config(tmp_path, 4000, "A=1 exec bash -i")
+    assert "ForceCommand A=1 exec bash -i\n" in text
+    assert "ForceCommand" not in server._sshd_config(tmp_path, 4000)  # null control: only when given
+
+
+def test_force_command_runs_whatever_the_client_asks_for():
+    with lab(KIND, force_command="echo FORCED") as lb:
+        res = ssh(lb.config, lb.host, "echo", "asked")
+        assert (res.returncode, res.stdout) == (0, "FORCED\n"), res.stderr
+
+
+def test_the_sftp_subsystem_is_configured_and_the_old_configuration_has_none(tmp_path):
+    assert "Subsystem sftp internal-sftp\n" in server._sshd_config(tmp_path, 4000)
+    assert "Subsystem" not in old_sshd_config(tmp_path, 4000)  # null control
+
+
+def test_null_control_without_force_command_the_asked_command_runs():
+    with lab(KIND) as lb:
+        res = ssh(lb.config, lb.host, "echo", "asked")
+        assert (res.returncode, res.stdout) == (0, "asked\n"), res.stderr
+
+
+def test_a_force_command_that_fails_keeps_the_lab_from_becoming_ready(monkeypatch):
+    monkeypatch.setattr(server, "READY_SECONDS", 1.0)
+    with pytest.raises(RuntimeError), lab(KIND, force_command="exit 3"):
+        raise AssertionError("the lab must not become ready")
