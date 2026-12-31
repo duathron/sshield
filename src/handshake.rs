@@ -472,6 +472,9 @@ pub struct Handshake {
     start: Instant,
     request: Request,
     held: Vec<u8>,
+    /// For the tests: the number of bytes that `wipe` has changed so far.
+    #[cfg(test)]
+    wiped: usize,
     holding: bool,
     dropped: bool,
     /// Anything was typed since the start (held or not).
@@ -504,6 +507,8 @@ impl Handshake {
             start: now,
             request: Request::Open,
             held: Vec::new(),
+            #[cfg(test)]
+            wiped: 0,
             holding: true,
             dropped: false,
             typed: false,
@@ -594,8 +599,16 @@ impl Handshake {
     }
 
     fn discard_held(&mut self) {
-        self.held.iter_mut().for_each(|b| *b = 0);
+        let changed = wipe(&mut self.held);
         self.held.clear();
+        #[cfg(test)]
+        {
+            self.wiped += changed;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = changed;
+        }
     }
 
     /// The held keys go to the host in the order they were typed, then the buffer is wiped.
@@ -972,6 +985,20 @@ impl Hook for Handshake {
         let rest = self.marks.flush(None);
         turn.terminal.extend_from_slice(&rest);
     }
+}
+
+/// Overwrites every byte with zero (the keys that were held may be a password) and returns how many of them were not
+/// zero before, which is how a test sees what the wipe did: the capacity of a `Vec` after `clear()` cannot be read
+/// without `unsafe`, and `unsafe` is for `pty/sys.rs` only.
+fn wipe(bytes: &mut [u8]) -> usize {
+    let mut changed = 0;
+    for byte in bytes {
+        if *byte != 0 {
+            changed += 1;
+            *byte = 0;
+        }
+    }
+    changed
 }
 
 fn line(text: &str) -> String {
@@ -2499,13 +2526,83 @@ mod tests {
     }
 
     #[test]
-    fn what_is_held_for_shsu_is_wiped_after_it_is_sent_or_thrown_away() {
+    fn wipe_overwrites_every_byte_and_counts_the_ones_that_were_not_zero() {
+        let mut bytes = *b"\x01\x02\x00\xffhunter2\x00";
+        assert_eq!(wipe(&mut bytes), 10);
+        assert_eq!(bytes, [0; 12]);
+        let mut none: [u8; 0] = [];
+        assert_eq!(wipe(&mut none), 0);
+        // Null control: a slice that is all zeros has nothing to wipe.
+        assert_eq!(wipe(&mut [0; 5]), 0);
+    }
+
+    /// The keys that were held come to the host or are thrown away: on every way out the buffer is wiped, and the count
+    /// of the bytes that the wipe changed is the count of the bytes that were held. (The capacity of a `Vec` after
+    /// `clear()` cannot be read without `unsafe`, so the wipe says what it did.)
+    #[test]
+    fn what_is_held_is_wiped_on_every_way_out_and_not_before() {
+        let held = b"hunter2";
+        type Way = (&'static str, fn() -> Rig);
+        let ways: [Way; 7] = [
+            ("the 5 s end of the first shell", || {
+                let mut r = rig(None);
+                r.key(b"hunter2", ms(1));
+                let rdy = r.rdy();
+                r.out(&rdy, ms(2));
+                r.tick(s(8));
+                r
+            }),
+            ("sent to the host", || {
+                let mut r = rig(None);
+                r.key(b"hunter2", ms(1));
+                let rdy = r.rdy();
+                r.out(&rdy, ms(2));
+                let ack = r.ack(LEN);
+                r.out(&ack, ms(3));
+                r
+            }),
+            ("Ctrl-C in the first shell", || {
+                let mut r = rig(None);
+                r.key(b"hunter2", ms(1));
+                r.key(b"\x03", ms(2));
+                r
+            }),
+            ("a new request", || {
+                let mut r = worded();
+                r.key(b"hunter2", s(3));
+                let new = r.req(&b2(2));
+                r.out(&new, s(6));
+                r
+            }),
+            ("the end of a request", || {
+                let mut r = worded();
+                r.key(b"hunter2", s(3));
+                let end = r.end();
+                r.out(&end, s(4));
+                r
+            }),
+            ("no answer in 5 s to a request", || {
+                let mut r = sent();
+                r.key(b"hunter2", s(3));
+                r.tick(s(8));
+                r
+            }),
+            ("Ctrl-C in a request", || {
+                let mut r = worded();
+                r.key(b"hunter2", s(3));
+                r.key(b"\x03", s(4));
+                r
+            }),
+        ];
+        for (way, run) in ways {
+            let r = run();
+            assert_eq!(r.h.wiped, held.len(), "{way}");
+            assert!(r.h.held.is_empty(), "{way}");
+        }
+        // Null control: while the keys are only held, nothing was wiped.
         let mut r = sent();
-        r.key(b"hunter2", s(3));
-        assert_eq!(r.h.held, b"hunter2");
-        r.tick(s(8));
-        assert!(r.h.held.is_empty() && r.h.held.capacity() >= 7);
-        assert!(r.h.held.iter().all(|b| *b == 0));
+        r.key(held, s(3));
+        assert_eq!((r.h.wiped, r.h.held.as_slice()), (0, held.as_slice()));
     }
 
     #[test]
