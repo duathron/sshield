@@ -18,6 +18,7 @@ import shlex
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -105,6 +106,7 @@ class Host:
             env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TERM": "xterm"}
         elif unprivileged and os.geteuid() == 0:
             argv = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", *argv]
+        self.container = argv[argv.index("--name") + 1] if image else None
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             try:
@@ -198,6 +200,13 @@ class Host:
             except ChildProcessError:
                 pass
             self.status = -9
+        if self.container:  # killing the client of `docker run` does not stop the container
+            subprocess.run(  # noqa: S603
+                ["docker", "stop", "-t", "1", self.container],  # noqa: S607
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
         try:
             os.close(self.fd)
         except OSError:

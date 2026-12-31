@@ -32,7 +32,8 @@ from test_session import Session, is_raw, shld
 
 WAIT_REAL = 30
 READY = 'case "$SSH_ORIGINAL_COMMAND" in true) exit 0;; esac;'  # the lab asks `ssh host true` to see that sshd is up
-PROMPT = re.compile(cases.SHLD_PROMPT.removesuffix("$").encode())  # the prompt of the bash of the tool, from the lab
+# The prompt of the bash of the tool, from the lab; on the raw stream the colour is switched off before the space.
+PROMPT = re.compile((cases.SHLD_PROMPT.removesuffix(" $") + r"(?:\x1b\[0m)? ").encode())
 PAYLOAD_HEAD = "X19zaGxkX209"  # Base64 of `__shld_m=`, with which every payload begins
 IN_CONTAINER = sys.platform.startswith("linux") and os.geteuid() == 0
 container_only = pytest.mark.skipif(not IN_CONTAINER, reason="changes the account or the files of the host: container")
@@ -64,6 +65,14 @@ def runs(path: Path) -> int:
 def sessions(lb) -> int:
     """How many sessions `sshd` started for the tool (its log at VERBOSE says so for each one)."""
     return started(lb) - READY_SESSIONS.get(lb.dir, 0)
+
+
+def tool_lines(text: str | bytes) -> list[str]:
+    """The lines of the tool in a screen, except the one about another login shell (the macOS host has zsh)."""
+    if isinstance(text, bytes):
+        text = text.decode(errors="replace")
+    lines = [line for line in text.splitlines() if "shld: " in line]
+    return [line for line in lines if not line.strip().startswith("shld: using bash instead of ")]
 
 
 def screen(s: Session, upto: int | None = None) -> str:
@@ -126,7 +135,7 @@ def test_a_host_that_never_answers_runs_its_command_once_and_the_session_is_that
         assert s.expect(b"UP", WAIT_REAL), s.received
         time.sleep(7)  # past the 5 s of the hold and the 10 s are not needed: no typing, no line
         assert runs(counter) == 1
-        assert b"shld: " not in s.received, s.received
+        assert not tool_lines(s.received), s.received
         s.type(b"~.")  # ssh is not at the start of a line: needs Enter first
         s.type(b"\r~.")
         assert s.end(10) is not None
@@ -224,7 +233,7 @@ def slow(tmp_path_factory) -> dict[str, Slow]:
 def test_a_host_that_sleeps_7_s_gets_its_prompt_and_not_one_line_of_the_tool_when_nothing_is_typed(slow):
     got = slow["nothing"]
     assert got.prompt and got.result == ("exited", 3), got.screen
-    assert "shld: " not in got.screen, got.screen
+    assert not tool_lines(got.screen), got.screen
     assert (got.command_runs, got.plain_runs, got.sessions) == (1, 0, 1)
 
 
@@ -411,7 +420,7 @@ def normal_pair(base: Path) -> None:
     plain, kept = parallel(lambda: run_shld(base / "plain"), lambda: run_shld(base / "nohist", "--no-history"))
     for got in (plain, kept):
         assert got.prompt and got.result == ("exited", 7), got.screen
-        assert "shld: " not in got.screen, got.screen
+        assert not tool_lines(got.screen), got.screen
         assert got.sessions == 1
 
 
@@ -488,7 +497,7 @@ def typed_ahead(tmp_path: Path, count: int, *, client: str = "shld", force: str 
 def test_keys_typed_while_the_host_answers_arrive_in_order_after_the_prompt(tmp_path):
     got, text = typed_ahead(tmp_path, 9)  # 900 bytes: less than the buffer of a terminal that has no reader yet
     assert in_order(got, 9), got
-    assert PROMPT.search(text.encode()) and "DONE-42" in text and "shld: " not in text, text
+    assert PROMPT.search(text.encode()) and "DONE-42" in text and not tool_lines(text), text
 
 
 def test_null_control_what_is_typed_ahead_of_a_host_without_reader_is_kept_by_its_terminal_only_up_to_a_limit(tmp_path):
@@ -513,7 +522,7 @@ def test_60_kb_typed_while_the_host_answers_arrive_in_order_after_the_prompt(tmp
     assert 59_000 < len(data) <= 61_000
     got, text = typed_ahead(tmp_path, LINES, wait=15)
     assert in_order(got, LINES), f"{len(got.split())} of {LINES} lines arrived"
-    assert "DONE-42" in text and "shld: " not in text
+    assert "DONE-42" in text and not tool_lines(text)
 
 
 # --- 6. a host that refuses every session
@@ -633,7 +642,7 @@ def test_ir_is_refused_with_its_reason_where_bash_is_3_and_reaches_its_prompt_wh
         assert not ir.prompt and ir.sessions == 1
     else:
         assert ir.prompt and ir.result == ("exited", 7), ir.screen
-        assert "shld: " not in ir.screen
+        assert not tool_lines(ir.screen)
 
 
 @container_only

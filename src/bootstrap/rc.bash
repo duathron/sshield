@@ -67,15 +67,15 @@ __shld_main() {
     __shld_o=
     if [[ -r $__shld_t ]]; then IFS= builtin read -r -d '' __shld_o < "$__shld_t"; fi
     for __shld_d in colored-stats colored-completion-prefix show-all-if-ambiguous mark-symlinked-directories; do
-        [[ $__shld_o == *"$__shld_d"* ]] || builtin bind "set $__shld_d on" 2>/dev/null
+        [[ $'\n'$__shld_o == *$'\n'"set $__shld_d"* ]] || builtin bind "set $__shld_d on" 2>/dev/null
     done
     __shld_t=$("builtin" bind -q previous-history 2>/dev/null)
     __shld_o=$("builtin" bind -q next-history 2>/dev/null)
     for __shld_d in '\e[A' '\eOA'; do
-        [[ $__shld_t == *'"'$__shld_d'"'* ]] && builtin bind "\"$__shld_d\": history-search-backward" 2>/dev/null
+        [[ $__shld_t == *'"'"$__shld_d"'"'* ]] && builtin bind "\"$__shld_d\": history-search-backward" 2>/dev/null
     done
     for __shld_d in '\e[B' '\eOB'; do
-        [[ $__shld_o == *'"'$__shld_d'"'* ]] && builtin bind "\"$__shld_d\": history-search-forward" 2>/dev/null
+        [[ $__shld_o == *'"'"$__shld_d"'"'* ]] && builtin bind "\"$__shld_d\": history-search-forward" 2>/dev/null
     done
     builtin unset __shld_c_user __shld_c_host __shld_c_path __shld_c_frame __shld_c_alarm __shld_c_off __shld_s_top __shld_s_top_ascii __shld_s_bottom __shld_s_bottom_ascii __shld_s_arrow __shld_s_arrow_ascii __shld_wf __shld_wu __shld_wh __shld_wp __shld_wa __shld_wo __shld_wr __shld_top __shld_bottom __shld_arrow __shld_t __shld_d __shld_o
     case $__shld_i in s*) IFS=${__shld_i#s} ;; *) builtin unset IFS ;; esac
