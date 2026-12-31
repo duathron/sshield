@@ -333,10 +333,10 @@ fn soh_event(body: &[u8]) -> Event {
     if body == b"NO" {
         return Event::No(String::new());
     }
-    if let Some(reason) = body.strip_prefix(b"NO:") {
-        if is_code(reason) {
-            return Event::No(String::from_utf8_lossy(reason).into_owned());
-        }
+    if let Some(reason) = body.strip_prefix(b"NO:")
+        && is_code(reason)
+    {
+        return Event::No(String::from_utf8_lossy(reason).into_owned());
     }
     Event::Other
 }
