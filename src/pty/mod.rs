@@ -985,7 +985,10 @@ mod tests {
 
     #[test]
     fn every_caught_signal_goes_back_as_it_was_and_ignored_stays_ignored() {
-        // SIGWINCH is used by no other test of this binary.
+        // SIGWINCH is used by no other test of this binary. SIGINT is ignored when the test process was started
+        // by `nohup` or by `&` in `sh`: this test makes it default itself and puts the start state back at the end.
+        let started_with = sys::disposition(sys::SIGINT).unwrap();
+        sys::set_default(sys::SIGINT).unwrap();
         sys::set_ignored(sys::SIGWINCH).unwrap();
         let original = Original::read().unwrap();
         assert!(original.of(sys::SIGWINCH).unwrap().is_ignored());
@@ -998,6 +1001,7 @@ mod tests {
         original.restore_all();
         let after = sys::disposition(sys::SIGWINCH).unwrap();
         sys::set_default(sys::SIGWINCH).unwrap();
+        sys::restore(sys::SIGINT, &started_with).unwrap();
         assert!(after.is_ignored());
         assert!(original.of(libc::SIGUSR1).is_none());
     }

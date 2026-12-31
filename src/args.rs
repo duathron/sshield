@@ -58,8 +58,8 @@ const NOT_YET_OPTIONS: [&str; 8] = [
 ];
 /// The own options of the list above that take a value.
 const OWN_WITH_VALUE: [&str; 2] = ["--case", "--tmux"];
-const SUBCOMMANDS: [&str; 9] = [
-    "get", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+const SUBCOMMANDS: [&str; 10] = [
+    "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
 ];
 
 const USAGE: &str = "usage: shld [options] [user@]host [command]";
@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn a_subcommand_counts_only_as_the_very_first_argument() {
         for name in [
-            "get", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+            "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
         ] {
             let message = format!("shld: {name} is not available yet");
             assert_eq!(plan(&[name]), usage(&message), "{name}");

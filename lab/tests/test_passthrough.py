@@ -463,7 +463,7 @@ def test_no_arguments_is_usage_and_exit_2(tmp_path, stub_dir):
 
 
 NOT_YET = ["--case", "--ir", "--no-record", "--facts", "--no-facts", "--no-history", "--no-filter", "--tmux"]
-SUBCOMMANDS = ["get", "facts", "diff", "note", "out", "ls", "play", "report", "verify"]
+SUBCOMMANDS = ["get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify"]
 
 
 @pytest.mark.parametrize("name", NOT_YET + SUBCOMMANDS)
