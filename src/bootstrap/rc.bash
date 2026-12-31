@@ -69,8 +69,8 @@ __shld_main() {
     builtin set +eux
     IFS=$' \t\n'
     # --no-history: the history file of the host (the default, or the one a start file named) is read into memory, so
-    # that arrow up finds it, and HISTFILE goes again; a PROMPT_COMMAND of the host gets `"builtin" unset HISTFILE` as
-    # its last entry (quoted and with `builtin`, so that an alias or a function `unset` of the host does not reach it). If
+    # that arrow up finds it, and HISTFILE goes again; PROMPT_COMMAND gets `"builtin" unset HISTFILE` as
+    # its last entry (also when the host has none) (quoted and with `builtin`, so that an alias or a function `unset` of the host does not reach it). If
     # either is read-only the promise cannot be kept: say so (the tool ends the session) and stop here.
     if [[ $__shld_nh == 1 ]]; then
         __shld_hf=${HISTFILE-$__shld_hf}
@@ -78,16 +78,18 @@ __shld_main() {
         if [[ -n ${HISTFILE+set} ]]; then
             __shld_no histfile 'HISTFILE is read-only'
         fi
-        if [[ -n ${PROMPT_COMMAND+set} ]]; then
-            __shld_x=$("builtin" declare -p PROMPT_COMMAND 2>/dev/null)
-            __shld_x=${__shld_x#declare -}
-            __shld_x=${__shld_x%% *}
-            if [[ $__shld_x == *r* ]]; then
-                __shld_no promptcmd 'PROMPT_COMMAND is read-only'
-            fi
-            # An array runs entry by entry from bash 5.1 on; before that only the first entry runs, and it is the text
-            # that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash) after the text of the host,
-            # which may end in `;` or a comment.
+        __shld_x=$("builtin" declare -p PROMPT_COMMAND 2>/dev/null)
+        __shld_x=${__shld_x#declare -}
+        __shld_x=${__shld_x%% *}
+        if [[ -n ${PROMPT_COMMAND+set} && $__shld_x == *r* ]]; then
+            __shld_no promptcmd 'PROMPT_COMMAND is read-only'
+        fi
+        # The entry is there whether the host has a PROMPT_COMMAND or not, so that a file that is read later in the
+        # session cannot bring HISTFILE back. (Read-only and not set: nothing can be put there, and nothing of the host
+        # runs either.) An array runs entry by entry from bash 5.1 on; before that only the first entry runs, and it is
+        # the text that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash) after the text of the
+        # host, which may end in `;` or a comment.
+        if [[ $__shld_x != *r* ]]; then
             if [[ $__shld_x == *a* ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
                 PROMPT_COMMAND+=('"builtin" unset HISTFILE')
             else
@@ -100,11 +102,40 @@ __shld_main() {
     # status 0 only, every other status gets the default (the number in red and a space). The directory is cleaned in a
     # subshell of bash (no program is run): `\w` passes control characters of the name on in every bash measured; the
     # subshell ends with the status it was given, so `$?` after it is the one of the command before.
-    __shld_u=${USER:-${LOGNAME:-?}}
-    __shld_u=${__shld_u//[![:print:]]/?}
-    __shld_h=${HOSTNAME:-?}
-    __shld_h=${__shld_h%%.*}
-    __shld_h=${__shld_h//[![:print:]]/?}
+    # A name that goes into the prompt (the directory, the user, the host) is cleaned in two steps, both in a subshell. First
+    # `[:print:]` in the locale of the user: control characters and bytes that are no character become `?`. That class
+    # lets the Unicode format characters through, which show nothing or reorder the line: the soft hyphen, the Arabic
+    # letter mark, the Mongolian vowel separator, the zero-width, direction and separator characters (U+200B to U+200F,
+    # U+2028 to U+202E), the word joiner and the isolates and shapes (U+2060 to U+206F), the byte order mark, the
+    # interlinear annotations (U+FFF9 to U+FFFB) and the tag characters (U+E0000 to U+E007F). `__shld_bad` is the one list
+    # of them, as patterns of the bytes of their UTF-8 form, so the second step sets `LC_ALL=C` (in the subshell: the
+    # locale of the user stays) and each one becomes a single `?`. The brackets are quoted, or the assignment would be
+    # a pathname expansion. No program is run.
+    __shld_bad=(
+        $'\xc2\xad'
+        $'\xd8\x9c'
+        $'\xe1\xa0\x8e'
+        $'\xe2\x80''['$'\x8b'-$'\x8f'$'\xa8'-$'\xae'']'
+        $'\xe2\x81''['$'\xa0'-$'\xaf'']'
+        $'\xef\xbb\xbf'
+        $'\xef\xbf''['$'\xb9'-$'\xbb'']'
+        $'\xf3\xa0''['$'\x80'$'\x81'']''?'
+    )
+    __shld_x=$(
+        u=${USER:-${LOGNAME:-?}}
+        h=${HOSTNAME:-?}
+        h=${h%%.*}
+        u=${u//[![:print:]]/?}
+        h=${h//[![:print:]]/?}
+        LC_ALL=C
+        for x in "${__shld_bad[@]}"; do
+            u=${u//$x/?}
+            h=${h//$x/?}
+        done
+        "builtin" printf '%s\n%s' "$u" "$h"
+    )
+    __shld_u=${__shld_x%%$'\n'*}
+    __shld_h=${__shld_x#*$'\n'}
     __shld_sp=("")
     __shld_wf=${__shld_c_frame:+\\[$__shld_c_frame\\]}
     __shld_wu=${__shld_c_user:+\\[$__shld_c_user\\]}
@@ -125,7 +156,7 @@ __shld_main() {
         __shld_bottom=$__shld_s_bottom
         __shld_arrow=$__shld_s_arrow
     fi
-    __shld_d='$(s=$?;p=${PWD-};p=${p//[![:print:]]/?};h=${HOME-};h=${h//[![:print:]]/?};[[ -n $h && ( $p == "$h" || $p == "$h"/* ) ]]&&p="~${p#"$h"}";"builtin" printf %s "$p";"builtin" exit $s)'
+    __shld_d='$(s=$?;p=${PWD-};p=${p//[![:print:]]/?};h=${HOME-};h=${h//[![:print:]]/?};LC_ALL=C;for x in "${__shld_bad[@]}";do p=${p//$x/?};h=${h//$x/?};done;[[ -n $h && ( $p == "$h" || $p == "$h"/* ) ]]&&p="~${p#"$h"}";"builtin" printf %s "$p";"builtin" exit $s)'
     # A read-only PS1 keeps the prompt of the host: an assignment to it would stop this whole file, so it is looked up.
     __shld_t=$("builtin" declare -p PS1 2>/dev/null)
     __shld_t=${__shld_t#declare -}

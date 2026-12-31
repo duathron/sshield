@@ -994,6 +994,71 @@ def test_with_ir_and_no_history_together_the_file_stays_untouched_and_the_lines_
 def test_with_no_history_no_variable_of_the_start_file_of_the_tool_is_left_when_the_session_is_up():
     with session(case_for("--no-history"), files={".bash_history": HISTORY}, env=NO_HISTFILE) as s:
         # `part` and `ph` stay: the function `shsu` builds the part of the second shell from them.
-        kept = "__shld_(u|h|sp|m|ir|nh|tmux|part|ph)"
+        kept = "__shld_(u|h|sp|bad|m|ir|nh|tmux|part|ph)"
         assert rc.value(s.host, f"$(compgen -v __shld | grep -v -x -E '{kept}' | head -n 1)") == ""
+        leave(s.host)
+
+
+# --- --no-history: a file that is read in the middle of the session ------------------------------------------
+
+LATE = {".late": "HISTFILE=~/.bash_history\n"}
+# What the host has for PROMPT_COMMAND at the start: nothing, nothing again, an empty text, a text.
+LATE_HOSTS = {
+    "no start file": "",
+    "unset": "unset PROMPT_COMMAND\n",
+    "empty": "PROMPT_COMMAND=''\n",
+    "a text": "PROMPT_COMMAND='true'\n",
+    "an array": "PROMPT_COMMAND=(true 'echo second >/dev/null')\n",
+    "an empty array": "PROMPT_COMMAND=()\n",
+}
+
+
+@pytest.mark.parametrize("host", list(LATE_HOSTS))
+def test_with_no_history_a_file_that_sets_histfile_in_the_middle_of_the_session_does_not_bring_the_history_back(
+    host: str,
+):
+    files = {".bash_history": HISTORY, ".bash_profile": LATE_HOSTS[host], **LATE}
+    with session(case_for("--no-history"), files=files, env=NO_HISTFILE, aged=OLD_TIME) as s:
+        before, listing = snapshot(s.home / ".bash_history"), names(s.home)
+        type_lines(s.host, [". ~/.late", "echo new-1", "echo new-2"])
+        assert rc.value(s.host, "${HISTFILE-unset}") == "unset"
+        # the entry of the tool does not change the status that the prompt shows
+        line2 = "".join(text for text, _ in rc.prompt_of(rc.ask_raw(s.host, "(exit 3)"))[1])
+        assert line2 == "╰─3 ❯ ", line2
+        leave(s.host)
+    assert snapshot(s.home / ".bash_history") == before
+    assert names(s.home) == listing
+
+
+@pytest.mark.parametrize("host", list(LATE_HOSTS))
+def test_null_control_without_an_entry_in_the_prompt_command_the_same_file_brings_the_history_back(host: str):
+    files = {".bash_history": HISTORY, ".bash_profile": LATE_HOSTS[host], **LATE}
+    with session(case_for("--no-history"), files=files, env=NO_HISTFILE, aged=OLD_TIME) as s:
+        before, _ = snapshot(s.home / ".bash_history")
+        ask(s.host, "unset PROMPT_COMMAND")  # what a host without an entry of ours has
+        type_lines(s.host, [". ~/.late", "echo new-1"])
+        leave(s.host)
+    after, mtime = snapshot(s.home / ".bash_history")
+    assert after != before and mtime != OLD_TIME
+    assert b"echo new-1\n" in after
+
+
+# The prompt command of the host that counts its own runs: the entry of the tool comes after it and does not replace it.
+COUNTING = {
+    "a text": "PROMPT_COMMAND='__h1=$((${__h1-0}+1))'\n",
+    "an array": "PROMPT_COMMAND=('__h1=$((${__h1-0}+1))' '__h2=$((${__h2-0}+1))')\n",
+}
+
+
+@pytest.mark.parametrize("host", list(COUNTING))
+def test_with_no_history_the_prompt_command_of_the_host_still_runs_before_the_entry_of_the_tool(host: str):
+    files = {".bash_history": HISTORY, ".bash_profile": COUNTING[host], **LATE}
+    with session(case_for("--no-history"), files=files, env=NO_HISTFILE, aged=OLD_TIME) as s:
+        type_lines(s.host, ["echo one", "echo two"])
+        assert int(rc.value(s.host, "${__h1-0}")) >= 2
+        if host == "an array":
+            # An array runs entry by entry from bash 5.1 on; before that only the first entry runs.
+            version = int(rc.value(s.host, "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}"))
+            assert (int(rc.value(s.host, "${__h2-0}")) >= 2) == (version >= 51)
+        assert rc.value(s.host, "${HISTFILE-unset}") == "unset"
         leave(s.host)

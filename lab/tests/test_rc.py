@@ -27,7 +27,7 @@ from pty_host import IMAGE, IN_CONTAINER, PROMPT, Case, Host, ask, ask_raw, capt
 from test_session import Session as Session_
 
 ROOT_POSSIBLE = bool(IMAGE) or (IN_CONTAINER and os.geteuid() == 0)
-UTF8 = "en_US.UTF-8" if sys.platform == "darwin" and not IMAGE else "C.UTF-8"
+UTF8 = os.environ.get("SHLD_RC_LANG") or ("en_US.UTF-8" if sys.platform == "darwin" and not IMAGE else "C.UTF-8")
 # The colours of src/theme.rs, as the rc writes them after `38;`: 24 bit, or the nearest of the 256.
 TRUE = {"user": "2;203;166;247", "host": "2;180;190;254", "path": "2;137;180;250", "frame": "2;108;112;134"}
 TRUE["alarm"] = "2;243;139;168"
@@ -808,3 +808,139 @@ def test_the_bash_of_the_tool_is_the_bash_of_plain_ssh_but_for_the_values_of_the
     assert found == [], "\n".join(found)
     # null control: one more variable in the shell of the tool turns the comparison red
     assert differences(plain, red) == ['+ declare -x __shld_one_more="1"']
+
+
+# --- characters that show nothing or reorder the line: replaced in the directory, the user and the host name ---
+
+# The Unicode format characters that `[:print:]` lets through, the first and the last of each range, and a neighbour
+# on each side that has a shape and stays.
+INVISIBLE = {
+    "soft-hyphen": "\u00ad",
+    "arabic-letter-mark": "\u061c",
+    "mongolian-vowel-separator": "\u180e",
+    "zero-width-space": "\u200b",
+    "zero-width-joiner": "\u200d",
+    "right-to-left-mark": "\u200f",
+    "line-separator": "\u2028",
+    "paragraph-separator": "\u2029",
+    "left-to-right-embedding": "\u202a",
+    "right-to-left-override": "\u202e",
+    "word-joiner": "\u2060",
+    "invisible-times": "\u2062",
+    "left-to-right-isolate": "\u2066",
+    "pop-directional-isolate": "\u2069",
+    "nominal-digit-shapes": "\u206f",
+    "byte-order-mark": "\ufeff",
+    "interlinear-annotation-anchor": "\ufff9",
+    "interlinear-annotation-terminator": "\ufffb",
+    "tag-language": "\U000e0001",
+    "tag-a": "\U000e0041",
+    "tag-last": "\U000e007f",
+}
+SHAPED = {
+    "umlaut": "\u00e4",
+    "cjk": "\u65e5\u672c",
+    "emoji": "\U0001f600",
+    "registered": "\u00ae",
+    "not-sign": "\u00ac",
+    "hyphenation-point": "\u2027",
+    "superscript-zero": "\u2070",
+    "euro": "\u20ac",
+}
+
+
+def make_shaped_names(run: Path, names: dict[str, str]) -> dict[str, str]:
+    """A directory `<key>-a<char>b` of `names` for each name that the file system takes; those are returned. (APFS
+    refuses some of the characters: the Linux systems of the lab take all of them.)"""
+    (run / "names").mkdir()
+    made = {}
+    for key, char in names.items():
+        try:
+            (run / "names" / f"{key}-a{char}b").mkdir()
+        except OSError as exc:
+            assert sys.platform == "darwin", (key, exc)
+            continue
+        made[key] = char
+    assert len(made) > len(names) - 4, f"the file system refused {sorted(set(names) - set(made))}"
+    return made
+
+
+def names_not_as_wanted(s: Session, made: dict[str, str]) -> list[tuple[str, str]]:
+    """The names of INVISIBLE and SHAPED that the prompt does not show as wanted: `?` for the first, as they are for the
+    second. Each name is a directory of `names`, entered and left."""
+    problems = []
+    for key, char in made.items():
+        shown = "?" if key in INVISIBLE else char
+        path = f"{real(s.run)}/names/{key}-a{shown}b"
+        got = prompt_of(ask_raw(s.host, f"cd {s.run}/names/{key}-*"))[0][-1]
+        if got != (path, TRUE["path"]):
+            problems.append((key, got[0]))
+        ask_raw(s.host, "cd ..")
+    return problems
+
+
+def test_a_directory_name_shows_no_invisible_character_and_a_name_with_a_shape_stays():
+    with session(case_for(), cols=400) as s:
+        made = make_shaped_names(s.run, {**INVISIBLE, **SHAPED})
+        assert names_not_as_wanted(s, made) == []
+        leave(s.host)
+
+
+def test_null_control_a_prompt_without_the_list_of_invisible_characters_lets_some_of_them_through():
+    with session(case_for(), cols=400) as s:
+        made = make_shaped_names(s.run, {**INVISIBLE, **SHAPED})
+        ask_raw(s.host, "__shld_bad=()")
+        # The libc of the system decides which of them `[:print:]` lets through: at least one gets through everywhere
+        # (the Debian and CentOS of the lab: all but the line and paragraph separator; the Mac: these two).
+        leaked = [key for key, _ in names_not_as_wanted(s, made)]
+        assert leaked, "the control shows nothing: the check cannot see a character that gets through"
+        assert set(leaked) <= set(INVISIBLE), leaked
+        leave(s.host)
+
+
+def test_the_locale_of_the_user_is_the_one_he_had_after_the_prompt_cleaned_a_name():
+    with session(case_for(), cols=400) as s:
+        make_shaped_names(s.run, {"umlaut": SHAPED["umlaut"], "rlo": INVISIBLE["right-to-left-override"]})
+        ask_raw(s.host, f"cd {s.run}/names/rlo-*")
+        for _ in range(2):
+            assert value(s.host, "${LC_ALL-unset}:${LANG}") == f"unset:{UTF8}"
+        # the next name is still read as UTF-8: an umlaut is one character, so it stays
+        ask_raw(s.host, f"cd {s.run}/names/umlaut-*")
+        assert prompt_of(ask_raw(s.host, "true"))[0][-1][0].endswith("umlaut-a\u00e4b")
+        leave(s.host)
+
+
+# What `[:print:]` takes out in every locale: the controls (the escape of a colour, a bell, a start of heading, DEL, a
+# line break).
+CONTROLS = "\x1b[31m\x07\x01\x7f\n"
+
+
+def test_the_user_and_the_host_name_show_no_invisible_character_and_no_control_character_either():
+    marks = "".join(f"x{c}" for c in INVISIBLE.values()) + CONTROLS + "y" + "".join(f"s{c}" for c in SHAPED.values())
+    shown = "x?" * len(INVISIBLE) + "?[31m????" + "y" + "".join(f"s{c}" for c in SHAPED.values())
+    env = {"USER": f"u{marks}", "HOSTNAME": f"h{marks}"}
+    with session(case_for(), cols=900, env=env) as s:
+        top = s.first and prompt_of(s.first)[0]
+        assert (f"u{shown}", TRUE["user"]) in top, top
+        assert (f"h{shown}", TRUE["host"]) in top, top
+        leave(s.host)
+
+
+def test_the_home_directory_is_still_a_tilde_below_a_name_with_an_invisible_character():
+    with session(case_for(), dirs=("home/sub",)) as s:
+        name = f"d{INVISIBLE['right-to-left-override']}e"
+        (s.run / "home" / "sub" / name).mkdir()
+        got = prompt_of(ask_raw(s.host, "cd ~/sub/d*"))[0][-1]
+        assert got == ("~/sub/d?e", TRUE["path"]), got
+        assert prompt_of(ask_raw(s.host, "cd ~"))[0][-1] == ("~", TRUE["path"])
+        leave(s.host)
+
+
+@pytest.mark.parametrize("char", [INVISIBLE["zero-width-space"], INVISIBLE["right-to-left-override"], "\x07"])
+def test_a_home_directory_with_an_invisible_or_control_character_in_its_name_is_still_a_tilde(char: str):
+    name = f"h{char}x"
+    with session(case_for(), env={"HOME": f"{{home}}/{name}"}, dirs=(f"home/{name}",)) as s:
+        assert prompt_of(ask_raw(s.host, "cd ~"))[0][-1] == ("~", TRUE["path"])
+        (s.run / "home" / name / "sub").mkdir()
+        assert prompt_of(ask_raw(s.host, "cd sub"))[0][-1] == ("~/sub", TRUE["path"])
+        leave(s.host)
