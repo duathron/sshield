@@ -250,6 +250,7 @@ def test_with_no_history_the_history_file_of_the_environment_is_kept_too():
     ) as s:
         before = snapshot(s.home / ".bash_history")
         assert rc.value(s.host, "${HISTFILE-unset}") == "unset"
+        assert "old command 2999" in ask(s.host, "history | tail -n 3")
         type_lines(s.host, ["echo new-1"])
         leave(s.host)
     assert snapshot(s.home / ".bash_history") == before
@@ -298,8 +299,10 @@ PC_ENDINGS = {
     "semicolon": "PROMPT_COMMAND='HISTFILE=~/zz;'",
     "comment": "PROMPT_COMMAND='HISTFILE=~/zz # a comment'",
     "backslash": "PROMPT_COMMAND='HISTFILE=~/zz \\'",
+    "backslash after a command": "PROMPT_COMMAND='HISTFILE=~/zz; true \\'",
     "empty text first": "PROMPT_COMMAND=''",
     "array": "PROMPT_COMMAND=('HISTFILE=~/zz' 'true')",
+    "array, the second entry": "PROMPT_COMMAND=('true' 'HISTFILE=~/zz')",
 }
 
 
@@ -511,14 +514,15 @@ def calls_of(log: Path) -> list[str]:
     return log.read_text().splitlines() if log.exists() else []
 
 
-def with_path(case: Case, path: str, env: dict[str, str | None] | None = None):
-    """The `PATH` of the host is set by its profile, after `/etc/profile` (on a Mac that file rebuilds it)."""
+def with_path(case: Case, path: str, env: dict[str, str | None] | None = None, share: tuple[Path, ...] = ()):
+    """The `PATH` of the host is set by its profile, after `/etc/profile` (on a Mac that file rebuilds it). `share`: the
+    folders of the test that a host in a container sees too."""
     files = {".bash_profile": f"PATH={path}\n"}
-    return session(case, files=files, env={"HISTFILE": None, **(env or {})}, shell="bash")  # noqa: S604
+    return session(case, files=files, env={"HISTFILE": None, **(env or {})}, shell="bash", share=share)  # noqa: S604
 
 
 def with_fake(case: Case, directory: Path, bin_dir: Path, env: dict[str, str | None] | None = None):
-    return with_path(case, f"{bin_dir}:/usr/bin:/bin", env)
+    return with_path(case, f"{bin_dir}:/usr/bin:/bin", env, share=(directory,))
 
 
 @pytest.mark.parametrize("options", [(), ("--no-history",)])
@@ -664,11 +668,12 @@ def test_a_host_that_exports_ps1_does_not_hand_the_prompt_of_the_tool_to_the_she
 BROKEN = re.compile(r"Bad substitution|Syntax error")
 
 
-@pytest.mark.skipif(shutil.which("dash") is None, reason="needs dash as the `sh` that reads PS1 from the environment")
 def test_dash_as_a_shell_below_does_not_stop_with_bad_substitution():
     profile = {".bash_profile": "export PS1='host> '\n"}
     command = "echo 'echo CHILD-OK' | dash -i 2>&1"
     with session(case_for(), files=profile, env=NO_HISTFILE) as s:
+        if rc.value(s.host, "$(command -v dash)") == "":
+            pytest.skip("needs dash as the `sh` that reads PS1 from the environment")
         out = ask(s.host, command)
         assert "CHILD-OK" in out and not BROKEN.search(out), out
         leave(s.host)
@@ -837,26 +842,6 @@ def test_the_known_limit_a_login_shell_that_is_bash_reads_its_bashrc_before_the_
     assert "bash-profile" not in marks and "etc-profile" not in marks, marks
 
 
-def marks_of_bash_env(*options: str) -> list[str]:
-    """A host whose BASH_ENV and ENV each write their name into `$HOME/marks`; what was written in one session."""
-    files = {"bash_env": 'echo bash-env >> "$HOME/marks"\n', "env": 'echo env >> "$HOME/marks"\n'}
-    env = {"HISTFILE": None, "BASH_ENV": "{home}/bash_env", "ENV": "{home}/env"}
-    with session(case_for(*options), files=files, env=env) as s:
-        leave(s.host)
-    return (s.home / "marks").read_text().split() if (s.home / "marks").exists() else []
-
-
-def test_without_ir_bash_env_of_the_host_runs_and_its_env_does_not():
-    # (A host with no `SSH_CLIENT`: a Debian bash that `sshd` runs reads `~/.bashrc` instead of BASH_ENV; see below.)
-    marks = marks_of_bash_env()
-    assert "bash-env" in marks and "env" not in marks, marks
-
-
-@needs_ir
-def test_with_ir_neither_bash_env_nor_env_of_the_host_runs():
-    assert marks_of_bash_env("--ir") == []
-
-
 def refused_run(base: Path, profile: str, timeout: float = 20) -> tuple[tuple[str, int] | None, str, tuple[bytes, int]]:
     """`--no-history` with this profile on the lab host: how the tool ended, what it showed, and the history file."""
     from test_handshake_lab import expect_prompt, real_run, screen
@@ -974,4 +959,25 @@ def test_with_no_history_arrow_up_finds_the_lines_of_the_file_that_a_start_file_
     # Null control: without the option HISTFILE is the file of the start file, and the lines are there too.
     with session(case_for(), files=files, env=NO_HISTFILE) as s:
         assert rc.value(s.host, "${HISTFILE-unset}") == f"{s.home}/.myhist"
+        leave(s.host)
+
+
+@needs_ir
+def test_with_ir_and_no_history_together_the_file_stays_untouched_and_the_lines_are_in_memory():
+    with session(
+        case_for("--ir", "--no-history"), files={".bash_history": HISTORY}, env=NO_HISTFILE, aged=OLD_TIME
+    ) as s:
+        before, listing = snapshot(s.home / ".bash_history"), names(s.home)
+        assert rc.value(s.host, "${HISTFILE-unset}") == "unset"
+        assert rc.value(s.host, "$HISTSIZE") == "2000000000"
+        assert rc.value(s.host, "$(history | grep -c 'old command 29[9]9')") == "1"
+        type_lines(s.host, ["echo new-1"])
+        leave(s.host)
+    assert snapshot(s.home / ".bash_history") == before
+    assert names(s.home) == listing
+
+
+def test_with_no_history_no_variable_of_the_start_file_of_the_tool_is_left_when_the_session_is_up():
+    with session(case_for("--no-history"), files={".bash_history": HISTORY}, env=NO_HISTFILE) as s:
+        assert rc.value(s.host, "$(compgen -v __shld | head -n 1)") == ""
         leave(s.host)

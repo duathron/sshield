@@ -38,8 +38,40 @@ and get none of their own.
   fallback: if the host cannot keep the promise, `shld` ends with status 2 and says so.
 - `--ir`, `--no-history` and `--tmux NAME` need an interactive session; a command line that passes through to plain
   `ssh` ends with status 2 and `shld: NAMES needs an interactive session on a terminal, and this command line runs
-  plain ssh` (`need` when more than one name is given). With `--ir` the bash reads no start file and shows no message of
-  the day.
+  plain ssh` (`need` when more than one name is given).
+- `--ir` (incident response: change as little as possible on the host). The bash starts in a clean environment
+  (`env -i`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG` and `SSH_CONNECTION` of the login, the `PATH`
+  `/usr/sbin:/usr/bin:/sbin:/bin`), reads no start file (`/etc/profile`, `/etc/bash.bashrc`, `~/.bashrc`, `~/.profile`,
+  `~/.bash_profile`, `BASH_ENV`, `ENV`) and shows no message of the day. The history of the host is kept whole: bash
+  would cut `~/.bash_history` to 500 lines at the end of the session, so the room for the history is set to 2 000 000 000
+  lines (a negative value means no limit only from bash 4.3; this one is right from 4.2) and it is appended, not
+  rewritten, so that two logins at once keep each other's lines. Measured on bash 4.2, 5.1 and 5.2, with a history that
+  has time stamps, when the session ends by `exit`, by `~.` and by `SIGKILL` of the tool: the old file is a byte-exact
+  prefix of the new one, and the new lines follow. It needs bash 4 or newer on the host (bash 3 is refused with status
+  2). Limit: `sshd` first starts the login shell of the account with the start command. When that shell is a bash that
+  Debian built, it reads `~/.bashrc` (not `BASH_ENV`) when `sshd` runs it, before `shld` can do anything. That is the host
+  and the same without `shld`; a login shell such as `sh` or `dash` does not.
+- `--no-history`: the shell history of the host stays untouched, the same bytes and the same modification time, from
+  the login to the end of the session (`exit`, `~.`, `SIGKILL` of the tool). The history file (`~/.bash_history`, the
+  one that `HISTFILE` names in the environment, or the one a start file names) is read into memory, so that arrow up
+  still finds its lines, and `HISTFILE` is removed before the start files run (bash cuts the file at once when a start
+  file sets `HISTFILESIZE` while `HISTFILE` is set) and again as the last entry of `PROMPT_COMMAND`. At the start one line
+  says `shld: shell history is NOT written on this host (--no-history); logins and audit logs still are`. If `HISTFILE`
+  or a `PROMPT_COMMAND` that is set is read-only, the promise cannot be kept: `shld` ends with status 2 (`HISTFILE is
+  read-only`, `PROMPT_COMMAND is read-only`). Limits: a start file or a prompt command of the host that writes history
+  by itself, to a file of its own (`HISTFILE=~/h; history -a`, `history -a ~/file`), is not stopped; a start file that
+  sets `HISTFILE` itself and then `HISTFILESIZE` cuts that file, as it does without the tool; a start file that ends
+  the shell, or runs another program with `exec`, gives no prompt, so after 30 s at the latest (or when the channel
+  ends) `shld` ends with status 2. Logins and audit logs of the host (`sshd`, `auth.log`, `auditd`) are not touched.
+  It cannot be combined with `--tmux` (status 2): the shells inside `tmux` are not started by `shld` and write their
+  history.
+- `--tmux NAME` (letters, digits, `-` and `_`): once the prompt is set up, `tmux new-session -A -s NAME` is the first
+  command. One line before it says `shld: tmux session NAME (new): keeps running on this host until you end it` (or
+  `(existing)`). An existing session is attached as it is: same windows, same options. When you detach or end it, you
+  are at the prompt of `shld`; the session stays on the host, also when the connection is lost. Without `tmux` on the
+  host, one line says `shld: tmux is missing on this host: session without it`; inside `tmux` already (`$TMUX` is set)
+  `shld: already inside tmux: NAME is not started`. When the host falls back to a plain session, its line ends with
+  `; tmux was not started`. It cannot be combined with `--ir` or `--no-history` (status 2).
 
 ## What is still missing
 
