@@ -87,11 +87,11 @@ def test_only_the_last_32_characters_are_the_answer(tmp_path: Path):
 def test_keys_typed_right_after_shsu_are_dropped_and_the_new_shell_comes_up_without_a_notice(tmp_path: Path):
     with session(tmp_path, sudo="nopasswd") as r:
         begin = len(r.seen())
-        r.type("shsu\recho typed-ahead-one\r")
+        r.type("shsu\recho typed-$((6*7))\r")
         assert r.prompt(30), r.seen()[begin:]
         shown = clean(r.seen()[begin:])
         assert FAIL_LINE not in shown, shown
-        assert "typed-ahead-one" not in shown, shown  # not run, not shown
+        assert "typed-42" not in shown, shown  # not run (the terminal still echoes what was typed)
         # In the new shell: a second shell (its `exit` leads back), and what is typed now runs.
         assert "typed-later" in r.say("echo typed-lat''er")
         r.out_of()
@@ -100,7 +100,7 @@ def test_keys_typed_right_after_shsu_are_dropped_and_the_new_shell_comes_up_with
 def test_a_percent_sign_among_the_keys_fails_closed_and_the_next_shsu_works(tmp_path: Path):
     with session(tmp_path, sudo="nopasswd") as r:
         begin = len(r.seen())
-        r.type("shsu\rab%cd\r")
+        r.type("shsu\rab%cd")
         assert r.wait(b"unexpected ready signal", 20), clean(r.seen()[begin:])
         assert r.prompt(30), clean(r.seen()[begin:])
         shown = clean(r.seen()[begin:])
