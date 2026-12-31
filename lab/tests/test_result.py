@@ -635,7 +635,13 @@ def test_full_without_the_variable_does_not_look_in_the_home_directory(repo: Pat
     (home / ".claude" / "bin").mkdir(parents=True)
     marker = tmp_path / "waited"
     (home / ".claude" / "bin" / "wait-cpu.sh").write_text(f"touch {marker}\n")
-    env = {**GIT_ENV, "HOME": str(home), "SHIELD_FREE_GIB": "999", "SHIELD_LOG_DIR": str(tmp_path / "logs")}
+    env = {
+        **GIT_ENV,
+        "HOME": str(home),
+        "PATH": f"{make_tools(tmp_path)}:{os.environ['PATH']}",
+        "SHIELD_FREE_GIB": "999",
+        "SHIELD_LOG_DIR": str(tmp_path / "logs"),
+    }
     p = subprocess.run(
         ["sh", str(repo / "lab" / "full.sh"), "--preflight", "T0"],
         cwd=repo,
