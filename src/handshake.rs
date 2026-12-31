@@ -151,8 +151,8 @@ enum Piece {
 struct Marks {
     /// `\001SHD:<B>:`
     soh: Vec<u8>,
-    /// `\001SHD:<B2>:` of the last request of `shsu`; marks of earlier ones stay out of the terminal too, but only the
-    /// last counts.
+    /// `\001SHD:<B2>:` of the last request of `shsu`. A new request replaces it: marks with an
+    /// older identifier are plain text for the terminal.
     soh_sudo: Option<Vec<u8>>,
     /// `ESC ] 7711 ; <M> ;`
     osc: Vec<u8>,

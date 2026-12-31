@@ -24,7 +24,11 @@ rc; the
 command is written to `session-command` and the payload to `session-payload` in STUB_DIR. `silent`: says nothing about
 it
 (a host that never answers). `no:REASON`: says `NO:REASON`. `noack`: `RDY`, reads the payload, no `ACK`. `late:SECONDS`:
-waits, then plays. `exit255`: ends with 255 before `RDY`, as a host that refuses the command does.
+waits, then plays. `exit255`: ends with 255 before `RDY`, as a host that refuses the command does. `exec` or
+`exec:USER`: the host is real: the command runs in `sh -c`, as USER if there is one (the lab container, which is
+root), on the terminal of the stand-in; the tests of `shsu` talk to a real bash and a real `sudo` this way. The
+environment of the host comes from STUB_HOST_ENV (`NAME=value`, separated by a line break); `HOME`, `USER`, `LOGNAME`
+and `SHELL` are of USER.
 
 A call with `-G` (the tool asks for the configuration before it opens a session) is answered first, in every mode: the
 call is appended to `g-calls` in STUB_DIR, STUB_G_STDERR goes to stderr, the text of the file STUB_G_OUTPUT to stdout,
@@ -198,10 +202,41 @@ def read_exactly(n: int) -> bytes:
     return data
 
 
+def exec_host(command: str, user: str) -> None:
+    """The host is real: `sh -c <command>` in place of this process, as `user` if there is one."""
+    import pwd
+
+    entry = pwd.getpwnam(user) if user else pwd.getpwuid(os.getuid())
+    env = {
+        "HOME": entry.pw_dir,
+        "USER": entry.pw_name,
+        "LOGNAME": entry.pw_name,
+        "SHELL": "/bin/sh",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TERM": os.environ.get("TERM", "xterm"),
+        "LANG": "C.UTF-8",
+        "SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22",
+    }
+    for line in os.environ.get("STUB_HOST_ENV", "").split("\n"):
+        name, found, value = line.partition("=")
+        if found:
+            env[name] = value
+    for name in [n for n, v in env.items() if v == "\0unset"]:
+        del env[name]
+    if user and os.geteuid() == 0:
+        os.initgroups(entry.pw_name, entry.pw_gid)
+        os.setgid(entry.pw_gid)
+        os.setuid(entry.pw_uid)
+    os.chdir(entry.pw_dir)
+    os.execve("/bin/sh", ["sh", "-c", command], env)  # noqa: S606
+
+
 def play_host(directory: Path, command: str) -> int | None:
     """What the host does with the start command. An exit status, if the host ends the call."""
     how, _, arg = os.environ.get("STUB_HOST", "play").partition(":")
     (directory / "session-command").write_text(command)
+    if how == "exec":
+        exec_host(command, arg)
     if how == "silent":
         return None
     if how == "exit255":

@@ -218,7 +218,9 @@ def test_no_file_is_made_and_ps_shows_neither_the_payload_nor_the_mark(tmp_path:
     before = snapshot(tmp_path)
     with Host([sh, "-c", case.command], host_env(tmp_path, sh), tmp_path) as host:
         start(host, case)
-        processes = ask(host, "ps -ww -eo args")
+        # Only the processes of the terminal of this test: on a Mac other programs run all the time, and one of them can
+        # have a `>` followed by a blank in its command line, which the prompt pattern takes for the prompt.
+        processes = ask(host, 'ps -ww -t "$(tty)" -o args')
         leave(host)
     after = snapshot(tmp_path)
     assert {k: after[k] - before[k] for k in before} == {k: set() for k in before}
