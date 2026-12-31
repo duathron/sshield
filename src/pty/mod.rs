@@ -13,7 +13,7 @@
 mod escape;
 mod job;
 #[cfg(test)]
-mod support;
+pub(crate) mod support;
 pub(crate) mod sys;
 
 use std::ffi::CString;

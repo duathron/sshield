@@ -198,6 +198,7 @@ fn open_entry(dir: &File, name: &CStr) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pty::support::{forking, in_child, ok_child, write_program};
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, SystemTime};
@@ -248,16 +249,16 @@ mod tests {
 
     #[test]
     fn the_start_goes_on_after_the_limit_when_the_ssh_for_a_leftover_hangs() {
-        use std::os::unix::fs::PermissionsExt;
         let base = Base::new();
         let leftover = base.leftover(&name("0123abcd"));
         let bin = base.dir("bin");
         let program = bin.join("ssh");
-        fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&program, "#!/bin/sh\nexec sleep 60\n");
+        let fork = forking();
         let started = std::time::Instant::now();
         let made = RuntimeDir::create_in(&base.0, Some(&program)).unwrap();
         let took = started.elapsed();
+        drop(fork);
         assert!(
             took >= Duration::from_secs(2),
             "{took:?}: the limit was not waited for"
@@ -271,6 +272,28 @@ mod tests {
             "the leftover is removed after the limit"
         );
         drop(made);
+    }
+
+    #[test]
+    fn the_end_of_the_ssh_for_a_leftover_is_waited_for_when_a_signal_asks_the_tool_to_end() {
+        let base = Base::new();
+        let leftover = base.leftover(&name("0123abce"));
+        let done = base.0.join("done");
+        let program = base.0.join("ssh");
+        write_program(
+            &program,
+            &format!("#!/bin/sh\nsleep 0.3\necho x > {}\n", done.display()),
+        );
+        // A signal that asks the tool to end is pending (in the child: the mark is of the whole process).
+        ok_child(in_child(|| {
+            crate::pty::support::ask_to_end();
+            RuntimeDir::create_in(&base.0, Some(&program)).is_ok()
+        }));
+        assert!(
+            done.exists(),
+            "the clean-up cut the wait for `-O exit` short"
+        );
+        assert!(!leftover.exists(), "the leftover is removed");
     }
 
     #[test]
@@ -381,12 +404,10 @@ mod tests {
     fn recording_ssh(base: &Base) -> (PathBuf, PathBuf) {
         let log = base.0.join("ssh-calls");
         let program = base.0.join("ssh");
-        fs::write(
+        write_program(
             &program,
-            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        );
         (program, log)
     }
 
@@ -410,7 +431,9 @@ mod tests {
         let none = base.dir(&name("00000025"));
         File::create(none.join("lock")).unwrap();
         age(&none, 700);
+        let fork = forking();
         let _made = RuntimeDir::create_in(&base.0, Some(&program)).unwrap();
+        drop(fork);
         let calls = fs::read_to_string(&log).unwrap();
         let sockets: Vec<String> = calls
             .lines()

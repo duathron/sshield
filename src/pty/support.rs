@@ -7,6 +7,10 @@
 //! - A test that makes descriptors and looks at what happens when they are closed holds `own_descriptors()` for its
 //!   whole run. A child is forked only when no other test thread holds it, and no test starts to hold it while a child
 //!   is being made (`fork_alone`).
+//! - A program that a test writes and then starts (a stand-in for `ssh`) is written with `write_program`. While a file
+//!   is open for writing, a child that was forked at that moment holds the descriptor until its own `exec`, and the
+//!   `exec` of that file fails with `ETXTBSY`. So `write_program` waits until no test is between `fork` and `exec`,
+//!   and every test that starts a process through the code under test holds `forking()` for that call.
 //! - The child unblocks every signal: the mask of the caller (the caller may have blocked some) is no
 //!   business of a test.
 //! - The child closes every descriptor but the three standard ones, then sets its signals, and only then tells the
@@ -15,8 +19,10 @@
 
 use super::{CAUGHT, CHILD, KILLED, OWNER, PENDING, WAKE_FD, sys};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::thread::ThreadId;
 
 struct Gate {
@@ -40,6 +46,24 @@ fn wait_for_change(held: MutexGuard<'static, Gate>) -> MutexGuard<'static, Gate>
     CHANGED
         .wait(held)
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Held by whoever forks (and starts a program) while a program file may be written; `write_program` is the writer.
+static EXEC: RwLock<()> = RwLock::new(());
+
+/// Hold this while a process is made: `write_program` does not write while it is held.
+pub fn forking() -> RwLockReadGuard<'static, ()> {
+    EXEC.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Writes `body` to `path` and makes it executable, while no test thread is between `fork` and `exec`. Call it before
+/// `forking()` in the same thread, never while holding it.
+pub fn write_program(path: &Path, body: &str) {
+    let _alone = EXEC
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Alive while a test holds descriptors whose closing it looks at.
@@ -84,6 +108,9 @@ pub fn test_child(setup: impl FnOnce(), body: impl FnOnce() -> i32) -> sys::Pid 
         g.forking = Some(me);
         n
     };
+    // Taken only now: a thread that holds this guard waits for nobody (a thread that waited for another test while it
+    // held it, and a writer that waits behind it, would block that other test's own `forking()` for good).
+    let _fork = forking();
     let (r, w) = sys::pipe_cloexec().unwrap();
     let pid = sys::fork().unwrap();
     if pid == 0 {
@@ -129,6 +156,12 @@ pub fn idle_child() -> sys::Pid {
             sys::wait_for_a_signal();
         },
     )
+}
+
+/// Marks, in this process, that a signal has asked the tool to end (as the handler does for SIGTERM). Call it only in
+/// a child made by `in_child`: the mark is of the whole process.
+pub fn ask_to_end() {
+    KILLED.store(sys::SIGTERM, Ordering::SeqCst);
 }
 
 /// A child that ends with `code` and nothing else.

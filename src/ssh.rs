@@ -95,7 +95,7 @@ pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration, wait: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::pty::support::{forking, write_program};
 
     #[test]
     fn find_in_finds_a_program_that_exists_and_not_one_that_does_not() {
@@ -109,8 +109,7 @@ mod tests {
     fn stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
         let dir = crate::testdir::fresh(&format!("shl-ssh-{name}-"));
         let program = dir.join("ssh");
-        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&program, &format!("#!/bin/sh\n{body}\n"));
         (dir, program)
     }
 
@@ -120,6 +119,7 @@ mod tests {
         let (dir2, failing) = stand_in("failing", "exit 1");
         let socket = dir.join("s");
         let limit = Duration::from_secs(20);
+        let _fork = forking();
         assert!(control(&ok, &socket, "check", limit, Wait::ToTheEnd));
         assert!(!control(&failing, &socket, "check", limit, Wait::ToTheEnd));
         let _ = std::fs::remove_dir_all(dir);
@@ -131,6 +131,7 @@ mod tests {
         let (dir, hanging) = stand_in("hang", "exec sleep 60");
         let started = Instant::now();
         let limit = Duration::from_millis(300);
+        let _fork = forking();
         assert!(!control(
             &hanging,
             &dir.join("s"),
