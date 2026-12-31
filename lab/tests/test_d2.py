@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -203,3 +205,57 @@ def test_another_user_cannot_use_the_socket(tmp_path):
             assert try_as(65534, sock) == "PermissionError"
 
         one_login(tmp_path, lb, during=look)
+
+
+# `ssh` that ends the shared connection right after the tool's `-O check` said it was there.
+VANISHING_SSH = """#!{python}
+import os, subprocess, sys, time
+real, args = {real!r}, sys.argv[1:]
+status = subprocess.run([real, *args], check=False).returncode
+if "-O" in args and args[args.index("-O") + 1] == "check" and status == 0:
+    socket = args[args.index("-S") + 1]
+    subprocess.run([real, *args[: args.index("-O") + 1], "exit", *args[args.index("-O") + 2 :]], check=False)
+    end = time.monotonic() + 10
+    while os.path.exists(socket) and time.monotonic() < end:
+        time.sleep(0.02)
+sys.exit(status)
+"""
+
+
+def runtime_dirs() -> set[Path]:
+    return set(Path("/tmp").glob("sshield-*"))  # noqa: S108  (where the tool makes them)
+
+
+def vanishing_ssh(directory: Path) -> str:
+    """A directory for PATH with such an `ssh` in it, in front of the real one."""
+    real = shutil.which("ssh")
+    assert real, "no ssh in PATH"
+    program = directory / "vanishing" / "ssh"
+    program.parent.mkdir()
+    program.write_text(VANISHING_SSH.format(python=sys.executable, real=real))
+    program.chmod(0o755)
+    return f"{program.parent}{os.pathsep}{os.environ['PATH']}"
+
+
+def test_a_shared_connection_that_vanishes_before_the_session_ends_the_tool_with_an_error_and_one_login(tmp_path):
+    with lab("loopback", force_command=REMOTE) as lb:
+        before = logins(lb)
+        existing = runtime_dirs()  # of other runs: not looked at
+        argv = [shld(), "-F", str(lb.config), lb.host]
+        with Session(tmp_path, "", argv=argv, env_extra={"PATH": vanishing_ssh(tmp_path)}) as s:
+            status = s.end()
+            assert status == ("exited", 255), (status, s.received)
+            assert b"UP" not in s.received, "a session was started"
+            assert s.received.strip(), "ssh says why it ended"
+            assert logins(lb) - before == 1, (lb.dir / "sshd.log").read_text(errors="replace")[-2000:]
+            assert wait_for(lambda: not (runtime_dirs() - existing)), "a directory is left"
+
+
+def test_null_control_the_same_ssh_without_the_vanishing_gives_a_session(tmp_path):
+    with lab("loopback", force_command=REMOTE) as lb:
+        real_dir = str(Path(shutil.which("ssh") or "").parent)
+        argv = [shld(), "-F", str(lb.config), lb.host]
+        with Session(tmp_path, "", argv=argv, env_extra={"PATH": real_dir + os.pathsep + os.environ["PATH"]}) as s:
+            assert s.expect(b"UP"), s.received
+            s.type(b"\r")
+            assert s.end() == ("exited", 0)
