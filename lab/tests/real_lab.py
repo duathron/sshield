@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import signal
 import sys
 
 from helpers import below, process_table  # noqa: F401  (`below` is used by the tests, through this module)
@@ -25,6 +26,14 @@ def argv_for(client: str, lb) -> list[str]:
 def alive_pids(pids: list[int]) -> list[int]:
     table = process_table()
     return [p for p in pids if p in table and not table[p][1].startswith("Z")]
+
+
+def kill_living(pids: list[int]) -> None:
+    """SIGKILL for the processes of the list that are still there. Killing one can end another (its child that
+    followed it), so a process that is gone when its turn comes is no error."""
+    for pid in alive_pids(pids):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def process_table_of(pids: list[int]) -> list[str]:

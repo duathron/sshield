@@ -4,13 +4,12 @@ inside: plain `ssh` is the reference (measured with the real `ssh` against the l
 from __future__ import annotations
 
 import json
-import os
 import signal
 import time
 
 import pytest
 from cases import REMOTE_COMMAND
-from real_lab import SLEEP, alive_pids, below, real_session
+from real_lab import SLEEP, alive_pids, below, kill_living, real_session
 from test_session import Session, session_up
 
 SIGNALS = [signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP]
@@ -77,5 +76,4 @@ def test_a_hangup_does_nothing_when_sighup_was_ignored_at_the_start(tmp_path, cl
         try:
             assert alive_pids(family) == family, "ignored at the start: the session outlives the closed terminal"
         finally:
-            for pid in alive_pids(family):
-                os.kill(pid, signal.SIGKILL)  # processes below the one this test started
+            kill_living(family)  # processes below the one this test started

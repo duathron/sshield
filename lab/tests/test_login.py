@@ -68,6 +68,18 @@ def test_nothing_is_left_after_a_session(tmp_path, ending):
         assert_gone(made)
 
 
+def end_by_key(s: Session, key: bytes, pause: float = 3, tries: int = 4):
+    """Type `key` at the prompt, and again after a pause while the process has not ended. A key that comes after `ssh`
+    has shown the prompt but before it waits in `read` sets the flag of its handler, and `read` goes on blocking: `ssh`
+    (plain, and as the login of the tool) then waits for the next key. Measured under load: only that second key."""
+    for _ in range(tries):
+        s.type(key)
+        got = s.end(pause)
+        if got is not None:
+            return got
+    return None
+
+
 @pytest.mark.parametrize("how", ["ctrl-c", "ctrl-backslash", "sigterm", "sighup"])
 def test_nothing_is_left_when_the_login_is_ended_at_the_prompt(tmp_path, how):
     with lab(KIND) as lb:
@@ -78,11 +90,11 @@ def test_nothing_is_left_when_the_login_is_ended_at_the_prompt(tmp_path, how):
             made = noted(s)
             if how.startswith("ctrl"):
                 sig = signal.SIGINT if how == "ctrl-c" else signal.SIGQUIT
-                s.type(b"\x03" if how == "ctrl-c" else b"\x1c")
+                ended = end_by_key(s, b"\x03" if how == "ctrl-c" else b"\x1c")
             else:
                 sig = signal.SIGTERM if how == "sigterm" else signal.SIGHUP
                 s.send(sig)
-            ended = s.end()
+                ended = s.end()
             assert ended is not None
             assert b"shld:" not in s.received
             assert_gone(made)
@@ -92,10 +104,11 @@ def test_nothing_is_left_when_the_login_is_ended_at_the_prompt(tmp_path, how):
             with Session(plain, "", argv=reference) as r:
                 assert r.expect(b"passphrase"), r.received
                 if how.startswith("ctrl"):
-                    r.type(b"\x03" if how == "ctrl-c" else b"\x1c")
+                    again = end_by_key(r, b"\x03" if how == "ctrl-c" else b"\x1c")
                 else:
                     r.send(sig)
-                assert ended == r.end()
+                    again = r.end()
+                assert ended == again
 
 
 def test_a_failed_login_ends_as_ssh_does_and_leaves_nothing(tmp_path):

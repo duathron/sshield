@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from helpers import alive, below, wait_for
-from real_lab import SLEEP, alive_pids, real_session
+from real_lab import SLEEP, alive_pids, kill_living, real_session
 from test_session import Session, session_up
 
 FLOOD = SLEEP.replace("exec sleep 300", "exec yes")
@@ -64,8 +64,7 @@ def test_a_closed_terminal_with_sighup_ignored_and_a_flooding_host_does_not_use_
             assert alive_pids([s.pid]) == [s.pid], "ignored at the start: the tool outlives the closed terminal"
             assert share < 0.15, f"the tool used {share:.0%} of a CPU with nobody to read the output"
         finally:
-            for pid in alive_pids(family):
-                os.kill(pid, signal.SIGKILL)  # processes below the one this test started
+            kill_living(family)  # processes below the one this test started
 
 
 def test_without_nohup_a_closed_terminal_ends_the_tool_by_sighup_also_in_a_flood(tmp_path):
@@ -80,8 +79,7 @@ def test_without_nohup_a_closed_terminal_ends_the_tool_by_sighup_also_in_a_flood
             assert wait_for(lambda: not alive(s.pid), 8), "the closed terminal did not end the tool"
             assert wait_for(lambda: not [d for d in s.made if d.exists()], 5), s.made
         finally:
-            for pid in alive_pids(family):
-                os.kill(pid, signal.SIGKILL)
+            kill_living(family)  # processes below the one this test started
 
 
 def test_the_end_of_ssh_is_still_noticed_after_the_terminal_went_away(tmp_path):
@@ -94,5 +92,4 @@ def test_the_end_of_ssh_is_still_noticed_after_the_terminal_went_away(tmp_path):
             assert wait_for(lambda: not alive(s.pid), 15), "ssh ended, but the tool did not end"
             assert wait_for(lambda: not [d for d in s.made if d.exists()], 5), s.made
         finally:
-            for pid in alive_pids(family):
-                os.kill(pid, signal.SIGKILL)
+            kill_living(family)  # processes below the one this test started
