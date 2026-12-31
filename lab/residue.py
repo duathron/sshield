@@ -358,6 +358,10 @@ def local_processes(c: Container) -> list[str]:
 # --- comparison -----------------------------------------------------------------------------------------------
 
 
+def _times(n: int) -> str:
+    return "no" if n == 0 else "yes" if n == 1 else f"{n} times"
+
+
 def compare(ssh: Run, tool: Run) -> dict[str, list[str]]:
     """What differs between plain `ssh` and the tool, by area. Empty lists everywhere: the same."""
     files = []
@@ -366,10 +370,10 @@ def compare(ssh: Run, tool: Run) -> dict[str, list[str]]:
         if a != b:
             files.append(f"{path}: ssh {a or 'no change'}, shld {b or 'no change'}")
     procs = []
-    for item in sorted(set(ssh.procs) | set(tool.procs)):
-        a, b = item in ssh.procs, item in tool.procs
-        if a != b:
-            procs.append(f"{item}: ssh {'yes' if a else 'no'}, shld {'yes' if b else 'no'}")
+    plain, wrapped = Counter(ssh.procs), Counter(tool.procs)  # by count: a second process of the same name is one more
+    for item in sorted(plain.keys() | wrapped.keys()):
+        if plain[item] != wrapped[item]:
+            procs.append(f"{item}: ssh {_times(plain[item])}, shld {_times(wrapped[item])}")
     return {
         "files": files,
         "processes": procs,
