@@ -42,8 +42,27 @@ def strip_cfg_test(text: str) -> str:
     return text
 
 
+TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+)\s*;")
+
+
+def declared_test_only_files(files: dict[Path, str]) -> set[Path]:
+    """The files that a parent declares with `#[cfg(test)] mod name;`: derived from the sources, no list of names."""
+    found = set()
+    for path, text in files.items():
+        home = path.parent if path.name in ("main.rs", "mod.rs", "lib.rs") else path.parent / path.stem
+        for name in TEST_MODULE.findall(text):
+            found.update(c for c in (home / f"{name}.rs", home / name / "mod.rs") if c in files)
+    return found
+
+
 def product_text(path: Path) -> str:
     return strip_comments(strip_cfg_test(path.read_text()))
+
+
+def product_files() -> list[Path]:
+    files = {p: p.read_text() for p in sorted(SRC.rglob("*.rs"))}
+    skipped = declared_test_only_files(files)
+    return [p for p in files if p not in skipped]
 
 
 def rust_files() -> list[Path]:
@@ -57,8 +76,20 @@ def forbidden_calls(text: str) -> list[str]:
 
 
 def test_no_unwrap_expect_or_panic_in_product_code():
-    found = {str(p.relative_to(SRC)): forbidden_calls(product_text(p)) for p in rust_files()}
+    found = {str(p.relative_to(SRC)): forbidden_calls(product_text(p)) for p in product_files()}
     assert {k: v for k, v in found.items() if v} == {}
+
+
+def test_a_file_is_test_code_only_when_its_mod_line_says_so(tmp_path):
+    """Null control: an `.unwrap()` in a product file, and in a file declared without `cfg(test)`, stays red; one in a
+    file declared with it is left out."""
+    (tmp_path / "main.rs").write_text("mod a;\n#[cfg(test)]\nmod b;\n#[cfg(test)]\npub(crate) mod c;\n")
+    for name in "abcd":
+        (tmp_path / f"{name}.rs").write_text("fn f() { x.unwrap(); }")
+    files = {p: p.read_text() for p in sorted(tmp_path.glob("*.rs"))}
+    assert declared_test_only_files(files) == {tmp_path / "b.rs", tmp_path / "c.rs"}
+    flagged = [p.name for p in files if p not in declared_test_only_files(files) and forbidden_calls(files[p])]
+    assert flagged == ["a.rs", "d.rs"]
 
 
 def test_null_control_the_scan_finds_what_it_must_and_leaves_the_rest():
