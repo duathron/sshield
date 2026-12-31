@@ -46,14 +46,71 @@ pub fn close(fd: Fd) {
     unsafe { libc::close(fd) };
 }
 
-pub fn read(fd: Fd, buf: &mut [u8]) -> io::Result<usize> {
+/// Make the call again as long as a signal interrupts it (EINTR). The one place that decides this.
+fn restarting<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+/// Turn "nothing can be done now" (a signal interrupted the call, or it would block) into `None`.
+fn soft<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn read_raw(fd: Fd, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: pointer and length come from one live, writable slice.
     check_len(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) })
 }
 
-pub fn write(fd: Fd, buf: &[u8]) -> io::Result<usize> {
+fn write_raw(fd: Fd, buf: &[u8]) -> io::Result<usize> {
     // SAFETY: pointer and length come from one live slice.
     check_len(unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) })
+}
+
+/// A read that goes on after a signal.
+pub fn read(fd: Fd, buf: &mut [u8]) -> io::Result<usize> {
+    restarting(|| read_raw(fd, buf))
+}
+
+/// A write that goes on after a signal.
+pub fn write(fd: Fd, buf: &[u8]) -> io::Result<usize> {
+    restarting(|| write_raw(fd, buf))
+}
+
+/// One read for the loop of the main process: `None` when there is nothing to read now (would block) or a signal came,
+/// so that the loop looks at its signals first.
+pub fn read_once(fd: Fd, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    soft(read_raw(fd, buf))
+}
+
+/// One write for the loop of the main process, like `read_once`.
+pub fn write_once(fd: Fd, buf: &[u8]) -> io::Result<Option<usize>> {
+    soft(write_raw(fd, buf))
+}
+
+/// Read what is in a non-blocking descriptor, until it is empty or closed.
+pub fn drain(fd: Fd) {
+    let mut b = [0u8; 64];
+    while let Ok(n) = read(fd, &mut b) {
+        if n == 0 {
+            break;
+        }
+    }
 }
 
 pub fn dup2(from: Fd, to: Fd) -> io::Result<()> {
@@ -92,10 +149,24 @@ fn move_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(owned(moved))
 }
 
-pub fn poll(fds: &mut [libc::pollfd], timeout_ms: c_int) -> io::Result<usize> {
+/// Wait without a time limit until one of the descriptors is ready. A signal ends the wait too (0 ready: the caller looks
+/// at its signals and polls again).
+pub fn poll(fds: &mut [libc::pollfd]) -> io::Result<usize> {
     // SAFETY: pointer and length come from one live slice of pollfd.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-    check(n).map(|n| n as usize)
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+    match check(n) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
+        other => other.map(|n| n as usize),
+    }
+}
+
+/// One entry for `poll`: the events wanted on `fd`; none wanted means that the entry is skipped (descriptor -1).
+pub fn interest(fd: Fd, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd: if events == 0 { -1 } else { fd },
+        events,
+        revents: 0,
+    }
 }
 
 // --- terminal
@@ -135,13 +206,8 @@ pub fn tcgetattr(fd: Fd) -> io::Result<Termios> {
 
 /// Set the terminal after the output is written (`TCSADRAIN`). A call that a signal interrupts is made again.
 pub fn tcsetattr(fd: Fd, t: &Termios) -> io::Result<()> {
-    loop {
-        // SAFETY: `t.0` is a valid termios.
-        match check(unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &t.0) }) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            other => return other.map(|_| ()),
-        }
-    }
+    // SAFETY: `t.0` is a valid termios.
+    restarting(|| check(unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &t.0) })).map(|_| ())
 }
 
 #[derive(Clone, Copy)]
@@ -380,22 +446,29 @@ pub enum Peek {
 pub fn peek_child(pid: Pid) -> io::Result<Peek> {
     // SAFETY: siginfo_t is a plain C struct; all zero bytes are a valid value that waitid overwrites.
     let mut info: libc::siginfo_t = unsafe { zeroed() };
-    // SAFETY: `info` is a valid siginfo_t for waitid to fill in.
-    check(unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT,
-        )
+    restarting(|| {
+        // SAFETY: `info` is a valid siginfo_t for waitid to fill in.
+        check(unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT,
+            )
+        })
     })?;
-    let status = info_status(&info);
-    Ok(match info.si_code {
-        libc::CLD_EXITED => Peek::Ended((status & 0xff) << 8),
-        libc::CLD_KILLED => Peek::Ended(status & 0x7f),
-        libc::CLD_DUMPED => Peek::Ended((status & 0x7f) | 0x80),
+    Ok(peek_of(info.si_code, info_status(&info)))
+}
+
+/// What a report of `waitid` (`si_code` and `si_status`) says, as a wait status: the exit status is the high byte, a
+/// signal the low bits, and 0x80 says that a core file was written.
+fn peek_of(code: c_int, status: c_int) -> Peek {
+    match code {
+        libc::CLD_EXITED => Peek::Ended(status << 8),
+        libc::CLD_KILLED => Peek::Ended(status),
+        libc::CLD_DUMPED => Peek::Ended(status | 0x80),
         _ => Peek::Stopped,
-    })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -419,14 +492,9 @@ pub fn consume_stop(pid: Pid) -> io::Result<bool> {
 
 /// Reap a child that has ended. Returns when it is gone.
 pub fn reap(pid: Pid) -> io::Result<()> {
-    loop {
-        let mut status: c_int = 0;
-        // SAFETY: `status` is a valid int for waitpid to fill in.
-        match check(unsafe { libc::waitpid(pid, &mut status, 0) }) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            other => return other.map(|_| ()),
-        }
-    }
+    let mut status: c_int = 0;
+    // SAFETY: `status` is a valid int for waitpid to fill in.
+    restarting(|| check(unsafe { libc::waitpid(pid, &mut status, 0) })).map(|_| ())
 }
 
 /// Split a wait status into "exited with" and "ended by signal".
@@ -480,6 +548,18 @@ impl Disposition {
     /// Whether the signal is ignored (`nohup`, or `trap '' SIG` in a shell).
     pub fn is_ignored(&self) -> bool {
         self.0.sa_sigaction == libc::SIG_IGN
+    }
+
+    /// Whether the signal has its default action. For the tests.
+    #[cfg(test)]
+    pub fn is_default(&self) -> bool {
+        self.0.sa_sigaction == libc::SIG_DFL
+    }
+
+    /// Whether `handler` catches the signal. For the tests.
+    #[cfg(test)]
+    pub fn is_caught_by(&self, handler: extern "C" fn(c_int)) -> bool {
+        self.0.sa_sigaction == handler as libc::sighandler_t
     }
 
     /// "Caught by `handler`", as `set_handler` sets it.
@@ -632,6 +712,62 @@ pub fn test_pty(ws: &Winsize) -> (OwnedFd, OwnedFd) {
     openpty(&Termios(cooked), ws).unwrap()
 }
 
+/// The process ends by SIGALRM after `seconds`, so that a test child that hangs does not stay. For the tests.
+#[cfg(test)]
+pub fn alarm_after(seconds: u32) {
+    let _ = set_default(libc::SIGALRM);
+    // SAFETY: `alarm` has no precondition.
+    unsafe { libc::alarm(seconds) };
+}
+
+/// Wait up to `ms` milliseconds for the child to end (not to stop). Does not reap a child that is still there. For the
+/// tests.
+#[cfg(test)]
+pub fn ended_within(pid: Pid, ms: u64) -> Option<Ended> {
+    for _ in 0..=ms / 10 {
+        let mut status: c_int = 0;
+        // SAFETY: `status` is a valid int for waitpid to fill in.
+        let found = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if found == pid {
+            return Some(decode(status));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    None
+}
+
+/// Whether the child was continued (SIGCONT after a stop) within `ms` milliseconds. For the tests.
+#[cfg(test)]
+pub fn continued_within(pid: Pid, ms: u64) -> bool {
+    for _ in 0..=ms / 10 {
+        let mut status: c_int = 0;
+        // SAFETY: `status` is a valid int for waitpid to fill in.
+        let found = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WCONTINUED) };
+        if found == pid && libc::WIFCONTINUED(status) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+/// A child process that waits until a signal ends it. For the tests.
+#[cfg(test)]
+pub fn idle_child() -> Pid {
+    let pid = fork().unwrap();
+    if pid == 0 {
+        for sig in [SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGCONT] {
+            let _ = set_default(sig);
+        }
+        alarm_after(60);
+        loop {
+            // SAFETY: `pause` has no precondition; it returns after a handler ran.
+            unsafe { libc::pause() };
+        }
+    }
+    pid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,7 +859,8 @@ mod tests {
             exit_now(0);
         }
         assert!(matches!(peek_child(pid).unwrap(), Peek::Stopped));
-        consume_stop(pid).unwrap();
+        assert!(consume_stop(pid).unwrap(), "the stop is taken off");
+        assert!(!consume_stop(pid).unwrap(), "and there is no second one");
         kill(pid, libc::SIGCONT).unwrap();
         assert!(matches!(peek_child(pid).unwrap(), Peek::Ended(_)));
         reap(pid).unwrap();
@@ -790,5 +927,274 @@ mod tests {
         assert_eq!(unsafe { *errno_location() }, libc::ENOENT);
         let mut b = [0u8; 4];
         assert_eq!(read(r.as_raw_fd(), &mut b).unwrap(), 1);
+    }
+
+    extern "C" fn nothing(_sig: c_int) {}
+
+    /// SIGUSR2 goes to the calling thread after `ms` milliseconds: a call that waits is interrupted (the handler does
+    /// nothing, and `set_handler` sets no `SA_RESTART`). Join the thread at the end.
+    fn interrupt_me_in(ms: u64) -> std::thread::JoinHandle<()> {
+        set_handler(libc::SIGUSR2, nothing).unwrap();
+        // SAFETY: `pthread_self` has no precondition.
+        let me = unsafe { libc::pthread_self() } as usize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            // SAFETY: `me` is the thread of the test; it waits for this signal and lives until the thread is joined.
+            unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGUSR2) };
+        })
+    }
+
+    /// A child that ends with status `code` after `ms` milliseconds.
+    fn child_ending_in(ms: u32, code: i32) -> Pid {
+        let pid = fork().unwrap();
+        if pid == 0 {
+            // SAFETY: `usleep` has no precondition.
+            unsafe { libc::usleep(ms * 1000) };
+            exit_now(code);
+        }
+        pid
+    }
+
+    fn nonblocking_pipe() -> (OwnedFd, OwnedFd) {
+        let (r, w) = pipe_cloexec().unwrap();
+        set_nonblocking(r.as_raw_fd()).unwrap();
+        set_nonblocking(w.as_raw_fd()).unwrap();
+        (r, w)
+    }
+
+    fn interrupted() -> io::Error {
+        io::Error::from(io::ErrorKind::Interrupted)
+    }
+
+    #[test]
+    fn a_call_is_repeated_after_an_interruption_and_after_nothing_else() {
+        let mut calls = 0;
+        let got = restarting(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(interrupted())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(got.unwrap(), 3);
+        let mut tries = 0;
+        let err = restarting(|| -> io::Result<()> {
+            tries += 1;
+            assert!(tries < 2, "an error that is no interruption was repeated");
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn soft_turns_an_interruption_and_would_block_into_nothing_and_keeps_every_other_result() {
+        assert_eq!(soft(Ok(5)).unwrap(), Some(5));
+        assert_eq!(soft::<u8>(Err(interrupted())).unwrap(), None);
+        let blocked = io::Error::from(io::ErrorKind::WouldBlock);
+        assert_eq!(soft::<u8>(Err(blocked)).unwrap(), None);
+        let other = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(
+            soft::<u8>(Err(other)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn read_once_gives_nothing_for_an_empty_pipe_the_bytes_when_there_are_some_and_an_error_for_a_bad_descriptor()
+     {
+        let (r, w) = nonblocking_pipe();
+        let mut b = [0u8; 8];
+        assert_eq!(read_once(r.as_raw_fd(), &mut b).unwrap(), None);
+        write(w.as_raw_fd(), b"ab").unwrap();
+        assert_eq!(read_once(r.as_raw_fd(), &mut b).unwrap(), Some(2));
+        drop(w);
+        assert_eq!(read_once(r.as_raw_fd(), &mut b).unwrap(), Some(0));
+        assert!(read_once(-1, &mut b).is_err());
+    }
+
+    #[test]
+    fn write_once_gives_nothing_for_a_full_pipe_and_an_error_for_a_bad_descriptor() {
+        let (_r, w) = nonblocking_pipe();
+        let chunk = [7u8; 4096];
+        assert!(write_once(w.as_raw_fd(), &chunk).unwrap().is_some());
+        let mut full = false;
+        for _ in 0..1_000_000 {
+            if write_once(w.as_raw_fd(), &chunk).unwrap().is_none() {
+                full = true;
+                break;
+            }
+        }
+        assert!(full, "the pipe never filled up");
+        assert!(write_once(-1, &chunk).is_err());
+    }
+
+    #[test]
+    fn drain_empties_a_pipe_and_returns_at_its_end() {
+        let (r, w) = nonblocking_pipe();
+        write(w.as_raw_fd(), &[1u8; 200]).unwrap();
+        drain(r.as_raw_fd());
+        let mut b = [0u8; 8];
+        assert_eq!(
+            read_once(r.as_raw_fd(), &mut b).unwrap(),
+            None,
+            "bytes are left"
+        );
+        write(w.as_raw_fd(), &[1u8; 10]).unwrap();
+        drop(w);
+        drain(r.as_raw_fd());
+        assert_eq!(read_once(r.as_raw_fd(), &mut b).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn a_read_goes_on_after_a_signal() {
+        let (r, w) = pipe_cloexec().unwrap();
+        let signal = interrupt_me_in(100);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            write(w.as_raw_fd(), b"x").unwrap();
+        });
+        let mut b = [0u8; 4];
+        assert_eq!(
+            read(r.as_raw_fd(), &mut b).unwrap(),
+            1,
+            "the signal ended the read"
+        );
+        signal.join().unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn the_wait_for_a_child_goes_on_after_a_signal() {
+        let signal = interrupt_me_in(100);
+        let pid = child_ending_in(400, 5);
+        match peek_child(pid).unwrap() {
+            Peek::Ended(status) => assert_eq!(decode(status), Ended::Exit(5)),
+            Peek::Stopped => panic!("the child was only expected to end"),
+        }
+        signal.join().unwrap();
+        let signal = interrupt_me_in(100);
+        let pid = child_ending_in(400, 0);
+        reap(pid).unwrap();
+        signal.join().unwrap();
+    }
+
+    #[test]
+    fn poll_waits_without_a_limit_for_a_descriptor_to_be_ready() {
+        let (r, w) = pipe_cloexec().unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            write(w.as_raw_fd(), b"x").unwrap();
+        });
+        let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
+        assert_eq!(
+            poll(&mut fds).unwrap(),
+            1,
+            "poll came back before anything was ready"
+        );
+        assert!(fds[0].revents & libc::POLLIN != 0);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn poll_comes_back_with_nothing_ready_when_a_signal_comes() {
+        let (r, _w) = pipe_cloexec().unwrap();
+        let signal = interrupt_me_in(100);
+        let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
+        assert_eq!(poll(&mut fds).unwrap(), 0);
+        signal.join().unwrap();
+    }
+
+    #[test]
+    fn poll_reports_an_error_that_is_no_signal() {
+        // More entries than the limit of open descriptors allows: EINVAL. In a child, so that the limit stays.
+        let pid = fork().unwrap();
+        if pid == 0 {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid `rlimit` that the call fills in.
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+            limit.rlim_cur = 1;
+            // SAFETY: `limit` is a valid `rlimit`; the call only reads it.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            let mut fds = [interest(0, libc::POLLIN); 5];
+            let invalid = poll(&mut fds).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
+            exit_now(if invalid { 0 } else { 1 });
+        }
+        match peek_child(pid).unwrap() {
+            Peek::Ended(status) => assert_eq!(decode(status), Ended::Exit(0)),
+            Peek::Stopped => panic!("the child was only expected to end"),
+        }
+        reap(pid).unwrap();
+    }
+
+    #[test]
+    fn an_entry_that_wants_nothing_is_skipped_and_one_that_wants_something_keeps_its_descriptor() {
+        assert_eq!(interest(7, 0).fd, -1);
+        let wanted = interest(7, libc::POLLIN);
+        assert_eq!(
+            (wanted.fd, wanted.events, wanted.revents),
+            (7, libc::POLLIN, 0)
+        );
+    }
+
+    #[test]
+    fn a_report_of_waitid_becomes_the_wait_status_waitpid_would_give() {
+        let exited = |s| match peek_of(libc::CLD_EXITED, s) {
+            Peek::Ended(status) => status,
+            Peek::Stopped => -1,
+        };
+        assert!(libc::WIFEXITED(exited(7)) && libc::WEXITSTATUS(exited(7)) == 7);
+        assert!(libc::WIFEXITED(exited(0)) && libc::WEXITSTATUS(exited(0)) == 0);
+        let killed = match peek_of(libc::CLD_KILLED, libc::SIGTERM) {
+            Peek::Ended(status) => status,
+            Peek::Stopped => -1,
+        };
+        assert!(libc::WIFSIGNALED(killed) && libc::WTERMSIG(killed) == libc::SIGTERM);
+        assert!(!libc::WCOREDUMP(killed));
+        let dumped = match peek_of(libc::CLD_DUMPED, libc::SIGQUIT) {
+            Peek::Ended(status) => status,
+            Peek::Stopped => -1,
+        };
+        assert!(libc::WIFSIGNALED(dumped) && libc::WTERMSIG(dumped) == libc::SIGQUIT);
+        assert!(libc::WCOREDUMP(dumped));
+        for code in [libc::CLD_STOPPED, libc::CLD_TRAPPED, libc::CLD_CONTINUED] {
+            assert!(
+                matches!(peek_of(code, libc::SIGSTOP), Peek::Stopped),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_effective_user_is_the_owner_of_a_file_that_this_process_makes() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("shl-euid-{}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(geteuid(), owner);
+    }
+
+    #[test]
+    fn the_effective_user_is_what_seteuid_made_it() {
+        // Only root can become another user; the test then runs in a child, so that this process stays as it is.
+        let pid = fork().unwrap();
+        if pid == 0 {
+            // SAFETY: `seteuid` has no pointer argument.
+            let changed = unsafe { libc::seteuid(12345) } == 0;
+            exit_now(match (changed, geteuid()) {
+                (true, 12345) => 0,
+                (true, _) => 1,
+                (false, _) => 2, // not root: nothing to look at here
+            });
+        }
+        match peek_child(pid).unwrap() {
+            Peek::Ended(status) => assert!(matches!(decode(status), Ended::Exit(0 | 2))),
+            Peek::Stopped => panic!("the child was only expected to end"),
+        }
+        reap(pid).unwrap();
     }
 }

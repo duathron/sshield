@@ -176,6 +176,7 @@ def test_a_signal_to_the_tool_alone_during_the_login_goes_on_to_ssh(tmp_path, si
         made = noted(s)
         s.send(sig)
         assert s.end() == ("signaled", sig)
+        assert b"\x01" not in s.received, "the wake-up byte of the signal handler went to the terminal"
         assert (tmp_path / f"login-got-{sig.name[3:]}").exists()
         assert not (tmp_path / "report.json").exists(), "a session was started"
         assert_gone(made)

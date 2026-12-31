@@ -963,4 +963,14 @@ mod tests {
         );
         assert_eq!(read_config(&conf(&["hostname remotecommand ls"])), STAY);
     }
+
+    #[test]
+    fn a_single_dash_is_a_word_and_not_an_option() {
+        let found = scan(&os(&["-"]));
+        assert_eq!(found.host, Some(OsString::from("-")));
+        assert!(found.ssh_args.is_empty() && !found.unknown);
+        let found = scan(&os(&["-4"]));
+        assert_eq!(found.host, None);
+        assert_eq!(found.ssh_args, os(&["-4"]));
+    }
 }

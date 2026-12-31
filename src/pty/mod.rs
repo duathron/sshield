@@ -12,6 +12,8 @@
 
 mod escape;
 mod job;
+#[cfg(test)]
+mod support;
 pub(crate) mod sys;
 
 use std::ffi::CString;
@@ -272,7 +274,6 @@ fn monitor_body(c: &Child) -> i32 {
                 let _ = sys::reap(ssh);
                 return 0;
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return 1,
         }
     }
@@ -298,26 +299,13 @@ fn send_event(fd: sys::Fd, kind: i32, value: i32) -> bool {
     let (head, tail) = msg.split_at_mut(4);
     head.copy_from_slice(&kind.to_le_bytes());
     tail.copy_from_slice(&value.to_le_bytes());
-    loop {
-        match sys::write(fd, &msg) {
-            Ok(n) => return n == EV_SIZE,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
-    }
+    sys::write(fd, &msg).is_ok_and(|n| n == EV_SIZE)
 }
 
 /// Wait until the main process has read the end and closed its side: the pipe then reads end-of-file.
 fn wait_for_ack(fd: sys::Fd) {
     let mut b = [0u8; 1];
-    loop {
-        match sys::read(fd, &mut b) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return,
-        }
-    }
+    while sys::read(fd, &mut b).is_ok_and(|n| n > 0) {}
 }
 
 // async-signal-safe: end
@@ -608,11 +596,7 @@ impl State<'_> {
                 return Err(io::Error::other("the session monitor ended unexpectedly"));
             }
             let mut fds = self.pollfds();
-            match sys::poll(&mut fds, -1) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+            sys::poll(&mut fds)?;
             self.dispatch(&fds, &mut buf)?;
         }
     }
@@ -631,25 +615,8 @@ impl State<'_> {
     }
 
     fn pollfds(&self) -> [libc::pollfd; 5] {
-        let none = libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        };
-        let mut fds = [none; 5];
-        let mut set = |i: usize, fd: sys::Fd, events: i16| {
-            if let Some(slot) = fds.get_mut(i) {
-                *slot = libc::pollfd {
-                    fd: if events == 0 { -1 } else { fd },
-                    events,
-                    revents: 0,
-                };
-            }
-        };
         let reading = self.stdin_open && self.ended.is_none() && self.in_q.len() < IN_LIMIT;
-        set(I_STDIN, sys::STDIN, if reading { libc::POLLIN } else { 0 });
         let writing = !self.out_q.is_empty();
-        set(I_OUT, self.out.fd, if writing { libc::POLLOUT } else { 0 });
         let mut master = 0;
         if self.master_open && self.reading_output() && self.out_q.len() < OUT_LIMIT {
             master |= libc::POLLIN;
@@ -657,13 +624,13 @@ impl State<'_> {
         if self.master_open && self.ended.is_none() && !self.in_q.is_empty() {
             master |= libc::POLLOUT;
         }
-        set(I_MASTER, self.master.as_raw_fd(), master);
-        set(
-            I_EVENTS,
-            self.events.as_raw_fd(),
-            if self.events_open { libc::POLLIN } else { 0 },
-        );
-        set(I_WAKE, self.wake.as_raw_fd(), libc::POLLIN);
+        let mut fds = [sys::interest(-1, 0); 5];
+        fds[I_STDIN] = sys::interest(sys::STDIN, if reading { libc::POLLIN } else { 0 });
+        fds[I_OUT] = sys::interest(self.out.fd, if writing { libc::POLLOUT } else { 0 });
+        fds[I_MASTER] = sys::interest(self.master.as_raw_fd(), master);
+        let events = if self.events_open { libc::POLLIN } else { 0 };
+        fds[I_EVENTS] = sys::interest(self.events.as_raw_fd(), events);
+        fds[I_WAKE] = sys::interest(self.wake.as_raw_fd(), libc::POLLIN);
         fds
     }
 
@@ -692,12 +659,7 @@ impl State<'_> {
     }
 
     fn drain_wake(&mut self) {
-        let mut b = [0u8; 64];
-        while let Ok(n) = sys::read(self.wake.as_raw_fd(), &mut b) {
-            if n == 0 {
-                break;
-            }
-        }
+        sys::drain(self.wake.as_raw_fd());
     }
 
     // --- signals
@@ -771,13 +733,12 @@ impl State<'_> {
 
     fn read_events(&mut self) -> io::Result<()> {
         let mut b = [0u8; 64];
-        match sys::read(self.events.as_raw_fd(), &mut b) {
-            Ok(0) => self.events_open = false,
-            Ok(n) => self
+        match sys::read_once(self.events.as_raw_fd(), &mut b)? {
+            Some(0) => self.events_open = false,
+            Some(n) => self
                 .event_bytes
                 .extend_from_slice(b.get(..n).unwrap_or(&[])),
-            Err(e) if is_retry(&e) => {}
-            Err(e) => return Err(e),
+            None => {}
         }
         while self.event_bytes.len() >= EV_SIZE {
             let msg: Vec<u8> = self.event_bytes.drain(..EV_SIZE).collect();
@@ -818,26 +779,26 @@ impl State<'_> {
 
     /// One read of the output of `ssh`.
     fn read_master(&mut self, buf: &mut [u8]) {
-        match sys::read(self.master.as_raw_fd(), buf) {
-            Ok(0) => self.master_open = false,
-            Ok(n) => {
+        match sys::read_once(self.master.as_raw_fd(), buf) {
+            Ok(Some(0)) => self.master_open = false,
+            Ok(Some(n)) => {
                 let data = buf.get(..n).unwrap_or(&[]);
                 (self.sink)(data);
                 self.out_q.push(data);
             }
-            Err(e) if is_retry(&e) => {}
+            Ok(None) => {}
             Err(_) => self.master_open = false, // EIO: nobody holds the other end any more
         }
     }
 
     fn read_keyboard(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        let n = match sys::read(sys::STDIN, buf.get_mut(..4096).unwrap_or(&mut [])) {
-            Ok(0) => {
+        let n = match sys::read_once(sys::STDIN, buf.get_mut(..4096).unwrap_or(&mut [])) {
+            Ok(Some(0)) => {
                 self.stdin_open = false;
                 return Ok(());
             }
-            Ok(n) => n,
-            Err(e) if is_retry(&e) => return Ok(()),
+            Ok(Some(n)) => n,
+            Ok(None) => return Ok(()),
             Err(_) => {
                 self.stdin_open = false;
                 return Ok(());
@@ -864,7 +825,6 @@ impl State<'_> {
         while !self.in_q.is_empty() && self.master_open && self.ended.is_none() {
             match sys::write(self.master.as_raw_fd(), self.in_q.front()) {
                 Ok(n) => self.in_q.consume(n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return,
             }
         }
@@ -872,9 +832,9 @@ impl State<'_> {
 
     fn write_terminal(&mut self) {
         let piece = self.out.piece.min(self.out_q.len());
-        match sys::write(self.out.fd, self.out_q.front().get(..piece).unwrap_or(&[])) {
-            Ok(n) => self.out_q.consume(n),
-            Err(e) if is_retry(&e) => {}
+        match sys::write_once(self.out.fd, self.out_q.front().get(..piece).unwrap_or(&[])) {
+            Ok(Some(n)) => self.out_q.consume(n),
+            Ok(None) => {}
             Err(_) => {
                 // The terminal is gone: the rest of the output has nowhere to go, and no more of it is read.
                 self.out_q.clear();
@@ -884,9 +844,9 @@ impl State<'_> {
     }
 
     fn write_master(&mut self) {
-        match sys::write(self.master.as_raw_fd(), self.in_q.front()) {
-            Ok(n) => self.in_q.consume(n),
-            Err(e) if is_retry(&e) => {}
+        match sys::write_once(self.master.as_raw_fd(), self.in_q.front()) {
+            Ok(Some(n)) => self.in_q.consume(n),
+            Ok(None) => {}
             Err(_) => self.in_q.clear(),
         }
     }
@@ -917,13 +877,6 @@ fn for_ssh(sig: c_int) -> c_int {
     }
 }
 
-fn is_retry(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-    )
-}
-
 /// The environment of the tool as `NAME=value` strings, built before the fork: `ssh` gets it unchanged.
 fn environment() -> Vec<CString> {
     std::env::vars_os()
@@ -941,15 +894,25 @@ fn environment() -> Vec<CString> {
 /// same number.
 pub fn end_like(ending: Ending) -> ExitCode {
     match ending {
-        Ending::Exit(code) => ExitCode::from(u8::try_from(code & 0xff).unwrap_or(255)),
+        Ending::Exit(code) => ExitCode::from(exit_status(code)),
         Ending::Signal(sig) => {
             // The memory holds text of the session: no core file, whatever the signal does by default.
             let _ = sys::forbid_core_file();
             let _ = sys::set_default(sig);
             let _ = sys::raise(sig);
-            ExitCode::from(u8::try_from(128 + sig).unwrap_or(255))
+            ExitCode::from(shell_status(sig))
         }
     }
+}
+
+/// The exit status of the tool for the status of `ssh`: the low eight bits.
+fn exit_status(code: i32) -> u8 {
+    u8::try_from(code & 0xff).unwrap_or(255)
+}
+
+/// The exit status that a shell shows for a process that a signal ended: 128 plus the number.
+fn shell_status(sig: c_int) -> u8 {
+    u8::try_from(128 + sig).unwrap_or(255)
 }
 
 /// Become the program at `path` with `argv`: same process, environment, working directory, open descriptors, signal mask
@@ -960,6 +923,7 @@ pub fn replace_process(path: &CString, argv: &[CString]) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use super::support::{in_child, ok_child};
     use super::*;
 
     fn size() -> sys::Winsize {
@@ -1093,5 +1057,565 @@ mod tests {
         assert_eq!(sys::read(r.as_raw_fd(), &mut b).unwrap(), 1);
         WAKE_FD.store(-1, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
+    }
+
+    // --- a State on real descriptors
+
+    /// What a test needs of the other sides of the descriptors of a `State`.
+    struct Rig {
+        slave: OwnedFd,
+        events_w: OwnedFd,
+        out_r: OwnedFd,
+    }
+
+    fn rig(sink: &mut dyn FnMut(&[u8])) -> (State<'_>, Rig) {
+        let (master, slave) = sys::test_pty(&size());
+        sys::set_nonblocking(master.as_raw_fd()).unwrap();
+        sys::set_nonblocking(slave.as_raw_fd()).unwrap();
+        let term = TermGuard::new(slave.as_raw_fd()).unwrap();
+        let (events, events_w) = sys::pipe_cloexec().unwrap();
+        sys::set_nonblocking(events.as_raw_fd()).unwrap();
+        let (wake, wake_w) = sys::pipe_cloexec().unwrap();
+        sys::set_nonblocking(wake.as_raw_fd()).unwrap();
+        let (out_r, out_w) = sys::pipe_cloexec().unwrap();
+        sys::set_nonblocking(out_r.as_raw_fd()).unwrap();
+        sys::set_nonblocking(out_w.as_raw_fd()).unwrap();
+        let state = State {
+            term,
+            master,
+            events,
+            ack: None,
+            original: Original::read().unwrap(),
+            wake,
+            _wake_w: wake_w,
+            out: Output {
+                fd: out_w.as_raw_fd(),
+                _own: Some(out_w),
+                piece: usize::MAX,
+            },
+            monitor: 0,
+            ssh: None,
+            ended: None,
+            killed: 0,
+            abandon: false,
+            master_open: true,
+            events_open: true,
+            stdin_open: true,
+            terminal_gone: false,
+            out_q: Queue::new(),
+            in_q: Queue::new(),
+            escape: Escape::new(None),
+            sink,
+            event_bytes: Vec::new(),
+        };
+        (
+            state,
+            Rig {
+                slave,
+                events_w,
+                out_r,
+            },
+        )
+    }
+
+    fn ignore(_: &[u8]) {}
+
+    /// For each of the five entries: whether it is polled, and for what.
+    fn polled(s: &State) -> [(bool, i16); 5] {
+        s.pollfds().map(|f| (f.fd != -1, f.events))
+    }
+
+    const IN: i16 = libc::POLLIN;
+    const OUT: i16 = libc::POLLOUT;
+    const NO: (bool, i16) = (false, 0);
+
+    #[test]
+    fn at_the_start_the_keyboard_the_master_the_reports_and_the_wake_up_pipe_are_polled() {
+        let mut sink = ignore;
+        let (s, _rig) = rig(&mut sink);
+        assert_eq!(
+            polled(&s),
+            [(true, IN), NO, (true, IN), (true, IN), (true, IN)]
+        );
+        let fds = s.pollfds();
+        assert_eq!(fds[I_STDIN].fd, sys::STDIN);
+        assert_eq!(fds[I_OUT].fd, -1);
+        assert_eq!(fds[I_MASTER].fd, s.master.as_raw_fd());
+        assert_eq!(fds[I_EVENTS].fd, s.events.as_raw_fd());
+        assert_eq!(fds[I_WAKE].fd, s.wake.as_raw_fd());
+    }
+
+    #[test]
+    fn the_keyboard_is_read_only_while_it_is_open_ssh_runs_and_less_than_the_limit_waits() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.stdin_open = false;
+        assert_eq!(polled(&s)[I_STDIN], NO);
+        s.stdin_open = true;
+        s.ended = Some(0);
+        assert_eq!(polled(&s)[I_STDIN], NO);
+        s.ended = None;
+        s.in_q.push(&vec![0u8; 2000]);
+        assert_eq!(polled(&s)[I_STDIN], (true, IN), "far below the limit");
+        s.in_q.clear();
+        s.in_q.push(&vec![0u8; IN_LIMIT - 1]);
+        assert_eq!(polled(&s)[I_STDIN], (true, IN));
+        s.in_q.push(&[0]);
+        assert_eq!(polled(&s)[I_STDIN], NO, "at the limit");
+        assert_eq!(IN_LIMIT, 262_144);
+    }
+
+    #[test]
+    fn the_terminal_is_written_to_only_while_output_waits() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.out_q.push(b"x");
+        let fds = s.pollfds();
+        assert_eq!((fds[I_OUT].fd, fds[I_OUT].events), (s.out.fd, OUT));
+    }
+
+    #[test]
+    fn the_output_of_ssh_is_read_while_the_master_is_open_the_terminal_is_there_and_less_than_the_limit_waits()
+     {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.master_open = false;
+        assert_eq!(polled(&s)[I_MASTER], NO);
+        s.master_open = true;
+        s.terminal_gone = true;
+        assert_eq!(polled(&s)[I_MASTER], NO, "terminal gone, session goes on");
+        s.ended = Some(0);
+        assert_eq!(
+            polled(&s)[I_MASTER],
+            (true, IN),
+            "ssh has ended: read to the end"
+        );
+        s.ended = None;
+        s.killed = libc::SIGTERM;
+        assert_eq!(
+            polled(&s)[I_MASTER],
+            (true, IN),
+            "asked to end: read to the end"
+        );
+        s.killed = 0;
+        s.terminal_gone = false;
+        s.out_q.push(&vec![0u8; 2000]);
+        assert_eq!(polled(&s)[I_MASTER], (true, IN), "far below the limit");
+        s.out_q.clear();
+        s.out_q.push(&vec![0u8; OUT_LIMIT - 1]);
+        assert_eq!(polled(&s)[I_MASTER], (true, IN));
+        s.out_q.push(&[0]);
+        let fds = s.pollfds();
+        assert_eq!(
+            (fds[I_MASTER].fd, fds[I_MASTER].events),
+            (-1, 0),
+            "at the limit"
+        );
+        assert_eq!(OUT_LIMIT, 262_144);
+    }
+
+    #[test]
+    fn the_master_is_written_to_only_while_input_waits_it_is_open_and_ssh_runs() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.in_q.push(b"typed");
+        assert_eq!(polled(&s)[I_MASTER], (true, IN | OUT));
+        s.master_open = false;
+        assert_eq!(polled(&s)[I_MASTER], NO);
+        s.master_open = true;
+        s.ended = Some(0);
+        assert_eq!(
+            polled(&s)[I_MASTER],
+            (true, IN),
+            "ssh has ended: nothing more goes in"
+        );
+    }
+
+    #[test]
+    fn the_reports_of_the_monitor_are_polled_while_their_pipe_is_open() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.events_open = false;
+        assert_eq!(polled(&s)[I_EVENTS], NO);
+        assert_eq!(
+            polled(&s)[I_WAKE],
+            (true, IN),
+            "the wake-up pipe is always polled"
+        );
+    }
+
+    fn fds_with(index: usize, revents: i16) -> [libc::pollfd; 5] {
+        let mut fds = [sys::interest(-1, 0); 5];
+        fds[index].revents = revents;
+        fds
+    }
+
+    #[test]
+    fn the_wake_up_pipe_is_emptied_for_data_and_for_every_kind_of_hang_up_and_not_for_nothing() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        let mut buf = vec![0u8; 64];
+        let mut b = [0u8; 8];
+        for revents in [libc::POLLIN, libc::POLLHUP, libc::POLLERR, libc::POLLNVAL] {
+            sys::write(s._wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
+            s.dispatch(&fds_with(I_WAKE, 0), &mut buf).unwrap();
+            let left = sys::read_once(s.wake.as_raw_fd(), &mut b).unwrap();
+            assert!(left.is_some(), "revents 0 must leave it alone");
+            s.dispatch(&fds_with(I_WAKE, revents), &mut buf).unwrap();
+            assert_eq!(
+                sys::read_once(s.wake.as_raw_fd(), &mut b).unwrap(),
+                None,
+                "revents {revents}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_wake_empties_the_pipe() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        sys::write(s._wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
+        s.drain_wake();
+        let mut b = [0u8; 8];
+        assert_eq!(sys::read_once(s.wake.as_raw_fd(), &mut b).unwrap(), None);
+    }
+
+    fn event(kind: i32, value: i32) -> Vec<u8> {
+        let mut msg = kind.to_le_bytes().to_vec();
+        msg.extend(value.to_le_bytes());
+        msg
+    }
+
+    #[test]
+    fn a_report_of_the_monitor_is_read_when_its_pipe_has_data_or_hangs_up() {
+        let child = sys::idle_child();
+        let mut sink = ignore;
+        let (mut s, rig) = rig(&mut sink);
+        let mut buf = vec![0u8; 64];
+        sys::write(rig.events_w.as_raw_fd(), &event(EV_PID, child)).unwrap();
+        s.dispatch(&fds_with(I_EVENTS, 0), &mut buf).unwrap();
+        assert_eq!(s.ssh, None, "revents 0 must leave it alone");
+        s.dispatch(&fds_with(I_EVENTS, libc::POLLIN), &mut buf)
+            .unwrap();
+        assert_eq!(s.ssh, Some(child));
+        drop(rig.events_w);
+        s.dispatch(&fds_with(I_EVENTS, libc::POLLHUP), &mut buf)
+            .unwrap();
+        assert!(!s.events_open, "end of the pipe");
+        let _ = sys::kill(child, libc::SIGKILL);
+        let _ = sys::reap(child);
+    }
+
+    #[test]
+    fn output_of_ssh_goes_to_the_sink_and_the_queue_and_input_and_output_are_written_when_the_descriptors_say_so()
+     {
+        let mut seen: Vec<u8> = Vec::new();
+        let mut sink = |data: &[u8]| seen.extend_from_slice(data);
+        let (mut s, rig) = rig(&mut sink);
+        let mut buf = vec![0u8; 64];
+        sys::write(rig.slave.as_raw_fd(), b"hello").unwrap();
+        s.dispatch(&fds_with(I_MASTER, 0), &mut buf).unwrap();
+        assert!(s.out_q.is_empty());
+        s.dispatch(&fds_with(I_MASTER, libc::POLLIN), &mut buf)
+            .unwrap();
+        assert_eq!(s.out_q.front(), b"hello");
+        // The queue goes to the terminal, which is a pipe here.
+        s.dispatch(&fds_with(I_OUT, 0), &mut buf).unwrap();
+        assert_eq!(s.out_q.front(), b"hello");
+        s.dispatch(&fds_with(I_OUT, libc::POLLOUT), &mut buf)
+            .unwrap();
+        assert!(s.out_q.is_empty());
+        let mut got = [0u8; 16];
+        let n = sys::read_once(rig.out_r.as_raw_fd(), &mut got)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..n], b"hello");
+        // The input goes to ssh.
+        s.in_q.push(b"typed\n");
+        s.dispatch(&fds_with(I_MASTER, 0), &mut buf).unwrap();
+        assert!(!s.in_q.is_empty());
+        s.dispatch(&fds_with(I_MASTER, libc::POLLOUT), &mut buf)
+            .unwrap();
+        assert!(s.in_q.is_empty());
+        let n = sys::read_once(rig.slave.as_raw_fd(), &mut got)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..n], b"typed\n");
+        drop(s);
+        assert_eq!(seen, b"hello");
+    }
+
+    #[test]
+    fn a_hang_up_on_the_master_is_noticed_as_data_would_be() {
+        let mut sink = ignore;
+        let (mut s, rig) = rig(&mut sink);
+        let mut buf = vec![0u8; 64];
+        drop(rig.slave);
+        for revents in [libc::POLLHUP, libc::POLLERR, libc::POLLNVAL] {
+            s.master_open = true;
+            s.dispatch(&fds_with(I_MASTER, revents), &mut buf).unwrap();
+            assert!(
+                !s.master_open,
+                "revents {revents}: the closed slave reads as the end"
+            );
+        }
+    }
+
+    // --- signals and the reports of the monitor
+
+    #[test]
+    fn a_signal_goes_on_to_ssh_as_ssh_gets_it_and_the_tool_remembers_the_first_one() {
+        for (sig, got) in [
+            (libc::SIGTERM, libc::SIGTERM),
+            (libc::SIGHUP, libc::SIGHUP),
+            (libc::SIGINT, libc::SIGINT),
+            (libc::SIGQUIT, libc::SIGTERM),
+        ] {
+            let child = sys::idle_child();
+            let mut sink = ignore;
+            let (mut s, _rig) = rig(&mut sink);
+            s.ssh = Some(child);
+            s.terminate(sig);
+            s.terminate(libc::SIGUSR1);
+            assert_eq!(
+                s.killed, sig,
+                "the first signal is the one the tool ends by"
+            );
+            assert_eq!(
+                sys::ended_within(child, 3000),
+                Some(sys::Ended::Signal(got)),
+                "sent {sig}"
+            );
+            let _ = sys::kill(child, libc::SIGKILL);
+        }
+    }
+
+    #[test]
+    fn after_the_end_of_ssh_a_signal_only_cuts_the_wait_short() {
+        let child = sys::idle_child();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.ssh = Some(child);
+        s.ended = Some(0);
+        s.terminate(libc::SIGTERM);
+        assert!(s.abandon);
+        assert_eq!(
+            sys::ended_within(child, 300),
+            None,
+            "nothing is sent to a process that has ended"
+        );
+        let _ = sys::kill(child, libc::SIGKILL);
+        let _ = sys::reap(child);
+    }
+
+    #[test]
+    fn the_pid_of_ssh_gets_the_signal_that_came_before_it_was_known_and_nothing_else() {
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        let child = sys::idle_child();
+        s.killed = libc::SIGTERM;
+        s.on_event(EV_PID, child).unwrap();
+        assert_eq!(s.ssh, Some(child));
+        assert_eq!(
+            sys::ended_within(child, 3000),
+            Some(sys::Ended::Signal(libc::SIGTERM))
+        );
+        // Nothing came: a stopped ssh is not continued by the report of its pid.
+        let stopped = sys::idle_child();
+        sys::kill(stopped, libc::SIGSTOP).unwrap();
+        assert!(matches!(
+            sys::peek_child(stopped).unwrap(),
+            sys::Peek::Stopped
+        ));
+        s.killed = 0;
+        s.on_event(EV_PID, stopped).unwrap();
+        assert!(!sys::continued_within(stopped, 300), "it was continued");
+        sys::kill(stopped, libc::SIGCONT).unwrap();
+        assert!(
+            sys::continued_within(stopped, 3000),
+            "null control: SIGCONT is seen"
+        );
+        let _ = sys::kill(stopped, libc::SIGKILL);
+        let _ = sys::reap(stopped);
+    }
+
+    #[test]
+    fn the_end_of_ssh_is_noted_typed_input_is_dropped_and_the_monitor_is_let_go() {
+        let (_r, w) = sys::pipe_cloexec().unwrap();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.ack = Some(w);
+        s.ssh = Some(4242);
+        s.in_q.push(b"typed");
+        s.on_event(EV_END, 9 << 8).unwrap();
+        assert_eq!(s.ended, Some(9 << 8));
+        assert_eq!(s.ssh, None);
+        assert!(s.in_q.is_empty(), "typed input is dropped");
+        assert!(s.ack.is_none(), "closing it lets the monitor go");
+        s.on_event(99, 0).unwrap();
+        assert_eq!(s.ended, Some(9 << 8), "an unknown report changes nothing");
+    }
+
+    #[test]
+    fn consumed_bytes_are_dropped_at_the_end_of_the_queue_and_after_sixty_four_kib_and_not_before()
+    {
+        let mut q = Queue::new();
+        q.push(&vec![1u8; 200_000]);
+        q.consume(10);
+        assert_eq!(
+            (q.pos, q.buf.len()),
+            (10, 200_000),
+            "a small step moves nothing"
+        );
+        q.consume(65_535 - 10);
+        assert_eq!((q.pos, q.buf.len()), (65_535, 200_000));
+        q.consume(1);
+        assert_eq!(
+            (q.pos, q.buf.len()),
+            (0, 200_000 - 65_536),
+            "64 KiB are gone"
+        );
+        q.consume(200_000);
+        assert_eq!(
+            (q.pos, q.buf.len()),
+            (0, 0),
+            "all consumed: the buffer is empty"
+        );
+        assert!(q.is_empty());
+    }
+
+    // --- the state of the process: in a child, so that the test process keeps its own
+
+    #[test]
+    fn the_signals_go_back_as_they_were_and_the_wake_up_descriptor_is_forgotten_when_the_state_is_dropped()
+     {
+        ok_child(in_child(|| {
+            let mut sink = ignore;
+            let (s, _rig) = rig(&mut sink);
+            sys::set_handler(sys::SIGWINCH, on_signal).unwrap();
+            WAKE_FD.store(7, Ordering::SeqCst);
+            drop(s);
+            WAKE_FD.load(Ordering::SeqCst) == -1
+                && sys::disposition(sys::SIGWINCH).is_ok_and(|d| d.is_default())
+        }));
+    }
+
+    #[test]
+    fn the_signals_of_the_tool_are_caught_while_signals_lives_and_back_as_they_were_after_it() {
+        ok_child(in_child(|| {
+            let _ = sys::set_ignored(sys::SIGHUP);
+            let Ok(signals) = Signals::install() else {
+                return false;
+            };
+            let caught = |sig| sys::disposition(sig).is_ok_and(|d| d.is_caught_by(on_signal));
+            let during = caught(sys::SIGTERM)
+                && caught(sys::SIGINT)
+                && caught(sys::SIGQUIT)
+                && sys::disposition(sys::SIGHUP).is_ok_and(|d| d.is_ignored());
+            drop(signals);
+            let default = |sig| sys::disposition(sig).is_ok_and(|d| d.is_default());
+            during
+                && default(sys::SIGTERM)
+                && default(sys::SIGINT)
+                && default(sys::SIGQUIT)
+                && sys::disposition(sys::SIGHUP).is_ok_and(|d| d.is_ignored())
+        }));
+    }
+
+    #[test]
+    fn a_stop_leaves_sigtstp_ignored_when_it_was_ignored_at_the_start_and_caught_when_it_was_not() {
+        for ignored in [true, false] {
+            let pid = in_child(move || {
+                if ignored {
+                    let _ = sys::set_ignored(sys::SIGTSTP);
+                }
+                let mut sink = ignore;
+                let (mut s, _rig) = rig(&mut sink);
+                if s.suspend().is_err() {
+                    return false;
+                }
+                let now = sys::disposition(sys::SIGTSTP);
+                if ignored {
+                    now.is_ok_and(|d| d.is_ignored())
+                } else {
+                    now.is_ok_and(|d| d.is_caught_by(on_signal))
+                }
+            });
+            assert!(
+                matches!(sys::peek_child(pid).unwrap(), sys::Peek::Stopped),
+                "the tool stops like a job (ignored {ignored})"
+            );
+            assert!(sys::consume_stop(pid).unwrap());
+            sys::kill(pid, libc::SIGCONT).unwrap();
+            ok_child(pid);
+        }
+    }
+
+    #[test]
+    fn standard_input_that_is_no_terminal_gives_the_message_for_it() {
+        ok_child(in_child(|| {
+            let Ok(null) = std::fs::File::open("/dev/null") else {
+                return false;
+            };
+            if sys::dup2(null.as_raw_fd(), sys::STDIN).is_err() {
+                return false;
+            }
+            let argv = [CString::new("/bin/true").unwrap_or_default()];
+            let mut sink = ignore;
+            run(&argv, "xterm", None, &mut sink)
+                .err()
+                .is_some_and(|e| e.to_string() == "standard input is not a terminal")
+        }));
+    }
+
+    #[test]
+    fn the_exit_status_of_the_tool_follows_ssh() {
+        for (code, want) in [
+            (0, 0),
+            (7, 7),
+            (255, 255),
+            (256, 0),
+            (257, 1),
+            (-1, 255),
+            (-256, 0),
+        ] {
+            assert_eq!(exit_status(code), want, "code {code}");
+        }
+        assert_eq!(shell_status(libc::SIGTERM), 143);
+        assert_eq!(shell_status(libc::SIGHUP), 129);
+        assert_eq!(shell_status(libc::SIGWINCH), 128 + libc::SIGWINCH as u8);
+        assert_eq!(shell_status(127), 255);
+        assert_eq!(shell_status(128), 255, "a number that does not fit");
+    }
+
+    #[test]
+    fn the_monitor_does_not_let_ssh_go_before_the_main_process_has_read_the_end() {
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = closed.clone();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            sys::write(w.as_raw_fd(), b"x").unwrap(); // a byte is no end
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+            drop(w);
+        });
+        wait_for_ack(r.as_raw_fd());
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "returned before the other side was closed"
+        );
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn a_report_is_eight_bytes_and_a_report_that_cannot_be_written_says_so() {
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        assert!(send_event(w.as_raw_fd(), EV_STOP, 7));
+        let mut got = [0u8; 16];
+        let n = sys::read(r.as_raw_fd(), &mut got).unwrap();
+        assert_eq!(&got[..n], &event(EV_STOP, 7)[..]);
+        drop(r);
+        assert!(!send_event(w.as_raw_fd(), EV_STOP, 7), "nobody reads");
     }
 }

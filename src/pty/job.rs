@@ -71,8 +71,73 @@ fn wait(pid: sys::Pid) -> io::Result<std::os::raw::c_int> {
                     let _ = sys::kill(pid, sys::SIGCONT);
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::support::{in_child, ok_child, outcome, stopped};
+    use super::*;
+
+    fn sh(script: &str) -> Vec<CString> {
+        ["/bin/sh", "-c", script]
+            .iter()
+            .map(|a| CString::new(*a).unwrap_or_default())
+            .collect()
+    }
+
+    /// The child of the test runs the job and ends with status 0 when the job ended with `code`.
+    fn job_ends_with(script: &'static str, code: i32, ignored: &'static [i32]) -> sys::Pid {
+        in_child(move || {
+            for sig in ignored {
+                let _ = sys::set_ignored(*sig);
+            }
+            matches!(run_job(&sh(script)), Ok(Ending::Exit(c)) if c == code)
+                && sys::disposition(sys::SIGTSTP)
+                    .is_ok_and(|d| d.is_ignored() == ignored.contains(&sys::SIGTSTP))
+        })
+    }
+
+    #[test]
+    fn sigtstp_sent_to_the_tool_while_the_job_runs_does_not_stop_it() {
+        ok_child(job_ends_with("kill -TSTP $PPID; sleep 0.3; exit 3", 3, &[]));
+    }
+
+    #[test]
+    fn an_ignored_sigtstp_stays_ignored_during_and_after_the_job() {
+        ok_child(job_ends_with(
+            "kill -TSTP $PPID; sleep 0.3; exit 3",
+            3,
+            &[sys::SIGTSTP],
+        ));
+    }
+
+    #[test]
+    fn a_job_that_stops_stops_the_tool_and_both_go_on_after_the_continue() {
+        let pid = job_ends_with("kill -STOP $$; exit 4", 4, &[]);
+        assert!(stopped(pid), "the tool stops like the job");
+        sys::kill(pid, libc::SIGCONT).unwrap();
+        ok_child(pid);
+    }
+
+    #[test]
+    fn with_sigtstp_ignored_a_job_that_stops_does_not_stop_the_tool() {
+        let pid = job_ends_with("kill -STOP $$; exit 4", 4, &[sys::SIGTSTP]);
+        // The job is continued by the tool at once; the tool never stops.
+        assert_eq!(outcome(pid), Some(sys::Ended::Exit(0)));
+    }
+
+    #[test]
+    fn a_signal_that_was_ignored_stays_ignored_in_the_job_and_one_that_was_not_is_default() {
+        ok_child(in_child(|| {
+            let _ = sys::set_ignored(sys::SIGHUP);
+            matches!(run_job(&sh("kill -HUP $$; exit 5")), Ok(Ending::Exit(5)))
+        }));
+        ok_child(in_child(|| {
+            let _ = sys::set_handler(sys::SIGHUP, super::super::on_signal);
+            matches!(run_job(&sh("kill -HUP $$; exit 5")), Ok(Ending::Signal(s)) if s == sys::SIGHUP)
+        }));
     }
 }

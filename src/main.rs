@@ -95,9 +95,8 @@ fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<E
         return Ok(Ending::Signal(sig));
     }
     let result = match login::open(ssh, request, &dir) {
-        Ok(Ending::Exit(0)) if pty::killed().is_none() => {
-            session_over(ssh, request, &dir, escape).map_err(own)
-        }
+        // Asked to end during the login: `run` starts nothing then, and returns that signal.
+        Ok(Ending::Exit(0)) => session_over(ssh, request, &dir, escape).map_err(own),
         Ok(ending) => Ok(ending),
         Err(LoginError::Run(e)) => Err(format!("shld: cannot run ssh: {e}")),
         Err(LoginError::Gone) => {
