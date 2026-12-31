@@ -171,6 +171,8 @@ def control(directory: Path, request: str) -> int:
     """`-O check` and `-O exit`: `<request>-called` is written first. STUB_CHECK_HANG / STUB_EXIT_HANG (seconds)
     hold the answer back. `exit-done` is written only when the call was not cut short."""
     (directory / f"{request}-called").write_text("1")
+    with (directory / "control-calls").open("a") as calls:  # every call, in order: a second `-O exit` shows
+        calls.write(request + "\n")
     time.sleep(float(os.environ.get(f"STUB_{request.upper()}_HANG", "0")))
     if request == "exit":
         (directory / "exit-done").write_text("1")

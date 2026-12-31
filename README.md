@@ -136,11 +136,15 @@ All of these are measured in the lab (`lab/`) or follow from the code.
   start (`ProxyCommand`, `LocalCommand`), inherit it. Where core dumps go to a program (`core_pattern` with a pipe),
   that program decides: the kernel does not apply the limit there. Pass-through to plain `ssh` keeps the limit of the
   caller.
-- After a hard kill of `shld` (`kill -9`), the session `ssh` and the process that holds the session end by themselves,
-  also when the caller blocks SIGHUP (measured: gone after 2 s). The shared connection stays for up to 60 s
-  (`ControlPersist=60`; measured: still there after 10 s, gone after 70 s), and port and agent forwardings of the login
-  live as long as it does. Its directory under `/tmp` stays until the next start of `shld`, which removes it once it is
-  older than 10 minutes.
+- After a hard kill of `shld` (`kill -9`) of the main process during a session, the process that holds the session ends
+  the shared connection (`ssh -O exit`) and the login on the host with it, with its port and agent forwardings: gone
+  from the host after 0.3 to 0.8 s in the lab (also with a full-screen program, a stopped session, a remote process that
+  ignores SIGHUP, and a hanging network), as after `kill -9` of plain `ssh`. The session `ssh` and that process also end
+  when the caller blocks SIGHUP. The call has no terminal and ends after 5 s at the latest. The shared connection stays
+  for up to 60 s (`ControlPersist=60`) only when the process that holds the session is killed too (`kill -9` of the whole
+  process group, or of both), when `shld` is killed during the login (before the session starts) or in the moment
+  between two sessions (the handshake falls back to a plain session), and where the call cannot be made. The directory
+  under `/tmp` stays until the next start of `shld`, which removes it once it is older than 10 minutes.
 - `kill -INT` or `kill -QUIT` sent to `shld` alone, during the login, is not passed on to the login `ssh`; SIGTERM and
   SIGHUP are. Ctrl-C at the keyboard works as with plain `ssh`.
 - `LocalCommand` runs once, at the login, not again for the session.

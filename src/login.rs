@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::args::Request;
 use crate::pty::{self, Ending};
 use crate::runtime_dir::RuntimeDir;
-use crate::ssh::{EXIT_LIMIT, Wait, control};
+use crate::ssh::{EXIT_LIMIT, Wait, control, control_args};
 
 /// How long `ssh` may take to answer whether the shared connection is there.
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
@@ -54,6 +54,14 @@ pub fn close(ssh: &Path, dir: &RuntimeDir) {
     if dir.socket().exists() {
         control(ssh, dir.socket(), "exit", EXIT_LIMIT, Wait::ToTheEnd);
     }
+}
+
+/// What the monitor of a session runs if the tool is killed: the same call as `close`, as a list of words.
+pub fn exit_words(ssh: &Path, dir: &RuntimeDir) -> io::Result<Vec<CString>> {
+    let args = control_args(dir.socket(), "exit");
+    let mut words: Vec<&OsStr> = vec![ssh.as_os_str()];
+    words.extend(args.iter().map(|a| a.as_os_str()));
+    c_strings(&words)
 }
 
 pub fn c_strings(words: &[&OsStr]) -> io::Result<Vec<CString>> {

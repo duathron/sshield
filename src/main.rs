@@ -211,7 +211,15 @@ fn session_run(
     words.extend([OsStr::new("-t"), OsStr::new("--"), request.host.as_os_str()]);
     words.extend(command.map(|c| c.as_os_str()));
     let term = args::session_term(std::env::var_os("TERM").as_deref());
-    pty::run(&login::c_strings(&words)?, term, escape, hook)
+    // If the tool is killed, the monitor of the session ends the shared connection (and with it the login on the host).
+    let on_death = login::exit_words(ssh, dir)?;
+    pty::run(
+        &login::c_strings(&words)?,
+        term,
+        escape,
+        Some(&on_death),
+        hook,
+    )
 }
 
 fn fail(message: &str) -> ExitCode {
