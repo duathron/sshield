@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 from pty_host import IMAGE, IN_CONTAINER, PROMPT, Case, Host, ask, ask_raw, capture, host_env, leave, start, value
+from test_session import Session as Session_
 
 ROOT_POSSIBLE = bool(IMAGE) or (IN_CONTAINER and os.geteuid() == 0)
 UTF8 = "en_US.UTF-8" if sys.platform == "darwin" and not IMAGE else "C.UTF-8"
@@ -416,8 +417,9 @@ def test_the_home_directory_is_written_as_a_tilde_and_only_a_real_prefix_counts(
 
 # --- start files and the other things that a login shell does -----------------------------------------------
 
-needs_bash4 = pytest.mark.skipif(
-    sys.platform == "darwin" and not IMAGE, reason="--ir needs bash 4 on the host; the bash of macOS is 3.2"
+needs_ir = pytest.mark.skipif(
+    (sys.platform == "darwin") or bool(IMAGE),
+    reason="--ir needs bash 4 in the clean path of the host: not the bash 3.2 of macOS, not a bash in /usr/local/bin",
 )
 container_only = pytest.mark.skipif(
     not IN_CONTAINER, reason="needs the files of a Debian host (motd, strace): container"
@@ -444,7 +446,7 @@ def test_the_first_readable_of_the_three_start_files_is_read_and_only_that_one(p
         leave(s.host)
 
 
-@needs_bash4
+@needs_ir
 def test_with_ir_the_start_files_are_not_read_and_without_it_they_are():
     files = {".bash_profile": "WHO=profile\n", ".hushlogin": ""}
     with session(case_for("--ir"), files=files) as s:
@@ -456,7 +458,7 @@ def test_with_ir_the_start_files_are_not_read_and_without_it_they_are():
 
 
 @container_only
-@needs_bash4
+@needs_ir
 def test_the_motd_is_shown_once_before_the_first_prompt_and_not_with_a_hushlogin_or_with_ir():
     text = "The programs included with the Debian GNU/Linux system"
     with session(case_for()) as s:
@@ -608,7 +610,8 @@ READLINE = ("colored-stats", "colored-completion-prefix", "show-all-if-ambiguous
 
 def test_readline_is_set_and_old_bash_says_nothing_about_it():
     with session(case_for()) as s:
-        old = int(value(s.host, "${BASH_VERSINFO[0]}")) < 4  # bash 3.2 does not know the two `colored-` variables
+        # an old readline does not know the two `colored-` variables (`colored-completion-prefix`: bash 4.4)
+        old = value(s.host, "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}") < "44"
         for name in READLINE:
             if not (old and name.startswith("colored-")):
                 assert bound(s, name).endswith("on"), (name, bound(s, name))
@@ -702,3 +705,76 @@ def test_r2_ten_builtins_start_no_program_once_the_prompt_is_there(tmp_path):
 def test_null_control_r2_a_command_substitution_in_the_prompt_starts_a_program(tmp_path):
     programs = run_builtins(case_for(), tmp_path / "strace-red.log", "$(/bin/date)")
     assert any("/bin/date" in line for line in programs), programs
+
+
+# --- the bash of the tool against the bash of plain ssh, on the same account ---------------------------
+
+DUMP = (
+    "{ set -o; shopt; declare -x; alias; declare -F; trap; ulimit -a; umask; bind -p; bind -v; "
+    "declare -p PROMPT_COMMAND HISTFILE HISTSIZE HISTFILESIZE HISTCONTROL HISTTIMEFORMAT IFS; } > %s 2>&1; "
+    "echo DONE-$((6*7))"
+)
+# What the tool sets on purpose, as parts of the lines of the dump; every other line must be the same.
+OWN_VALUES = (
+    "declare -x SSHIELD_SESSION=",  # the name of the session
+    "alias ls=",
+    "alias grep=",
+    "login_shell",  # plain ssh: a login shell
+    "colored-stats",
+    "colored-completion-prefix",
+    "show-all-if-ambiguous",
+    "mark-symlinked-directories",
+    "history-search-",  # up and down search from the start of the line
+    "previous-history",
+    "next-history",
+    "declare -x SHLVL=",
+    "declare -x TERM=",  # the tool maps the name of the terminal (src/args.rs)
+    "declare -x SSH_TTY=",  # the number of the pseudo terminal of this session
+    "declare -x PWD=",
+    "declare -x OLDPWD=",
+    "declare -x _=",
+)
+
+
+def dump_of(tmp_path: Path, client: str, lb, before: str = "") -> list[str]:
+    from real_lab import argv_for
+
+    out = tmp_path / f"dump-{client}-{'null' if before else 'plain'}"
+    with Session_(tmp_path, "", argv=argv_for(client, lb)) as s:
+        time.sleep(3.0)  # the login and the first prompt, whichever it is
+        if before:
+            s.type(before.encode() + b"\r")
+            time.sleep(0.5)
+        s.type((DUMP % out).encode() + b"\r")
+        assert s.expect(b"DONE-42", 20), s.received
+        s.type(b"exit 0\r")
+        s.end(10)
+    return out.read_text(errors="replace").splitlines()
+
+
+def differences(plain: list[str], tool: list[str]) -> list[str]:
+    def own(line: str) -> bool:
+        return any(name in line for name in OWN_VALUES)
+
+    plain = [x.replace("-bash:", "bash:") for x in plain]  # error messages: a login shell has a dash in `$0`
+    tool = [x.replace("-bash:", "bash:") for x in tool]
+    return [f"- {x}" for x in plain if x not in tool and not own(x)] + [
+        f"+ {x}" for x in tool if x not in plain and not own(x)
+    ]
+
+
+@container_only
+def test_the_bash_of_the_tool_is_the_bash_of_plain_ssh_but_for_the_values_of_the_tool(tmp_path):
+    from test_handshake_lab import real_run
+
+    with real_run(tmp_path, None, host_env={"LANG": "C.UTF-8"}) as lb:
+        plain = dump_of(tmp_path, "ssh", lb)
+        tool = dump_of(tmp_path, "shld", lb)
+        red = dump_of(tmp_path, "shld", lb, before="export __shld_one_more=1")
+    assert len(plain) > 100 and len(tool) > 100
+    assert any("login_shell" in x and "on" in x.split() for x in plain), "control: plain ssh is a login shell"
+    assert any("login_shell" in x and "off" in x.split() for x in tool)
+    found = differences(plain, tool)
+    assert found == [], "\n".join(found)
+    # null control: one more variable in the shell of the tool turns the comparison red
+    assert differences(plain, red) == ['+ declare -x __shld_one_more="1"']
