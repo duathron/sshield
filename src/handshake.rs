@@ -103,6 +103,8 @@ enum Event {
     Ack(usize),
     No(String),
     Up,
+    /// From the rc, after `ACK` and before `UP`: the shell cannot keep what the user asked for. The reason is a short code.
+    Cannot(String),
     /// A mark with the right identifier whose body means nothing (yet): it is kept from the terminal and does nothing.
     Other,
 }
@@ -332,11 +334,7 @@ fn soh_event(body: &[u8]) -> Event {
         return Event::No(String::new());
     }
     if let Some(reason) = body.strip_prefix(b"NO:") {
-        let valid = (1..=16).contains(&reason.len())
-            && reason
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-        if valid {
+        if is_code(reason) {
             return Event::No(String::from_utf8_lossy(reason).into_owned());
         }
     }
@@ -345,10 +343,22 @@ fn soh_event(body: &[u8]) -> Event {
 
 fn osc_event(body: &[u8]) -> Event {
     if body == b"UP" {
-        Event::Up
-    } else {
-        Event::Other
+        return Event::Up;
     }
+    match body.strip_prefix(b"NO:") {
+        Some(reason) if is_code(reason) => {
+            Event::Cannot(String::from_utf8_lossy(reason).into_owned())
+        }
+        _ => Event::Other,
+    }
+}
+
+/// A reason as the host writes it: 1 to 16 lower-case letters and digits.
+fn is_code(reason: &[u8]) -> bool {
+    (1..=16).contains(&reason.len())
+        && reason
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 // --- the state machine
@@ -381,6 +391,8 @@ pub struct Handshake {
     decoded_len: usize,
     /// `--ir` and/or `--no-history`: no fallback. The words for the message.
     promise: Option<String>,
+    /// `--tmux`: a plain session does not start it, and the lines about a plain session say so.
+    tmux: bool,
     start: Instant,
     request: Request,
     held: Vec<u8>,
@@ -407,6 +419,7 @@ impl Handshake {
             payload: bootstrap.payload.clone(),
             decoded_len: bootstrap.decoded_len,
             promise,
+            tmux: false,
             start: now,
             request: Request::Open,
             held: Vec::new(),
@@ -420,6 +433,12 @@ impl Handshake {
             notice: false,
             outcome: Outcome::Running,
         }
+    }
+
+    /// The session was asked to open a `tmux` session (`--tmux`).
+    pub fn with_tmux(mut self, tmux: bool) -> Handshake {
+        self.tmux = tmux;
+        self
     }
 
     /// What follows the end of the session of the handshake. `ending` is how `ssh` ended (a signal that asked the tool to end
@@ -441,11 +460,21 @@ impl Handshake {
         }
         let silent = self.request == Request::Open && !self.typed && !self.plain;
         if silent && *ending == Ending::Exit(255) && connected() {
-            return Next::PlainSession(line(
-                "the host did not accept the start command, opening a plain session without prompt and colours",
-            ));
+            return Next::PlainSession(line(&format!(
+                "the host did not accept the start command, opening a plain session without prompt and colours{}",
+                self.tail()
+            )));
         }
         Next::Done
+    }
+
+    /// What the lines about a plain session add when `--tmux` was asked: the `tmux` session was not started.
+    fn tail(&self) -> &'static str {
+        if self.tmux {
+            "; tmux was not started"
+        } else {
+            ""
+        }
     }
 
     fn refusal(&self, reason: &str) -> String {
@@ -466,7 +495,8 @@ impl Handshake {
             Outcome::Refuse(reason.to_string())
         } else {
             Outcome::Retry(line(&format!(
-                "{reason}, opening a plain session without prompt and colours"
+                "{reason}, opening a plain session without prompt and colours{}",
+                self.tail()
             )))
         };
         turn.close = true;
@@ -496,10 +526,11 @@ impl Handshake {
     fn late_notice(&mut self, turn: &mut Turn) {
         if !self.notice {
             self.notice = true;
-            self.tell(
-                "no answer from the host yet: plain session without prompt and colours",
-                turn,
+            let text = format!(
+                "no answer from the host yet: plain session without prompt and colours{}",
+                self.tail()
             );
+            self.tell(&text, turn);
         }
     }
 
@@ -525,6 +556,17 @@ impl Handshake {
                     self.up = true;
                     self.holding = false;
                     self.release_held(turn);
+                }
+            }
+            Event::Cannot(code) => {
+                // Only a promise, only after the payload and before the prompt: anything else is not for this mark.
+                if self.promise.is_some() && self.acked && !self.up {
+                    let reason = match code.as_str() {
+                        "histfile" => "HISTFILE is read-only".to_string(),
+                        "promptcmd" => "PROMPT_COMMAND is read-only".to_string(),
+                        other => format!("the shell cannot keep it ({other})"),
+                    };
+                    self.fail(&reason, turn);
                 }
             }
             Event::Other => {}
@@ -570,7 +612,8 @@ impl Handshake {
             self.notice = true;
             turn.terminal.extend_from_slice(
                 line(&format!(
-                    "{text} on this host: plain session without prompt and colours"
+                    "{text} on this host: plain session without prompt and colours{}",
+                    self.tail()
                 ))
                 .as_bytes(),
             );
@@ -724,6 +767,10 @@ mod tests {
     }
 
     fn rig(promise: Option<&str>) -> Rig {
+        rig_with(promise, false)
+    }
+
+    fn rig_with(promise: Option<&str>, tmux: bool) -> Rig {
         let bootstrap = Bootstrap {
             command: OsString::new(),
             payload: PAYLOAD.to_vec(),
@@ -735,7 +782,7 @@ mod tests {
         Rig {
             ready: bootstrap.ready.as_str().to_string(),
             mark: bootstrap.mark.as_str().to_string(),
-            h: Handshake::new(&bootstrap, promise.map(str::to_string), t0),
+            h: Handshake::new(&bootstrap, promise.map(str::to_string), t0).with_tmux(tmux),
             t0,
         }
     }
@@ -788,6 +835,11 @@ mod tests {
 
         fn up(&self) -> Vec<u8> {
             format!("\x1b]7711;{};UP\x07", self.mark).into_bytes()
+        }
+
+        /// What the rc says when it cannot keep the promise.
+        fn cannot(&self, reason: &str) -> Vec<u8> {
+            format!("\x1b]7711;{};NO:{reason}\x07", self.mark).into_bytes()
         }
 
         fn up_st(&self) -> Vec<u8> {
@@ -1568,6 +1620,139 @@ mod tests {
             r.h.next(&Ending::Signal(15), || panic!("asked")),
             Next::Done
         ));
+    }
+
+    #[test]
+    fn a_promise_that_the_rc_cannot_keep_closes_the_channel_at_once_and_refuses_with_the_reason() {
+        for (code, text) in [
+            ("histfile", "HISTFILE is read-only"),
+            ("promptcmd", "PROMPT_COMMAND is read-only"),
+            ("odd7", "the shell cannot keep it (odd7)"),
+        ] {
+            for promise in ["--no-history", "--ir and --no-history"] {
+                let mut r = rig(Some(promise));
+                r.key(b"ls\r", ms(1));
+                r.handshake();
+                let no = r.cannot(code);
+                let turn = r.out(&no, s(1));
+                assert!(turn.close, "{code}");
+                assert!(turn.terminal.is_empty() && turn.host.is_empty(), "{code}");
+                assert!(r.h.held.is_empty(), "the keys that were held are gone");
+                // The mark that follows (or a late UP) is nothing.
+                let up = r.up();
+                assert_eq!(r.out(&up, s(2)), Turn::default());
+                assert!(!r.h.up);
+                assert_eq!(
+                    r.h.next(&Ending::Signal(9), || panic!("asked")),
+                    Next::Refused(format!(
+                        "shld: {promise} cannot be kept on this host: {text}; no session was opened"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_mark_of_a_promise_that_cannot_be_kept_counts_only_with_a_promise_after_ack_and_before_up()
+     {
+        // Null controls: the same mark in every other place does nothing and is not shown.
+        // without a promise
+        let mut r = rig(None);
+        r.handshake();
+        let no = r.cannot("histfile");
+        assert_eq!(r.out(&no, s(1)), Turn::default());
+        assert!(!r.h.closed());
+        // before ACK: after RDY only, and before RDY
+        let mut r = rig(Some("--no-history"));
+        let no = r.cannot("histfile");
+        assert_eq!(r.out(&no, ms(1)), Turn::default());
+        let rdy = r.rdy();
+        r.out(&rdy, ms(2));
+        assert_eq!(r.out(&no, ms(3)), Turn::default());
+        assert!(!r.h.closed());
+        // after UP
+        let mut r = rig(Some("--no-history"));
+        r.handshake();
+        let up = r.up();
+        r.out(&up, s(1));
+        let no = r.cannot("histfile");
+        assert_eq!(r.out(&no, s(2)), Turn::default());
+        assert!(!r.h.closed());
+        // the reason must be 1 to 16 lower-case letters and digits; any other body means nothing and is not shown
+        for bad in ["", "A;B", "Hist", "a b", "histfile_ro", "0123456789abcdefg"] {
+            let mut r = rig(Some("--no-history"));
+            r.handshake();
+            let raw = r.cannot(bad);
+            let turn = r.out(&raw, s(1));
+            assert!(!r.h.closed(), "{bad:?}");
+            assert_eq!(
+                turn,
+                Turn::default(),
+                "{bad:?}: a mark with a body that means nothing"
+            );
+        }
+        // The control that shows the mark does act: the same place, a valid reason.
+        let mut r = rig(Some("--no-history"));
+        r.handshake();
+        let no = r.cannot("histfile");
+        assert!(r.out(&no, s(1)).close);
+    }
+
+    #[test]
+    fn with_tmux_every_line_about_a_plain_session_says_that_tmux_was_not_started() {
+        let tail = "; tmux was not started";
+        // NO from the host
+        let mut r = rig_with(None, true);
+        let no = r.no("bash");
+        assert_eq!(
+            text(&r.out(&no, ms(1))),
+            format!(
+                "shld: bash cannot be started on this host: plain session without prompt and colours{tail}\r\n"
+            )
+        );
+        // no answer yet
+        let mut r = rig_with(None, true);
+        r.key(b"a", ms(1));
+        let turn = r.tick(s(5));
+        assert!(
+            text(&turn).contains(&format!(
+                "shld: no answer from the host yet: plain session without prompt and colours{tail}\r\n"
+            )),
+            "{}",
+            text(&turn)
+        );
+        // an answer out of order
+        let mut r = rig_with(None, true);
+        r.key(b"x", ms(1));
+        let rdy = r.rdy();
+        r.out(&rdy, ms(2));
+        r.tick(s(8));
+        assert_eq!(
+            r.h.next(&Ending::Signal(9), || true),
+            Next::PlainSession(format!(
+                "shld: the host did not confirm the start in time, opening a plain session without prompt and colours{tail}"
+            ))
+        );
+        // the host did not accept the command
+        let r = rig_with(None, true);
+        assert_eq!(
+            r.h.next(&Ending::Exit(255), || true),
+            Next::PlainSession(format!(
+                "shld: the host did not accept the start command, opening a plain session without prompt and colours{tail}"
+            ))
+        );
+        // Null control: without `--tmux` the same lines have no tail.
+        let r = rig_with(None, false);
+        assert_eq!(
+            r.h.next(&Ending::Exit(255), || true),
+            Next::PlainSession(
+                "shld: the host did not accept the start command, opening a plain session without prompt and colours"
+                    .to_string()
+            )
+        );
+        let mut r = rig_with(None, false);
+        let no = r.no("bash");
+        assert!(!text(&r.out(&no, ms(1))).contains("tmux"));
     }
 
     // --- the rest

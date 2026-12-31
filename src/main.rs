@@ -161,7 +161,8 @@ fn session_over(
         std::env::var_os("NO_COLOR").as_deref(),
     );
     let bootstrap = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth)?;
-    let mut handshake = Handshake::new(&bootstrap, request.modes.promise(), Instant::now());
+    let mut handshake = Handshake::new(&bootstrap, request.modes.promise(), Instant::now())
+        .with_tmux(request.modes.tmux.is_some());
     let first = session_run(
         ssh,
         request,

@@ -223,6 +223,13 @@ fn read_modes(s: &Scan) -> Result<Modes, String> {
                 .to_string(),
         );
     }
+    // The shells inside `tmux` are not started by this tool: they write their history, so the promise would be false.
+    if s.no_history && tmux.is_some() {
+        return Err(
+            "shld: --tmux cannot be combined with --no-history: shells inside tmux write their history"
+                .to_string(),
+        );
+    }
     Ok(Modes {
         ir: s.ir,
         no_history: s.no_history,
@@ -963,10 +970,33 @@ mod tests {
             usage("shld: --tmux cannot be combined with --ir: the session would stay on the host");
         assert_eq!(plan(&["--ir", "--tmux", "a", "web01"]), both);
         assert_eq!(plan(&["--tmux", "a", "--ir", "web01"]), both);
-        // Null control: the same name without `--ir` is fine, and with `--no-history` too.
+        // Null control: the same name without `--ir` is fine.
         assert_eq!(
-            plan(&["--no-history", "--tmux", "a", "web01"]),
-            with_modes(&["web01"], false, true, Some("a"))
+            plan(&["--tmux", "a", "web01"]),
+            with_modes(&["web01"], false, false, Some("a"))
+        );
+    }
+
+    #[test]
+    fn tmux_does_not_go_with_no_history_because_shells_inside_tmux_write_their_history() {
+        let message = usage(
+            "shld: --tmux cannot be combined with --no-history: shells inside tmux write their history",
+        );
+        assert_eq!(plan(&["--no-history", "--tmux", "a", "web01"]), message);
+        assert_eq!(plan(&["--tmux", "a", "--no-history", "web01"]), message);
+        // With `--ir` as well, the message about `--ir` comes first.
+        assert_eq!(
+            plan(&["--ir", "--no-history", "--tmux", "a", "web01"]),
+            usage("shld: --tmux cannot be combined with --ir: the session would stay on the host")
+        );
+        // Null control: each of the two without `--tmux` is fine, and `--tmux` without `--no-history` too.
+        assert_eq!(
+            plan(&["--no-history", "web01"]),
+            with_modes(&["web01"], false, true, None)
+        );
+        assert_eq!(
+            plan(&["--tmux", "a", "web01"]),
+            with_modes(&["web01"], false, false, Some("a"))
         );
     }
 
