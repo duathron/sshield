@@ -1197,4 +1197,64 @@ mod tests {
         }
         reap(pid).unwrap();
     }
+
+    #[test]
+    fn set_nonblocking_sets_the_flag_and_setting_it_again_keeps_it() {
+        let (r, _w) = pipe_cloexec().unwrap();
+        let mut b = [0u8; 4];
+        for _ in 0..2 {
+            set_nonblocking(r.as_raw_fd()).unwrap();
+            assert_eq!(read_once(r.as_raw_fd(), &mut b).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn the_terminal_is_opened_a_second_time_for_a_terminal_and_refused_for_anything_else() {
+        let (_master, slave) = test_pty(&Winsize::unknown());
+        let second = reopen_nonblocking(slave.as_raw_fd()).unwrap();
+        assert_ne!(second.as_raw_fd(), slave.as_raw_fd());
+        // SAFETY: F_GETFL takes no pointer.
+        let flags = unsafe { libc::fcntl(second.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags & libc::O_NONBLOCK != 0, "non-blocking");
+        // SAFETY: F_GETFD takes no pointer.
+        let fd_flags = unsafe { libc::fcntl(second.as_raw_fd(), libc::F_GETFD) };
+        assert!(fd_flags & libc::FD_CLOEXEC != 0, "close-on-exec");
+        let (r, _w) = pipe_cloexec().unwrap();
+        assert!(
+            reopen_nonblocking(r.as_raw_fd()).is_err(),
+            "a pipe is no terminal"
+        );
+    }
+
+    #[test]
+    fn open_at_refuses_a_link_does_not_wait_for_a_pipe_and_closes_on_exec() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("shl-openat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
+        let fifo = CString::new(dir.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let handle = std::fs::File::open(&dir).unwrap();
+        let at = |name: &CStr| open_at(handle.as_raw_fd(), name);
+        let file = at(c"file").unwrap();
+        // SAFETY: F_GETFD takes no pointer.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0, "close-on-exec");
+        assert!(at(c"link").is_err(), "a link is refused");
+        // A pipe with nobody on the other side: without O_NONBLOCK this call would not return.
+        let (done, got) = std::sync::mpsc::channel();
+        let raw = handle.as_raw_fd();
+        std::thread::spawn(move || {
+            let _ = done.send(open_at(raw, c"fifo").is_ok());
+        });
+        assert_eq!(
+            got.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "the open of a pipe waited"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1376,7 +1376,7 @@ mod tests {
             let (mut s, _rig) = rig(&mut sink);
             s.ssh = Some(child);
             s.terminate(sig);
-            s.terminate(libc::SIGUSR1);
+            s.terminate(libc::SIGWINCH);
             assert_eq!(
                 s.killed, sig,
                 "the first signal is the one the tool ends by"

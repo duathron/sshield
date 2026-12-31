@@ -445,4 +445,27 @@ mod tests {
         drop(made);
         assert!(dir.join("notes").exists() && dir.join("lock").exists());
     }
+
+    #[test]
+    fn when_the_socket_cannot_be_removed_the_lock_stays_to_mark_the_leftover() {
+        let base = Base::new();
+        let dir = base.dir(&name("00000031"));
+        File::create(dir.join("lock")).unwrap();
+        fs::create_dir(dir.join("s")).unwrap(); // a directory cannot be taken off with `unlinkat`
+        let handle = open_directory(&dir).unwrap();
+        remove(&dir, &handle);
+        assert!(dir.join("lock").exists(), "the lock goes last");
+        assert!(dir.join("s").exists());
+    }
+
+    #[test]
+    fn a_directory_with_only_the_two_names_is_taken_off() {
+        let base = Base::new();
+        let dir = base.dir(&name("00000032"));
+        File::create(dir.join("lock")).unwrap();
+        File::create(dir.join("s")).unwrap();
+        let handle = open_directory(&dir).unwrap();
+        remove(&dir, &handle);
+        assert!(!dir.exists());
+    }
 }
