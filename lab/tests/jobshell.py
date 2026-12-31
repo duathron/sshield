@@ -1,12 +1,13 @@
 """A stand-in for a shell with job control, for test_session.py. Python 3.12+, standard library only.
 
-    jobshell.py REPORT_FD COMMAND_FD [--bg] [--keep FD]... [--ignore SIG]... -- PROGRAM [ARG...]
+    jobshell.py REPORT_FD COMMAND_FD [--bg] [--keep FD]... [--ignore SIG]... [--block SIG]... -- PROGRAM [ARG...]
 
 It is the leader of a session whose controlling terminal is its standard input, and it stays alive until the test closes
 COMMAND_FD, so the terminal is still there when the job has ended (a terminal is hung up when its session leader ends).
 It starts PROGRAM in a process group of its own: the foreground group of the terminal, or with `--bg` NOT the
 foreground group (a job that was started with `&`). `--keep FD` passes a descriptor of the test on to the job.
-`--ignore SIG` starts it with that signal ignored.
+`--ignore SIG` starts it with that signal ignored, `--block SIG` with that signal blocked in its mask (what the
+caller leaves for a program that it starts between SIG_BLOCK and SIG_UNBLOCK).
 
 It tells the test over REPORT_FD (one line each): `PID n` (of the job), `STOPPED`, `FG` (after the command below),
 `EXIT n` or `SIGNALED n`. The test tells it over COMMAND_FD (one line each): `fg` (give the job the terminal and
@@ -36,6 +37,7 @@ def main() -> int:
     background = "--bg" in options
     keep = tuple(int(options[i + 1]) for i, word in enumerate(options) if word == "--keep")
     ignore = tuple(int(options[i + 1]) for i, word in enumerate(options) if word == "--ignore")
+    block = {int(options[i + 1]) for i, word in enumerate(options) if word == "--block"}
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     signal.signal(signal.SIGTTOU, signal.SIG_IGN)  # a shell may hand the terminal to a group; the job may not
 
@@ -48,6 +50,7 @@ def main() -> int:
         signal.signal(signal.SIGTTOU, signal.SIG_DFL)
         for number in ignore:  # what `nohup` or a shell with `trap '' SIG` leaves for the job
             signal.signal(number, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_SETMASK, block)
 
     job = subprocess.Popen(program, process_group=0, pass_fds=keep, preexec_fn=in_the_child)  # noqa: S603
     say(report, f"PID {job.pid}")

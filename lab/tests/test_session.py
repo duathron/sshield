@@ -110,6 +110,7 @@ class Session:
         argv: list[str] | None = None,
         env_extra: dict[str, str] | None = None,
         ignore: tuple[int, ...] = (),
+        block: tuple[int, ...] = (),
     ):
         """`argv` replaces the command (`shld` or plain `ssh` against the lab sshd, with the real `ssh` found in PATH);
         by default it is `shld` with the stand-in for `ssh`."""
@@ -137,6 +138,7 @@ class Session:
         command = [sys.executable, str(JOBSHELL), str(reports_w), str(commands_r), *(["--bg"] if background else [])]
         command += [
             *(f for sig in ignore for f in ("--ignore", str(int(sig)))),
+            *(f for sig in block for f in ("--block", str(int(sig)))),
             *keep,
             "--",
             *(argv or [shld(), "-F", str(directory / "config"), "lab"]),

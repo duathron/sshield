@@ -751,6 +751,18 @@ pub fn continued_within(pid: Pid, ms: u64) -> bool {
     false
 }
 
+/// No signal blocked: a child of a test starts from here, whatever mask the caller of the tests had (the pre-push hook
+/// blocks SIGTERM and SIGINT around the checks). For the tests.
+#[cfg(test)]
+pub fn unblock_all() {
+    // SAFETY: sigset_t is a plain C struct; all zero bytes are a valid value that sigemptyset then sets.
+    let mut none: libc::sigset_t = unsafe { zeroed() };
+    // SAFETY: `none` is a valid sigset_t to fill.
+    unsafe { libc::sigemptyset(&mut none) };
+    // SAFETY: `none` is a valid sigset_t.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &none, null_mut()) };
+}
+
 /// Wait until a signal comes. For the tests.
 #[cfg(test)]
 pub fn wait_for_a_signal() {
