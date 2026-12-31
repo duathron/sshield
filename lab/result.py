@@ -43,10 +43,17 @@ STEPS = (
     "linux-shld-run",
     "linux-shld-repeat",
     "linux-screens",
+    "hosts-build",  # the images of the host lab (lab/hostimage); uses the network for the packages
+    "hosts",  # H1: lab/hosts.py, eight real systems and the one without bash
+    "residue",  # R1: lab/residue.py, what a session leaves on the host
+    "latency",  # L1: lab/latency.py, runs alone
 )
 # Lists of earlier runs. A result file of one of them stays valid for `check PART`; a result file that a change adds or
 # edits (`check-changed`) must hold the current list.
-LEGACY_STEPS = (("mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix"),)
+LEGACY_STEPS = (
+    ("mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix"),
+    STEPS[:15],  # T1: the lab without the host lab
+)
 PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 

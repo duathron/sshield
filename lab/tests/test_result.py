@@ -169,10 +169,10 @@ def test_check_no_rows_exits_1(repo: Path) -> None:
 
 def test_the_step_names_are_the_steps_of_full_sh_in_order() -> None:
     """One definition (result.STEPS); full.sh must run exactly these, each once, in this order."""
-    ran = re.findall(r"^run_step (\S+) ", FULL_SH.read_text(), re.MULTILINE)
+    ran = re.findall(r"^(?:run_step|start_step) (\S+) ", FULL_SH.read_text(), re.MULTILINE)
     assert ran == list(result.STEPS)
-    assert len(result.STEPS) == 15
-    assert len(set(result.STEPS)) == 15
+    assert len(result.STEPS) == 19
+    assert len(set(result.STEPS)) == 19
 
 
 def test_the_run_against_ssh_forced_is_a_step_of_both_systems() -> None:
@@ -191,6 +191,22 @@ def test_the_steps_of_the_shld_target_are_there_for_both_systems() -> None:
     assert "linux-shld-build" in result.STEPS
     assert result.STEPS.index("mac-build") < result.STEPS.index("mac-shld-run")
     assert result.STEPS.index("linux-shld-build") < result.STEPS.index("linux-shld-run")
+
+
+def test_the_steps_of_the_host_lab_come_after_the_rest_and_the_login_time_is_last() -> None:
+    steps = list(result.STEPS)
+    assert steps[-4:] == ["hosts-build", "hosts", "residue", "latency"]
+    assert steps[-5] == "linux-screens"
+
+
+def test_the_host_steps_run_beside_each_other_and_the_login_time_runs_alone() -> None:
+    """L1 measures time: it starts only after the two steps beside each other have ended."""
+    text = FULL_SH.read_text()
+    assert text.index("start_step hosts ") < text.index("start_step residue ") < text.index("await_steps hosts residue")
+    assert text.index("await_steps hosts residue") < text.index("run_step latency ")
+    assert "start_step latency" not in text
+    assert len(re.findall(r"^start_step ", text, re.MULTILINE)) == 2
+    assert len(re.findall(r"^await_steps ", text, re.MULTILINE)) == 1
 
 
 def test_check_accepts_the_full_list(repo: Path) -> None:
@@ -221,13 +237,50 @@ def test_check_rejects_anything_but_the_full_list_of_steps(repo: Path, steps: li
 
 
 LEGACY = ["mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix"]
+T1_STEPS = [
+    "mac-build",
+    "mac-run",
+    "mac-forced",
+    "mac-matrix",
+    "mac-shld-run",
+    "mac-shld-repeat",
+    "mac-screens",
+    "linux-build",
+    "linux-shld-build",
+    "linux-run",
+    "linux-forced",
+    "linux-matrix",
+    "linux-shld-run",
+    "linux-shld-repeat",
+    "linux-screens",
+]
 
 
 def test_a_result_of_the_earlier_five_steps_stays_valid_for_check(repo: Path) -> None:
     """Old result files (lab/results/T0.json) have the five steps of the first version of full.sh."""
     write_result(repo, "T0", result.tree_hash(repo), steps=LEGACY)
     assert run_result(repo, "check", "T0").returncode == 0
-    assert [list(old) for old in result.LEGACY_STEPS] == [LEGACY]
+    assert [list(old) for old in result.LEGACY_STEPS] == [LEGACY, T1_STEPS]
+
+
+def test_a_result_of_the_fifteen_steps_of_the_part_before_stays_valid_for_check_but_not_for_a_new_one(
+    repo: Path,
+) -> None:
+    """lab/results/T1.json has the fifteen steps of the lab without the host lab: `check` takes it, a result that a
+    change adds or edits must have the current list."""
+    write_result(repo, "T1", result.tree_hash(repo), steps=T1_STEPS)
+    assert run_result(repo, "check", "T1").returncode == 0
+    set_origin_main(repo)
+    write_result(repo, "T9", result.tree_hash(repo), steps=T1_STEPS)
+    commit_all(repo)
+    p = run_result(repo, "check-changed", "origin/main")
+    assert p.returncode == 1
+    assert "steps" in p.stderr
+
+
+def test_the_shipped_result_file_of_the_part_before_has_the_fifteen_steps() -> None:
+    data = json.loads((LAB_DIR / "results" / "T1.json").read_text())
+    assert [r["step"] for r in data["rows"]] == T1_STEPS
 
 
 def test_the_shipped_result_file_has_a_step_list_that_check_accepts() -> None:
@@ -540,8 +593,11 @@ PY_SHIM = """#!/bin/sh
 # Pretend python for the lab steps: run.py, matrix.py and screens.py do nothing (or change the tree); result.py is the
 # real one. Every call is logged with the SHLD_BIN it sees.
 case "$1" in
-lab/run.py | lab/matrix.py | lab/screens.py)
+lab/run.py | lab/matrix.py | lab/screens.py | lab/hosts.py | lab/residue.py | lab/latency.py)
     echo "py $* SHLD_BIN=${SHLD_BIN:-unset}" >>"$SHIELD_TEST_LOG"
+    if [ "${SHIELD_TEST_ACTION:-}" = fail-hosts ] && [ "$1" = lab/hosts.py ] && [ "$2" = --parallel ]; then
+        exit 1
+    fi
     if [ "$1" = lab/matrix.py ]; then
         case "${SHIELD_TEST_ACTION:-}" in
         edit) echo changed >>a.txt ;;
@@ -603,7 +659,13 @@ def test_full_runs_the_steps_for_the_shld_target_in_this_order(repo: Path, tmp_p
     build_linux = calls[8]  # lab/build-linux.sh: the one step that has the network, so no `--network none`
     assert build_linux.startswith("docker run --rm -v ") and "rust:" in build_linux
     assert "--network" not in build_linux
-    assert calls[:8] + calls[9:] == [
+    beside = calls[-3:-1]  # hosts and residue run beside each other: their lines come in either order
+    assert sorted(beside) == [
+        "py lab/hosts.py --parallel 3 SHLD_BIN=unset",
+        "py lab/residue.py --parallel 2 SHLD_BIN=unset",
+    ]
+    assert calls[-1] == "py lab/latency.py SHLD_BIN=unset"  # alone, after both
+    assert calls[:8] + calls[9:-3] == [
         "cargo build --locked",
         "py lab/run.py --server loopback --target ssh SHLD_BIN=unset",
         "py lab/run.py --server loopback --target ssh-forced SHLD_BIN=unset",
@@ -618,6 +680,7 @@ def test_full_runs_the_steps_for_the_shld_target_in_this_order(repo: Path, tmp_p
         f"{container} lab/run.py --server inetd --target shld",
         f"{container} lab/run.py --server inetd --target shld --repeat 50",
         f"{container} lab/screens.py --server inetd --target shld",
+        "py lab/hosts.py --build-only SHLD_BIN=unset",
     ]
 
 
@@ -629,6 +692,16 @@ def test_full_whole_run_writes_a_result_for_the_tree_it_tested(repo: Path, tmp_p
     data = json.loads((resdir / "T0.json").read_text())
     assert data["tree"] == before
     assert [r["step"] for r in data["rows"]] == list(result.STEPS)
+
+
+def test_a_step_beside_another_that_fails_makes_the_run_red_and_writes_no_result(repo: Path, tmp_path: Path) -> None:
+    p, resdir = run_full_whole(repo, tmp_path, "fail-hosts")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "step hosts exit 1" in p.stdout
+    assert "step residue exit 0" in p.stdout  # the other one ran to its end, and is recorded
+    assert "step latency exit 0" in p.stdout
+    assert "a step failed" in p.stderr
+    assert not (resdir / "T0.json").exists()
 
 
 @pytest.mark.parametrize("action", ["edit", "stage", "untracked", "commit"])
