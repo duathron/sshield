@@ -3,6 +3,8 @@ mod login;
 mod pty;
 mod runtime_dir;
 mod ssh;
+#[cfg(test)]
+mod testdir;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::IsTerminal;
@@ -87,6 +89,9 @@ fn run_session(ssh: &Path, request: &Request, escape: Option<u8>) -> ExitCode {
 
 fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<Ending, String> {
     let own = |e: std::io::Error| format!("shld: {e}");
+    // The memory of the tool and of every program it starts for the session holds text of it: no core file, whatever a
+    // signal does by default. The children inherit the limit; the hard limit stays. First of all.
+    let _ = pty::sys::forbid_core_file();
     // First, so that no signal ends the tool while there is something to remove. Dropped after the directory.
     let _signals = pty::Signals::install().map_err(own)?;
     let dir = RuntimeDir::create()
@@ -104,12 +109,14 @@ fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<E
         }
     };
     login::close(ssh, &dir);
-    // A failed login ends the way `ssh` ended, also after Ctrl-C. SIGTERM and SIGHUP end the tool by that signal, and so
-    // does any of the four once the login is through.
-    match (pty::killed(), &result) {
-        (Some(sig @ (pty::sys::SIGTERM | pty::sys::SIGHUP)), _)
-        | (Some(sig), Ok(Ending::Exit(0))) => Ok(Ending::Signal(sig)),
-        _ => result,
+    // A failed login ends the way `ssh` ended, also after Ctrl-C; the rest is decided in one place.
+    let killed = pty::killed();
+    match result {
+        Ok(ending) => Ok(pty::ending_after(killed, ending, false)),
+        Err(_) if matches!(killed, Some(pty::sys::SIGTERM | pty::sys::SIGHUP)) => {
+            Ok(pty::ending_after(killed, Ending::Exit(255), false))
+        }
+        Err(message) => Err(message),
     }
 }
 

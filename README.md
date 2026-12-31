@@ -47,10 +47,15 @@ All of these are measured in the lab (`lab/`) or follow from the code.
   directory under `/tmp`). Because of that the escapes `~C` and `~&` answer with the refusal of OpenSSH for shared
   connections (`~C escape not available to multiplexed sessions`, `~& escape not available to multiplexed sessions`).
 - The last line of a session reads `Shared connection to HOST closed.` instead of `Connection to HOST closed.`.
-- After SIGHUP, SIGINT, SIGQUIT and SIGTERM the tool ends by the same signal (status 129, 130, 131 and 143), where plain
-  `ssh` ends with 255. `shld` sets its own core limit to 0 first: it leaves no core file, which would hold text of the
-  session. SIGHUP, SIGINT and SIGTERM sent to the tool during a session go on to its `ssh`; SIGQUIT goes on as SIGTERM,
-  so that the `ssh` of the session writes no core file either.
+- A signal sent to the tool during a session (SIGHUP, SIGINT, SIGQUIT or SIGTERM) goes on to its `ssh`, and the tool ends
+  by the same signal (status 129, 130, 131 and 143), where plain `ssh` ends with 255. At the login it is different for
+  SIGINT and SIGQUIT: Ctrl-C at the password or passphrase prompt ends with 255, as with `ssh`; SIGHUP and SIGTERM end the
+  tool by the signal at the login too.
+- `shld` sets the core limit to 0 (the soft limit; the hard limit stays) when a session starts, so no core file holds
+  text of the session. The `ssh` of the login, of the shared connection and of the session, and the programs that they
+  start (`ProxyCommand`, `LocalCommand`), inherit it. Where core dumps go to a program (`core_pattern` with a pipe),
+  that program decides: the kernel does not apply the limit there. Pass-through to plain `ssh` keeps the limit of the
+  caller.
 - `kill -INT` or `kill -QUIT` sent to `shld` alone, during the login, is not passed on to the login `ssh`; SIGTERM and
   SIGHUP are. Ctrl-C at the keyboard works as with plain `ssh`.
 - `LocalCommand` runs once, at the login, not again for the session.

@@ -50,6 +50,9 @@ pub fn configuration(ssh: &Path, ssh_args: &[OsString], host: &OsStr) -> Option<
     output.status.success().then_some(output.stdout)
 }
 
+/// How long the shared connection may take to end (`-O exit`): at the end of a login, and for one a killed tool left.
+pub const EXIT_LIMIT: Duration = Duration::from_secs(2);
+
 /// Whether a signal that asks the tool to end cuts the wait of `control` short.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
@@ -104,8 +107,7 @@ mod tests {
 
     /// A program in a directory of its own that stands in for `ssh`: it runs `body` as a shell script.
     fn stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
-        let dir = PathBuf::from(format!("/tmp/shl-ssh-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::fresh(&format!("shl-ssh-{name}-"));
         let program = dir.join("ssh");
         std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();

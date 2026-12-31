@@ -62,9 +62,11 @@ pub fn run(
     sys::set_nonblocking(wake_r.as_raw_fd())?;
     sys::set_nonblocking(wake_w.as_raw_fd())?;
     PENDING.store(0, Ordering::SeqCst);
-    WAKE_FD.store(wake_w.as_raw_fd(), Ordering::SeqCst);
+    // From here on, whichever way `run` is left, `wiring` puts the signals and the wake-up number back.
+    let wiring = Wiring { original, wake_w };
+    WAKE_FD.store(wiring.wake_w.as_raw_fd(), Ordering::SeqCst);
     // A signal that was ignored when the tool started stays ignored, like it does for `ssh` (`nohup`).
-    for (sig, was) in CAUGHT.iter().zip(original.caught.iter()) {
+    for (sig, was) in CAUGHT.iter().zip(wiring.original.caught.iter()) {
         if !was.is_ignored() {
             sys::set_handler(*sig, on_signal)?;
         }
@@ -99,12 +101,12 @@ pub fn run(
             ev_r: ev_r.as_raw_fd(),
             ack_w: ack_w.as_raw_fd(),
             wake_r: wake_r.as_raw_fd(),
-            wake_w: wake_w.as_raw_fd(),
+            wake_w: wiring.wake_w.as_raw_fd(),
             slave: slave.as_raw_fd(),
             ev_w: ev_w.as_raw_fd(),
             ack_r: ack_r.as_raw_fd(),
             exec: &exec,
-            original: &original,
+            original: &wiring.original,
             mask: &mask,
         };
         monitor_process(&child);
@@ -113,13 +115,12 @@ pub fn run(
     drop((slave, ev_w, ack_r));
 
     let mut state = State {
+        wiring,
         term,
         master,
         events: ev_r,
         ack: Some(ack_w),
-        original,
         wake: wake_r,
-        _wake_w: wake_w,
         out,
         monitor,
         ssh: None,
@@ -321,6 +322,22 @@ const CAUGHT: [c_int; 6] = [
     sys::SIGWINCH,
     sys::SIGTSTP,
 ];
+
+/// What the signal handlers of the main process rest on, and the one owner that undoes it: the write end of the wake-up
+/// pipe (the handler knows its number, `WAKE_FD`) and the dispositions the signals had before. On every way out of `run`,
+/// early returns included, the signals are as they were and the number is forgotten first, so that no handler writes to a
+/// descriptor that is closed or has been reused.
+struct Wiring {
+    original: Original,
+    wake_w: OwnedFd,
+}
+
+impl Drop for Wiring {
+    fn drop(&mut self) {
+        WAKE_FD.store(-1, Ordering::SeqCst);
+        self.original.restore_all();
+    }
+}
 
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -544,14 +561,14 @@ const I_EVENTS: usize = 3;
 const I_WAKE: usize = 4;
 
 struct State<'a> {
+    /// First: dropped first, the signals go back before the terminal does.
+    wiring: Wiring,
     term: TermGuard,
     master: OwnedFd,
     events: OwnedFd,
     /// The write side of the pipe that tells the monitor it may reap `ssh`: closing it is the message.
     ack: Option<OwnedFd>,
-    original: Original,
     wake: OwnedFd,
-    _wake_w: OwnedFd,
     out: Output,
     monitor: sys::Pid,
     /// The pid of `ssh` while it is known and has not ended: the only process this tool sends signals to.
@@ -574,14 +591,6 @@ struct State<'a> {
     escape: Escape,
     sink: &'a mut dyn FnMut(&[u8]),
     event_bytes: Vec<u8>,
-}
-
-impl Drop for State<'_> {
-    /// The handlers must not write to a descriptor that is closed, or reused, after this; and the signals are as they were.
-    fn drop(&mut self) {
-        WAKE_FD.store(-1, Ordering::SeqCst);
-        self.original.restore_all();
-    }
 }
 
 impl State<'_> {
@@ -694,11 +703,10 @@ impl State<'_> {
         }
     }
 
-    /// The signal goes on to `ssh` (SIGQUIT as SIGTERM, see `for_ssh`), and so does SIGCONT: a stopped process gets a
-    /// signal only when it continues.
+    /// The signal goes on to `ssh`, and so does SIGCONT: a stopped process gets a signal only when it continues.
     fn forward(&self, sig: c_int) {
         if let Some(pid) = self.ssh {
-            let _ = sys::kill(pid, for_ssh(sig));
+            let _ = sys::kill(pid, sig);
             let _ = sys::kill(pid, sys::SIGCONT);
         }
     }
@@ -706,7 +714,7 @@ impl State<'_> {
     /// Hand the terminal back, stop like a job, and take the terminal again after `fg`: raw mode and size first.
     fn suspend(&mut self) -> io::Result<()> {
         self.term.leave_raw();
-        let after = match self.original.of(sys::SIGTSTP) {
+        let after = match self.wiring.original.of(sys::SIGTSTP) {
             Some(was) if was.is_ignored() => *was,
             _ => sys::Disposition::caught(on_signal),
         };
@@ -718,7 +726,8 @@ impl State<'_> {
     }
 
     fn tstp_ignored(&self) -> bool {
-        self.original
+        self.wiring
+            .original
             .of(sys::SIGTSTP)
             .is_some_and(sys::Disposition::is_ignored)
     }
@@ -855,25 +864,27 @@ impl State<'_> {
 
     fn finish(self) -> io::Result<Ending> {
         let _ = sys::reap(self.monitor);
-        if self.killed != 0 {
-            return Ok(Ending::Signal(self.killed));
-        }
-        Ok(match self.ended.map(sys::decode) {
+        let ended = match self.ended.map(sys::decode) {
             Some(sys::Ended::Signal(sig)) => Ending::Signal(sig),
             Some(sys::Ended::Exit(code)) => Ending::Exit(code),
             None => Ending::Exit(255),
-        })
+        };
+        Ok(ending_after(
+            Some(self.killed).filter(|s| *s != 0),
+            ended,
+            true,
+        ))
     }
 }
 
-/// The signal that `ssh` gets for one that the tool got. SIGQUIT becomes SIGTERM: `ssh` over a shared connection does not
-/// catch SIGQUIT, and its default action writes a core file with text of the session. The tool itself still ends by the
-/// signal it got.
-fn for_ssh(sig: c_int) -> c_int {
-    if sig == sys::SIGQUIT {
-        sys::SIGTERM
-    } else {
-        sig
+/// How the tool ends, given the first signal that asked it to end and how `ssh` ended: the one place that decides.
+/// SIGTERM and SIGHUP end it by that signal, whatever `ssh` did. SIGINT and SIGQUIT do too once the session runs
+/// (`in_session`); at the login `ssh` ends the same way after Ctrl-C, and its status is kept, unless it is 0.
+pub fn ending_after(killed: Option<c_int>, ended: Ending, in_session: bool) -> Ending {
+    match killed {
+        Some(sig @ (sys::SIGTERM | sys::SIGHUP)) => Ending::Signal(sig),
+        Some(sig) if in_session || ended == Ending::Exit(0) => Ending::Signal(sig),
+        _ => ended,
     }
 }
 
@@ -896,8 +907,6 @@ pub fn end_like(ending: Ending) -> ExitCode {
     match ending {
         Ending::Exit(code) => ExitCode::from(exit_status(code)),
         Ending::Signal(sig) => {
-            // The memory holds text of the session: no core file, whatever the signal does by default.
-            let _ = sys::forbid_core_file();
             let _ = sys::set_default(sig);
             let _ = sys::raise(sig);
             ExitCode::from(shell_status(sig))
@@ -1038,14 +1047,6 @@ mod tests {
     }
 
     #[test]
-    fn ssh_gets_sigterm_for_sigquit_and_the_other_signals_as_they_are() {
-        assert_eq!(for_ssh(sys::SIGQUIT), sys::SIGTERM);
-        for sig in [sys::SIGHUP, sys::SIGTERM, sys::SIGINT] {
-            assert_eq!(for_ssh(sig), sig);
-        }
-    }
-
-    #[test]
     fn a_signal_in_the_wake_up_pipe_is_a_bit_and_a_byte() {
         // In a child: `WAKE_FD` and `PENDING` belong to the process, and every `State` that another test drops sets
         // `WAKE_FD` back to -1.
@@ -1059,6 +1060,73 @@ mod tests {
             let mut b = [0u8; 4];
             assert_eq!(sys::read(r.as_raw_fd(), &mut b).unwrap(), 1);
             true
+        }));
+    }
+
+    #[test]
+    fn ending_after_decides_by_signal_and_place() {
+        use libc::{SIGHUP as H, SIGINT as I, SIGQUIT as Q, SIGTERM as T};
+        let (sig, exit) = (Ending::Signal, Ending::Exit);
+        for in_session in [false, true] {
+            assert_eq!(
+                ending_after(None, exit(7), in_session),
+                exit(7),
+                "no signal"
+            );
+            assert_eq!(ending_after(None, sig(9), in_session), sig(9));
+            for s in [T, H] {
+                for ended in [exit(0), exit(255), sig(9)] {
+                    assert_eq!(ending_after(Some(s), ended, in_session), sig(s));
+                }
+            }
+            for s in [I, Q] {
+                assert_eq!(ending_after(Some(s), exit(0), in_session), sig(s));
+            }
+        }
+        for s in [I, Q] {
+            assert_eq!(
+                ending_after(Some(s), exit(255), false),
+                exit(255),
+                "login: the status of ssh"
+            );
+            assert_eq!(ending_after(Some(s), sig(9), false), sig(9));
+            assert_eq!(
+                ending_after(Some(s), exit(255), true),
+                sig(s),
+                "session: the signal"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wake_up_descriptor_is_forgotten_when_its_pipe_end_is_dropped_and_when_run_is_left_early()
+    {
+        ok_child(in_child(|| {
+            let (_r, w) = sys::pipe_cloexec().unwrap();
+            let end = Wiring {
+                original: Original::read().unwrap(),
+                wake_w: w,
+            };
+            WAKE_FD.store(end.wake_w.as_raw_fd(), Ordering::SeqCst);
+            drop(end);
+            WAKE_FD.load(Ordering::SeqCst) == -1
+        }));
+        // `run` asked to end before it starts anything: it returns after the pipe is made and the number is stored.
+        ok_child(in_child(|| {
+            let (_master, slave) = sys::test_pty(&size());
+            if sys::dup2(slave.as_raw_fd(), sys::STDIN).is_err() {
+                return false;
+            }
+            KILLED.store(sys::SIGTERM, Ordering::SeqCst);
+            let argv = [CString::new("/bin/true").unwrap_or_default()];
+            let mut sink = ignore;
+            let ended = run(&argv, "xterm", None, &mut sink);
+            let back = |sig| sys::disposition(sig).is_ok_and(|d| d.is_default());
+            matches!(ended, Ok(Ending::Signal(sys::SIGTERM)))
+                && WAKE_FD.load(Ordering::SeqCst) == -1
+                && back(sys::SIGWINCH)
+                && back(sys::SIGTSTP)
+                && back(sys::SIGHUP)
         }));
     }
 
@@ -1084,13 +1152,15 @@ mod tests {
         sys::set_nonblocking(out_r.as_raw_fd()).unwrap();
         sys::set_nonblocking(out_w.as_raw_fd()).unwrap();
         let state = State {
+            wiring: Wiring {
+                original: Original::read().unwrap(),
+                wake_w,
+            },
             term,
             master,
             events,
             ack: None,
-            original: Original::read().unwrap(),
             wake,
-            _wake_w: wake_w,
             out: Output {
                 fd: out_w.as_raw_fd(),
                 _own: Some(out_w),
@@ -1267,7 +1337,7 @@ mod tests {
         let mut buf = vec![0u8; 64];
         let mut b = [0u8; 8];
         for revents in [libc::POLLIN, libc::POLLHUP, libc::POLLERR, libc::POLLNVAL] {
-            sys::write(s._wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
+            sys::write(s.wiring.wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
             s.dispatch(&fds_with(I_WAKE, 0), &mut buf).unwrap();
             let left = sys::read_once(s.wake.as_raw_fd(), &mut b).unwrap();
             assert!(left.is_some(), "revents 0 must leave it alone");
@@ -1285,7 +1355,7 @@ mod tests {
         let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
-        sys::write(s._wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
+        sys::write(s.wiring.wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
         s.drain_wake();
         let mut b = [0u8; 8];
         assert_eq!(sys::read_once(s.wake.as_raw_fd(), &mut b).unwrap(), None);
@@ -1375,6 +1445,92 @@ mod tests {
         }
     }
 
+    extern "C" fn nothing(_sig: c_int) {}
+
+    #[test]
+    fn handlers_are_put_back_on_an_early_return_of_run_and_not_before() {
+        // Null control: while `run` is going, SIGWINCH is caught. It ends by the first signal, after the handlers are set.
+        ok_child(in_child(|| {
+            let (_r, w) = sys::pipe_cloexec().unwrap();
+            let wiring = Wiring {
+                original: Original::read().unwrap(),
+                wake_w: w,
+            };
+            sys::set_handler(sys::SIGWINCH, on_signal).unwrap();
+            let caught = sys::disposition(sys::SIGWINCH).is_ok_and(|d| d.is_caught_by(on_signal));
+            drop(wiring);
+            caught && sys::disposition(sys::SIGWINCH).is_ok_and(|d| d.is_default())
+        }));
+    }
+
+    #[test]
+    fn a_signal_or_an_empty_stdin_is_not_the_end_of_the_input() {
+        ok_child(in_child(|| {
+            let (r, w) = sys::pipe_cloexec().unwrap();
+            sys::set_nonblocking(r.as_raw_fd()).unwrap();
+            if sys::dup2(r.as_raw_fd(), sys::STDIN).is_err() {
+                return false;
+            }
+            let mut sink = ignore;
+            let (mut s, _rig) = rig(&mut sink);
+            let mut buf = vec![0u8; READ_SIZE];
+            // would block: nothing typed yet
+            s.read_keyboard(&mut buf).unwrap();
+            let empty_is_open = s.stdin_open;
+            // null control: something typed arrives, and the end of the pipe is the end
+            sys::write(w.as_raw_fd(), b"x").unwrap();
+            s.read_keyboard(&mut buf).unwrap();
+            let typed = !s.in_q.is_empty() && s.stdin_open;
+            drop(w);
+            s.read_keyboard(&mut buf).unwrap();
+            let end_is_end = !s.stdin_open;
+            // a signal interrupts a read that waits
+            let (r2, _w2) = sys::pipe_cloexec().unwrap();
+            if sys::dup2(r2.as_raw_fd(), sys::STDIN).is_err() {
+                return false;
+            }
+            s.stdin_open = true;
+            sys::alarm_after(1);
+            sys::set_handler(libc::SIGALRM, nothing).unwrap();
+            s.read_keyboard(&mut buf).unwrap();
+            empty_is_open && typed && end_is_end && s.stdin_open
+        }));
+    }
+
+    #[test]
+    fn a_stopped_ssh_gets_the_signal_that_forward_sends() {
+        let _own = own_descriptors();
+        for sig in [libc::SIGTERM, libc::SIGHUP] {
+            let child = idle_child();
+            sys::kill(child, libc::SIGSTOP).unwrap();
+            while !matches!(sys::peek_child(child), Ok(sys::Peek::Stopped)) {}
+            let mut sink = ignore;
+            let (mut s, _rig) = rig(&mut sink);
+            s.ssh = Some(child);
+            s.forward(sig);
+            assert_eq!(
+                super::support::outcome(child),
+                Some(sys::Ended::Signal(sig)),
+                "signal {sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_writes_to_the_terminal_when_it_hangs_up_as_when_it_can_take_data() {
+        let _own = own_descriptors();
+        let mut sink = ignore;
+        let (mut s, rig) = rig(&mut sink);
+        let mut buf = vec![0u8; 64];
+        for revents in [libc::POLLHUP, libc::POLLERR, libc::POLLNVAL] {
+            s.out_q.push(b"hello");
+            s.dispatch(&fds_with(I_OUT, revents), &mut buf).unwrap();
+            assert!(s.out_q.is_empty(), "revents {revents}: the write was tried");
+            let mut got = [0u8; 16];
+            let _ = sys::read_once(rig.out_r.as_raw_fd(), &mut got);
+        }
+    }
+
     // --- signals and the reports of the monitor
 
     #[test]
@@ -1384,7 +1540,7 @@ mod tests {
             (libc::SIGTERM, libc::SIGTERM),
             (libc::SIGHUP, libc::SIGHUP),
             (libc::SIGINT, libc::SIGINT),
-            (libc::SIGQUIT, libc::SIGTERM),
+            (libc::SIGQUIT, libc::SIGQUIT),
         ] {
             let child = idle_child();
             let mut sink = ignore;

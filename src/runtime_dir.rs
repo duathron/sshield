@@ -18,8 +18,6 @@ const LOCK: &CStr = c"lock";
 const SOCKET: &CStr = c"s";
 /// Younger directories are never touched: another instance may be about to take its lock.
 const LEFTOVER_AGE: Duration = Duration::from_secs(600);
-/// How long a connection that is left over may take to end.
-const EXIT_LIMIT: Duration = Duration::from_secs(2);
 
 pub struct RuntimeDir {
     path: PathBuf,
@@ -187,7 +185,7 @@ fn remove_leftover(path: &Path, uid: u32, ssh: Option<&Path>) -> io::Result<()> 
     let socket = path.join("s");
     let is_socket = fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket());
     if let (true, Some(_), Some(ssh)) = (is_socket, own_contents(path), ssh) {
-        ssh::control(ssh, &socket, "exit", EXIT_LIMIT, ssh::Wait::ToTheEnd);
+        ssh::control(ssh, &socket, "exit", ssh::EXIT_LIMIT, ssh::Wait::ToTheEnd);
     }
     remove(path, &dir);
     Ok(())
@@ -202,7 +200,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, SystemTime};
 
     /// A directory of our own in place of `/tmp`, removed at the end: the clean-up under test never sees the real one.
@@ -210,11 +207,7 @@ mod tests {
 
     impl Base {
         fn new() -> Base {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let n = N.fetch_add(1, Ordering::SeqCst);
-            let path = PathBuf::from(format!("/tmp/shl-rt-{}-{n}", std::process::id()));
-            fs::create_dir(&path).unwrap();
-            Base(path)
+            Base(crate::testdir::fresh("shl-rt-"))
         }
 
         fn dir(&self, name: &str) -> PathBuf {
@@ -254,8 +247,30 @@ mod tests {
     }
 
     #[test]
-    fn the_connection_of_a_leftover_gets_two_seconds_to_end() {
-        assert_eq!(EXIT_LIMIT, Duration::from_secs(2));
+    fn the_start_goes_on_after_the_limit_when_the_ssh_for_a_leftover_hangs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = Base::new();
+        let leftover = base.leftover(&name("0123abcd"));
+        let bin = base.dir("bin");
+        let program = bin.join("ssh");
+        fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let made = RuntimeDir::create_in(&base.0, Some(&program)).unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= ssh::EXIT_LIMIT,
+            "{took:?}: the limit was not waited for"
+        );
+        assert!(
+            took < ssh::EXIT_LIMIT + Duration::from_secs(10),
+            "{took:?}: the start waited for much longer than the limit (the age limit is {LEFTOVER_AGE:?})"
+        );
+        assert!(
+            !leftover.exists(),
+            "the leftover is removed after the limit"
+        );
+        drop(made);
     }
 
     #[test]

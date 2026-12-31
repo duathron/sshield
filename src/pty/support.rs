@@ -121,6 +121,8 @@ pub fn idle_child() -> sys::Pid {
             ] {
                 let _ = sys::set_default(sig);
             }
+            // SIGQUIT ends it, and its default action writes a core file: not from a test.
+            let _ = sys::forbid_core_file();
             sys::alarm_after(60);
         },
         || loop {

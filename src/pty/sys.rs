@@ -482,12 +482,37 @@ fn info_status(info: &libc::siginfo_t) -> c_int {
     info.si_status
 }
 
-/// Take the report of a stop off a child, so that `peek_child` does not give it again.
+#[cfg(target_os = "linux")]
+fn info_pid(info: &libc::siginfo_t) -> Pid {
+    // SAFETY: the accessor reads the union member that waitid filled in for a child's change of state.
+    unsafe { info.si_pid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn info_pid(info: &libc::siginfo_t) -> Pid {
+    info.si_pid
+}
+
+/// Take the report of a stop off a child, so that `peek_child` does not give it again. Only a stop is taken (`WSTOPPED`,
+/// never `WEXITED`): a child that has ended in the meantime stays a zombie until `reap`, and its pid is not given away.
 pub fn consume_stop(pid: Pid) -> io::Result<bool> {
-    let mut status: c_int = 0;
-    // SAFETY: `status` is a valid int for waitpid to fill in.
-    check(unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) })
-        .map(|found| found == pid)
+    // SAFETY: siginfo_t is a plain C struct; all zero bytes are a valid value that waitid overwrites when it reports.
+    let mut info: libc::siginfo_t = unsafe { zeroed() };
+    // SAFETY: `info` is a valid siginfo_t for waitid to fill in.
+    let waited = check(unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WSTOPPED | libc::WNOHANG,
+        )
+    });
+    match waited {
+        Ok(_) => Ok(info_pid(&info) == pid),
+        // Linux: a child that has ended is no child to wait for with WSTOPPED alone. There is no stop to take.
+        Err(e) if e.raw_os_error() == Some(libc::ECHILD) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reap a child that has ended. Returns when it is gone.
@@ -885,6 +910,22 @@ mod tests {
     }
 
     #[test]
+    fn consume_stop_leaves_a_child_that_has_ended_as_a_zombie() {
+        let pid = child_ending_with(3);
+        assert!(matches!(peek_child(pid).unwrap(), Peek::Ended(_)));
+        assert!(
+            !consume_stop(pid).unwrap(),
+            "there is no stop to take, only an end"
+        );
+        assert!(kill(pid, 0).is_ok(), "the pid is still ours");
+        reap(pid).unwrap();
+        assert!(
+            kill(pid, 0).is_err(),
+            "null control: after the reap the pid is gone"
+        );
+    }
+
+    #[test]
     fn both_pipe_ends_are_close_on_exec() {
         let _own = own_descriptors();
         let (r, w) = pipe_cloexec().unwrap();
@@ -939,16 +980,90 @@ mod tests {
     }
 
     #[test]
-    fn wake_keeps_errno() {
+    fn wake_keeps_errno_also_when_its_write_fails() {
         let _own = own_descriptors();
-        let (r, w) = pipe_cloexec().unwrap();
+        let (r, w) = nonblocking_pipe();
+        fill(w.as_raw_fd());
+        // Null control: a write into the full pipe fails, and sets errno to EAGAIN.
+        // SAFETY: sets this thread's errno to a known value.
+        unsafe { *errno_location() = libc::ENOENT };
+        assert!(write_raw(w.as_raw_fd(), &[1]).is_err());
+        // SAFETY: reads this thread's errno.
+        assert_eq!(unsafe { *errno_location() }, libc::EAGAIN);
         // SAFETY: sets this thread's errno to a known value.
         unsafe { *errno_location() = libc::ENOENT };
         wake(w.as_raw_fd());
         // SAFETY: reads this thread's errno.
         assert_eq!(unsafe { *errno_location() }, libc::ENOENT);
-        let mut b = [0u8; 4];
-        assert_eq!(read(r.as_raw_fd(), &mut b).unwrap(), 1);
+        drop(r);
+    }
+
+    /// Write into a non-blocking pipe until it is full.
+    fn fill(fd: Fd) {
+        while matches!(write_once(fd, &[0u8; 4096]), Ok(Some(_))) {}
+    }
+
+    fn make_blocking(fd: Fd) {
+        // SAFETY: fcntl with F_GETFL takes no pointer.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // SAFETY: fcntl with F_SETFL takes an int and no pointer.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    }
+
+    #[test]
+    fn a_write_into_a_full_pipe_goes_on_after_a_signal_and_is_done_when_the_pipe_is_drained() {
+        let _own = own_descriptors();
+        let (r, w) = nonblocking_pipe();
+        fill(w.as_raw_fd());
+        make_blocking(w.as_raw_fd());
+        let signal = interrupt_me_in(100);
+        let rfd = r.as_raw_fd();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mut b = [0u8; 65536];
+            while matches!(read_once(rfd, &mut b), Ok(Some(n)) if n > 0) {}
+        });
+        // Interrupted after 100 ms (EINTR), drained after 400 ms: the write is made again and is complete.
+        assert_eq!(write(w.as_raw_fd(), &[7u8; 10]).unwrap(), 10);
+        signal.join().unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn tcsetattr_goes_on_after_a_signal_while_the_output_is_not_yet_taken() {
+        let _own = own_descriptors();
+        let (master, slave) = test_pty(&Winsize::unknown());
+        let t = tcgetattr(slave.as_raw_fd()).unwrap();
+        set_nonblocking(slave.as_raw_fd()).unwrap();
+        set_nonblocking(master.as_raw_fd()).unwrap();
+        fill(slave.as_raw_fd());
+        let signal = interrupt_me_in(100);
+        let mfd = master.as_raw_fd();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mut b = [0u8; 65536];
+            for _ in 0..200 {
+                let _ = read_once(mfd, &mut b);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        // TCSADRAIN waits until the output is taken: interrupted after 100 ms, it is made again.
+        tcsetattr(slave.as_raw_fd(), &t).unwrap();
+        signal.join().unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn pass_on_continues_a_stopped_child_so_that_it_gets_the_signal() {
+        let _own = own_descriptors();
+        let child = crate::pty::support::idle_child();
+        kill(child, libc::SIGSTOP).unwrap();
+        while !matches!(peek_child(child), Ok(Peek::Stopped)) {}
+        pass_on(child, libc::SIGTERM);
+        assert_eq!(
+            crate::pty::support::outcome(child),
+            Some(Ended::Signal(libc::SIGTERM))
+        );
     }
 
     extern "C" fn nothing(_sig: c_int) {}
@@ -1202,10 +1317,12 @@ mod tests {
     #[test]
     fn the_effective_user_is_the_owner_of_a_file_that_this_process_makes() {
         use std::os::unix::fs::MetadataExt;
-        let path = std::env::temp_dir().join(format!("shl-euid-{}", std::process::id()));
+        let dir = crate::testdir::fresh("shl-euid-");
+        let path = dir.join("file");
         std::fs::write(&path, b"").unwrap();
         let owner = std::fs::metadata(&path).unwrap().uid();
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
         assert_eq!(geteuid(), owner);
     }
 
@@ -1265,8 +1382,7 @@ mod tests {
     fn open_at_refuses_a_link_does_not_wait_for_a_pipe_and_closes_on_exec() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        let dir = std::env::temp_dir().join(format!("shl-openat-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::fresh("shl-openat-");
         std::fs::write(dir.join("file"), b"x").unwrap();
         std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
         let fifo = CString::new(dir.join("fifo").as_os_str().as_bytes()).unwrap();

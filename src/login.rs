@@ -10,12 +10,10 @@ use std::time::Duration;
 use crate::args::Request;
 use crate::pty::{self, Ending};
 use crate::runtime_dir::RuntimeDir;
-use crate::ssh::{Wait, control};
+use crate::ssh::{EXIT_LIMIT, Wait, control};
 
 /// How long `ssh` may take to answer whether the shared connection is there.
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
-/// How long the shared connection may take to end.
-const EXIT_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum LoginError {
@@ -73,6 +71,10 @@ mod tests {
     #[test]
     fn the_limits_of_the_waits_are_the_ones_of_the_spec() {
         assert_eq!(CHECK_LIMIT, Duration::from_secs(10));
-        assert_eq!(EXIT_LIMIT, Duration::from_secs(2));
+        assert_eq!(
+            EXIT_LIMIT,
+            Duration::from_secs(2),
+            "one limit, in ssh.rs, for the login and the leftovers"
+        );
     }
 }
