@@ -231,13 +231,17 @@ def end_session(c: Container, cl: hosts.Client, end: str) -> None:
     elif end == "tilde-dot":
         cl.type("\r")
         time.sleep(0.3)
-        cl.type("~.")
+        cl.type("~")
+        time.sleep(0.5)
+        cl.type(".")
     elif end == "kill-client":
         kill9(pgrep("-P", str(pane_pid(cl.pane))))
     elif end == "cut":
         kill9(pgrep("-f", f"exec -i {c.name} "))
     elif end == "kill-remote":
-        out = c.sh("ps -e -o pid= -o sid= -o tty= -o args= | awk '$1 == $2 && $3 ~ /^pts/ { print $1 }'")
+        out = c.sh(
+            "ps -e -o pid -o sid -o tty -o args | awk 'NR > 1 && $1 == $2 && $3 ~ /^(pts|[0-9]+,)/ { print $1 }'"
+        )
         pids = out.split()
         if not pids:
             raise RuntimeError("no session leader on a pts in the host")
@@ -256,7 +260,7 @@ def run_once(spec: hostlab.Spec, tool: str, end: str, options: tuple[str, ...], 
         base = sampler.baseline()
         try:
             with hosts.Client(c, spec, "lab", tool, options, binary=binary) as cl:
-                if tool == "shld":
+                if tool == "shld" and spec.bash:
                     cl.wait("prompt", hosts.at_prompt(hosts.UTF8))
                 else:
                     cl.wait("login", lambda s: bool(s.text.strip()))
