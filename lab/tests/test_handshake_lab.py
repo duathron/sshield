@@ -111,7 +111,7 @@ def parallel(*jobs):
 
 def test_the_real_host_gets_the_bash_of_the_tool_with_its_prompt_and_exits_with_the_status(tmp_path):
     with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
-        assert s.expect(b"P> ", WAIT_REAL), s.received
+        assert expect_prompt(s, WAIT_REAL), s.received
         assert b"\x01" not in s.received and b"7711" not in s.received and b"SHD:" not in s.received, s.received
         s.type(b"echo $((6*7))\r")
         assert s.expect(b"42", 10), s.received
@@ -383,7 +383,8 @@ def test_the_bash_of_the_tool_starts_from_a_login_shell_that_is_zsh_csh_or_fish(
             assert s.expect(b"42", 10), s.received
             s.type(b"exit 7\r")
             assert s.end(10) == ("exited", 7)
-            assert "shld: " not in screen(s), screen(s)
+            said_by_tool = [line for line in screen(s).splitlines() if "shld: " in line]
+            assert [line.strip() for line in said_by_tool] == [f"shld: using bash instead of {name}"], screen(s)
             assert sessions(lb) - before == 1
 
 
@@ -401,7 +402,7 @@ def fallback_and_refusal(base: Path, reason: str, host_env=None) -> tuple[Run, R
     assert plain.screen.count("shld: ") == 1 and plain.sessions == 1, plain.screen
     assert refused.result == ("exited", 2), refused.screen
     assert f"shld: --no-history cannot be kept on this host: {reason}; no session was opened" in refused.screen
-    assert refused.sessions == 1 and "P> " not in refused.screen, "the one session was the start command"
+    assert refused.sessions == 1 and not PROMPT.search(refused.screen.encode()), "the one session was the start command"
     return plain, refused
 
 

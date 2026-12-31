@@ -21,15 +21,25 @@ and get none of their own.
   session is also handed to `ssh` unchanged: a remote command, options such as `-N`, `-T` or `-W`, no terminal on stdin,
   stdout or stderr, or a configuration with `RemoteCommand` or `RequestTTY no`.
 
-- On a host with bash and `base64`, the session ends at a bash that `shld` starts (prompt `P> `), with a start file
-  that the tool sends over the same channel; nothing is written on the host. Keys typed while the host starts are held
-  (at most 5 s, 64 KB) and arrive in order afterwards; Ctrl-C is not held. Where that does not work, you get a normal
+- On a host with bash and `base64`, the session ends at a bash that `shld` starts, with a start file that the tool sends
+  over the same channel; nothing is written on the host. The bash reads the start files of a login shell as `sshd`
+  would (`/etc/profile`, then the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`) and shows the message of
+  the day first, unless `~/.hushlogin` exists. The prompt has two lines, `╭─ user@host  ~/path` and `╰─❯`, in colour
+  (root: user name and `❯` in red); after a command that failed, its status stands in red before the `❯`. Where bash
+  does not count UTF-8, the signs are ASCII. `NO_COLOR` switches the colours off. The path is cleaned: a control
+  character in a directory name shows as `?` and no name runs anything. `ls` and `grep` get colour and the readline
+  settings for coloured completion, `show-all-if-ambiguous` and search with the arrow keys from the start of the line
+  are set, unless your own start files, `~/.inputrc` or an alias of yours say otherwise. If your start files make
+  `PS1` read-only or set it in `PROMPT_COMMAND`, your prompt stays. When the login shell is another one (zsh, fish),
+  one line says `shld: using bash instead of NAME`. Keys typed while the host starts are held (at most 5 s, 64 KB) and
+  arrive in order afterwards; Ctrl-C is not held. Where that does not work, you get a normal
   session and one line that says why (`shld: bash cannot be started on this host: plain session without prompt and
   colours`). A host that does not answer within 5 s keeps its normal session. With `--ir` or `--no-history` there is no
   fallback: if the host cannot keep the promise, `shld` ends with status 2 and says so.
 - `--ir`, `--no-history` and `--tmux NAME` need an interactive session; a command line that passes through to plain
   `ssh` ends with status 2 and `shld: NAMES needs an interactive session on a terminal, and this command line runs
-  plain ssh`.
+  plain ssh` (`need` when more than one name is given). With `--ir` the bash reads no start file and shows no message of
+  the day.
 
 ## What is still missing
 
@@ -81,6 +91,14 @@ All of these are measured in the lab (`lab/`) or follow from the code.
 - Large input is slower than with `ssh` on macOS (10 MB: 15.7 s against 4.2 s in the lab). Nothing is lost.
 - After the start file has been sent, `ssh` is not at the start of a line: `~.` as the very first keys works only after
   Enter.
+- The bash of the session is a login shell for its start files, but `shopt login_shell` says `off`: `logout` does not
+  work (use `exit`) and `~/.bash_logout` is not run. The message of the day is shown before the start files, as `sshd`
+  does; `Last login` is not shown.
+- If your start files set their own prompt program (a `PROMPT_COMMAND` that sets `PS1`, or a read-only `PS1`), that
+  prompt wins over the one of `shld`.
+- The prompt runs a subshell of bash (a fork, no program) to clean the directory name.
+- A macOS host keeps only about 1 KB of the keys typed before its shell reads them; the rest is lost, with plain `ssh`
+  too.
 - Inside a session a host name with a character outside `[A-Za-z0-9._:@%[]-]` (or one that starts with `-`) is refused
   with status 2. Use `--plain` for such a name.
 

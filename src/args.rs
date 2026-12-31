@@ -61,7 +61,7 @@ const NOT_YET_OPTIONS: [&str; 5] = [
 const OWN_WITH_VALUE: [&str; 1] = ["--case"];
 /// What these own options ask of the host: a session that stays with the user, which `ssh` run as it is cannot give.
 const NEEDS_SESSION: &str =
-    "needs an interactive session on a terminal, and this command line runs plain ssh";
+    "an interactive session on a terminal, and this command line runs plain ssh";
 const SUBCOMMANDS: [&str; 10] = [
     "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
 ];
@@ -233,7 +233,12 @@ fn read_modes(s: &Scan) -> Result<Modes, String> {
 /// The message for own options that no session carries (`None` when there are none).
 pub fn refusal(modes: &Modes) -> Option<String> {
     let names = modes.names();
-    (!names.is_empty()).then(|| format!("shld: {names} {NEEDS_SESSION}"))
+    let verb = if names.contains(" and ") {
+        "need"
+    } else {
+        "needs"
+    };
+    (!names.is_empty()).then(|| format!("shld: {names} {verb} {NEEDS_SESSION}"))
 }
 
 /// Own options that no session carries are refused: passing the command line on would break what they promise.
@@ -968,7 +973,7 @@ mod tests {
     #[test]
     fn own_options_that_promise_something_refuse_a_command_line_that_runs_plain_ssh() {
         let ir = "shld: --ir needs an interactive session on a terminal, and this command line runs plain ssh";
-        let both = "shld: --ir and --no-history needs an interactive session on a terminal, and this command line runs plain ssh";
+        let both = "shld: --ir and --no-history need an interactive session on a terminal, and this command line runs plain ssh";
         let tmux = "shld: --tmux needs an interactive session on a terminal, and this command line runs plain ssh";
         // a command, a pass-through option, an unknown option, --plain, no host, no terminal
         for words in [
