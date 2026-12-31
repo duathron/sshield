@@ -86,8 +86,30 @@ def test_check_script_runs_the_count_step_after_pytest() -> None:
 
 
 def test_check_script_step_order() -> None:
-    steps = re.findall(r"^step (\S+) ", SCRIPT, re.MULTILINE)
-    assert steps == ["fmt", "clippy", "cargo-test", "deny", "sync", "format", "lint", "pytest", "count", "results"]
+    steps = re.findall(r"^\s*step (\S+) ", SCRIPT, re.MULTILINE)
+    assert steps == [
+        "fmt",
+        "clippy",
+        "clippy-linux",
+        "cargo-test",
+        "deny",
+        "sync",
+        "format",
+        "lint",
+        "pytest",
+        "count",
+        "results",
+    ]
+
+
+def test_check_script_lints_the_linux_target_on_macos_and_the_toolchain_lists_it() -> None:
+    assert (
+        'if [ "$(uname -s)" = Darwin ]; then\n    step clippy-linux cargo clippy --all-targets --locked'
+        " --target aarch64-unknown-linux-gnu -- -D warnings\nfi"
+    ) in SCRIPT
+    assert SCRIPT.index("step clippy ") < SCRIPT.index("step clippy-linux ") < SCRIPT.index("step cargo-test ")
+    toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+    assert 'targets = ["aarch64-unknown-linux-gnu"]' in toolchain
 
 
 def test_check_script_checks_changed_result_files_against_origin_main() -> None:
