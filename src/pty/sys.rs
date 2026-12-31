@@ -659,6 +659,16 @@ pub fn set_mask(m: &Mask) -> io::Result<()> {
     Ok(())
 }
 
+/// The mask of the caller without SIGHUP, for the `ssh` of a session. It sits in the PTY that the tool made, and a hang-up
+/// there means one thing only: the tool is gone. So it must arrive, whatever the caller blocked; closing the user's own
+/// terminal hits the tool, not this `ssh`. Async-signal-safe (a copy and `sigdelset`).
+pub fn without_sighup(m: &Mask) -> Mask {
+    let mut copy = m.0;
+    // SAFETY: `copy` is a valid sigset_t.
+    unsafe { libc::sigdelset(&mut copy, libc::SIGHUP) };
+    Mask(copy)
+}
+
 /// Stop like a job: SIGTSTP with its default action. Returns when the shell continues the process; SIGTSTP is then as
 /// `after` says.
 pub fn stop_self(after: &Disposition) -> io::Result<()> {
@@ -776,16 +786,14 @@ pub fn continued_within(pid: Pid, ms: u64) -> bool {
     false
 }
 
-/// No signal blocked: a child of a test starts from here, whatever mask the caller of the tests had (the pre-push hook
-/// blocks SIGTERM and SIGINT around the checks). For the tests.
-#[cfg(test)]
-pub fn unblock_all() {
+/// No signal blocked. The monitor starts from here, whatever mask the caller had (the caller may have blocked some):
+/// the hang-up that ends it when the main process is gone must arrive. A test child starts from here too.
+pub fn unblock_all() -> io::Result<()> {
     // SAFETY: sigset_t is a plain C struct; all zero bytes are a valid value that sigemptyset then sets.
     let mut none: libc::sigset_t = unsafe { zeroed() };
     // SAFETY: `none` is a valid sigset_t to fill.
     unsafe { libc::sigemptyset(&mut none) };
-    // SAFETY: `none` is a valid sigset_t.
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &none, null_mut()) };
+    set_mask(&Mask(none))
 }
 
 /// Wait until a signal comes. For the tests.
@@ -1048,6 +1056,7 @@ mod tests {
             }
         });
         // TCSADRAIN waits until the output is taken: interrupted after 100 ms, it is made again.
+        #[cfg(target_os = "macos")]
         let started = std::time::Instant::now();
         tcsetattr(slave.as_raw_fd(), &t).unwrap();
         // Null control, where the system lets the call wait at all: macOS does (410 ms measured), Linux does not (the

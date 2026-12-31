@@ -81,6 +81,11 @@ def report(directory: Path) -> None:
         "term": os.environ.get("TERM"),
         "env_marker": os.environ.get("SHLD_TEST_MARKER"),
         "is_tty": [os.isatty(fd) for fd in (0, 1, 2)],
+        "blocked": sorted(
+            int(sig)
+            for sig in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+            if sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP, signal.SIGWINCH)
+        ),
         "ignored": sorted(
             int(sig)
             for sig in (
@@ -115,6 +120,10 @@ def answer_g(directory: Path) -> int:
 def login(directory: Path) -> int:
     """STUB_LOGIN: empty (success), `exit:N`, `die:SIG`, or `wait` (as at a prompt, until SIGTERM or SIGHUP)."""
     (directory / "login-term").write_text(os.environ.get("TERM", ""))
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    (directory / "login-blocked").write_text(
+        json.dumps(sorted(int(sig) for sig in blocked if int(sig) in (1, 2, 3, 15, 20, 28)))
+    )
     if os.environ.get("STUB_SOCKET"):  # a shared connection that the tool must end with `-O exit`
         import socket
 

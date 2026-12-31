@@ -7,7 +7,7 @@
 //! - A test that makes descriptors and looks at what happens when they are closed holds `own_descriptors()` for its
 //!   whole run. A child is forked only when no other test thread holds it, and no test starts to hold it while a child
 //!   is being made (`fork_alone`).
-//! - The child unblocks every signal: the mask of the caller (the pre-push hook blocks SIGTERM and SIGINT) is no
+//! - The child unblocks every signal: the mask of the caller (the caller may have blocked some) is no
 //!   business of a test.
 //! - The child closes every descriptor but the three standard ones, then sets its signals, and only then tells the
 //!   parent that it is ready. The parent goes on after that message, so a signal that it sends next meets the
@@ -88,7 +88,7 @@ pub fn test_child(setup: impl FnOnce(), body: impl FnOnce() -> i32) -> sys::Pid 
     let pid = sys::fork().unwrap();
     if pid == 0 {
         sys::close_all_but(w.as_raw_fd());
-        sys::unblock_all();
+        let _ = sys::unblock_all();
         setup();
         let _ = sys::write(w.as_raw_fd(), &[1]);
         sys::close(w.as_raw_fd());

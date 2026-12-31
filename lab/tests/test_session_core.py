@@ -11,6 +11,7 @@ absolute path), the null control cannot see a core file and the test is skipped,
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import resource
 import signal
@@ -20,7 +21,7 @@ import time
 from pathlib import Path
 
 import pytest
-from helpers import below, process_table
+from helpers import below, process_table, wait_for
 from test_session import Session, session_up
 
 PATTERN = Path("/proc/sys/kernel/core_pattern")
@@ -190,3 +191,38 @@ def test_a_signal_to_the_tool_during_a_session_ends_it_by_exactly_that_signal(tm
         assert s.expect(b"UP"), s.received
         s.send(sig)
         assert s.end() == ("signaled", sig)
+
+
+def alive(pids) -> set[int]:
+    table = process_table()
+    return {p for p in pids if p in table and "Z" not in table[p][1]}
+
+
+@pytest.mark.parametrize("blocked", [(), (signal.SIGHUP,)], ids=["nothing-blocked", "hup-blocked"])
+def test_nothing_stays_logged_in_after_sigkill_also_when_the_caller_blocked_sighup(tmp_path, blocked):
+    """The hang-up that comes when the PTY master closes must reach the monitor and the session `ssh`: it was blocked
+    with the mask of the caller, and both stayed."""
+    from real_lab import SLEEP, real_session
+
+    with real_session(tmp_path, "shld", SLEEP, block=blocked) as s:
+        assert s.expect(b"UP"), s.received
+        s.note_runtime_dirs()
+        family = set(below(s.pid))
+        assert len(family) >= 2, family  # null control: the monitor and the session ssh are there
+        s.send(signal.SIGKILL)
+        assert s.end() == ("signaled", signal.SIGKILL)
+        assert wait_for(lambda: not alive(family), 10), alive(family)
+
+
+@pytest.mark.parametrize(
+    "blocked",
+    [(), (signal.SIGHUP,), (signal.SIGTERM,), (signal.SIGHUP, signal.SIGTERM)],
+    ids=["none", "hup", "term", "hup-term"],
+)
+def test_the_logins_ssh_gets_the_mask_of_the_caller_and_the_sessions_ssh_gets_it_without_sighup(tmp_path, blocked):
+    with Session(tmp_path, "report", block=blocked) as s:
+        session_up(s)
+    login = json.loads((tmp_path / "login-blocked").read_text())
+    session = json.loads((tmp_path / "report.json").read_text())["blocked"]
+    assert login == sorted(int(sig) for sig in blocked), "the login ssh: exactly the mask of the caller"
+    assert session == sorted(int(sig) for sig in blocked if sig != signal.SIGHUP), "the session ssh: without SIGHUP"

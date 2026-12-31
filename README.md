@@ -56,6 +56,10 @@ All of these are measured in the lab (`lab/`) or follow from the code.
   start (`ProxyCommand`, `LocalCommand`), inherit it. Where core dumps go to a program (`core_pattern` with a pipe),
   that program decides: the kernel does not apply the limit there. Pass-through to plain `ssh` keeps the limit of the
   caller.
+- After a hard kill of `shld` (SIGKILL), the session `ssh` and the process that holds the session end by themselves within
+  seconds, also when the caller blocks SIGHUP. The shared connection stays for up to 60 s (`ControlPersist`; measured:
+  still there after 10 s, gone after 70 s), and its directory under `/tmp` stays until the next start of `shld`, which
+  removes it once it is older than 10 minutes.
 - `kill -INT` or `kill -QUIT` sent to `shld` alone, during the login, is not passed on to the login `ssh`; SIGTERM and
   SIGHUP are. Ctrl-C at the keyboard works as with plain `ssh`.
 - `LocalCommand` runs once, at the login, not again for the session.

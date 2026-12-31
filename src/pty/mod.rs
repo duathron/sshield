@@ -239,7 +239,9 @@ fn monitor_body(c: &Child) -> i32 {
     // Background writes must not stop the monitor: `ssh` has to be able to take the foreground of the PTY. A hang-up
     // does reach it: if the main process is gone, the monitor and `ssh` go with it.
     let _ = sys::set_ignored(sys::SIGTTOU);
-    if sys::set_mask(c.mask).is_err() {
+    // Nothing blocked: the hang-up that comes when the PTY is closed must reach the monitor, also if the caller blocked
+    // SIGHUP. `ssh` gets the mask of the caller back right before its `exec`.
+    if sys::unblock_all().is_err() {
         return 1;
     }
     if sys::setsid().is_err() || sys::set_controlling_tty(c.slave).is_err() {
@@ -289,6 +291,10 @@ fn ssh_process(c: &Child) -> ! {
     c.original.restore_all();
     let _ = sys::restore(sys::SIGTTOU, &c.original.ttou);
     let _ = sys::set_default(sys::SIGPIPE);
+    // The mask of the caller, but a hang-up must reach this `ssh` (see `without_sighup`).
+    if sys::set_mask(&sys::without_sighup(c.mask)).is_err() {
+        sys::exit_now(126);
+    }
     // Standard input, output and error are the PTY already (the monitor did that); everything else of ours is
     // close-on-exec.
     let _ = c.exec.run();
