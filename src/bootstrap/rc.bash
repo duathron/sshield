@@ -148,7 +148,7 @@ __shld_main() {
             "builtin" command tmux new-session -A -s "$__shld_tmux" || builtin printf 'shld: tmux ended with status %s\n' "$?"
         fi
     fi
-    builtin unset __shld_m __shld_ir __shld_nh __shld_tmux __shld_hf __shld_x
+    builtin unset __shld_hf __shld_x
     builtin unset -f __shld_main
 }
 # Said when the login shell is another one.

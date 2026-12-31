@@ -134,7 +134,9 @@ def test_null_control_a_posix_start_with_env_leaves_the_history_file_of_posix_mo
 def test_the_other_modes_start_too_and_export_the_session_name(name: str, tmp_path: Path):
     case = load(name)
     sh = needs_login_shell("sh")
-    with Host([sh, "-c", case.command], host_env(tmp_path, sh), tmp_path) as host:
+    # A host that is inside tmux already: the rc starts no tmux of its own (that is the test of test_modes.py).
+    inside = {"TMUX": "inside,1,0"} if name == "tmux" else {}
+    with Host([sh, "-c", case.command], host_env(tmp_path, sh, **inside), tmp_path) as host:
         assert start(host, case) == case.decoded_len
         assert value(host, "$SSHIELD_SESSION") == case.session
         assert value(host, "${__shld_nh}") == ("1" if name == "no-history" else "0")

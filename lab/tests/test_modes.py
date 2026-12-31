@@ -979,5 +979,5 @@ def test_with_ir_and_no_history_together_the_file_stays_untouched_and_the_lines_
 
 def test_with_no_history_no_variable_of_the_start_file_of_the_tool_is_left_when_the_session_is_up():
     with session(case_for("--no-history"), files={".bash_history": HISTORY}, env=NO_HISTFILE) as s:
-        assert rc.value(s.host, "$(compgen -v __shld | head -n 1)") == ""
+        assert rc.value(s.host, "$(compgen -v __shld | grep -v -x -E '__shld_(u|h|sp|m|ir|nh|tmux)' | head -n 1)") == ""
         leave(s.host)

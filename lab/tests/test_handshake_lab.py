@@ -418,9 +418,12 @@ def fallback_and_refusal(base: Path, reason: str, host_env=None) -> tuple[Run, R
 def normal_pair(base: Path) -> None:
     """The null control: the same two runs, with the host in order, are the normal way."""
     plain, kept = parallel(lambda: run_shld(base / "plain"), lambda: run_shld(base / "nohist", "--no-history"))
-    for got in (plain, kept):
+    nh_line = "shld: shell history is NOT written on this host (--no-history); logins and audit logs still are"
+    for got, count in ((plain, 0), (kept, 1)):
         assert got.prompt and got.result == ("exited", 7), got.screen
-        assert not tool_lines(got.screen), got.screen
+        # (a macOS terminal may put a control sequence in front of the line)
+        assert [line for line in tool_lines(got.screen) if nh_line not in line] == [], got.screen
+        assert got.screen.count(nh_line) == count, got.screen
         assert got.sessions == 1
 
 

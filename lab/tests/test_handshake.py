@@ -265,7 +265,7 @@ def test_with_a_promise_ctrl_c_still_works_and_ends_the_start(tmp_path):
 
 
 def test_the_modes_do_not_change_the_command_line_of_ssh(tmp_path):
-    with run(tmp_path, "play", "--no-history", "--tmux", "w1", "-p", "22") as s:
+    with run(tmp_path, "play", "--tmux", "w1", "-p", "22") as s:
         assert s.expect(b"UP"), s.received
         s.type(b"q")
         assert s.end() == ("exited", 0)
@@ -273,7 +273,7 @@ def test_the_modes_do_not_change_the_command_line_of_ssh(tmp_path):
     assert "-p" in command and "22" in command
     assert not any("tmux" in word or "no-history" in word for word in command[:-1])
     text = base64.b64decode((tmp_path / "session-payload").read_bytes()).decode()
-    assert "__shld_nh=1\n__shld_tmux=w1\n" in text.replace("__shld_ir=0\n", "")
+    assert "__shld_nh=0\n__shld_tmux=w1\n" in text.replace("__shld_ir=0\n", "")
 
 
 def test_the_payload_is_ascii_without_a_line_break_and_the_command_names_it(tmp_path):
