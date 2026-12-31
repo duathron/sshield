@@ -596,7 +596,6 @@ impl Handshake {
     fn cancel(&mut self, data: &[u8], at: usize, turn: &mut Turn) {
         self.discard_held();
         turn.host.push(CTRL_C);
-        self.leaked = true;
         self.holding = false;
         let reason = "the start was interrupted with Ctrl-C";
         if matches!(self.request, Request::Sent(_)) {
@@ -1267,6 +1266,62 @@ mod tests {
         let turn = r.key(b"q", s(6));
         assert_eq!(turn.host, b"q");
         assert!(text(&turn).contains("shld: no answer"));
+    }
+
+    #[test]
+    fn the_longest_body_of_a_mark_is_64_bytes_for_both_kinds() {
+        assert_eq!(HOLD_LIMIT, 64 * 1024, "the numbers of the spec");
+        let pad = |n: usize| "x".repeat(n);
+        let soh = |r: &Rig, n: usize, end: bool| {
+            format!(
+                "\x01SHD:{}:{}{}",
+                r.ready,
+                pad(n),
+                if end { "\x01" } else { "" }
+            )
+            .into_bytes()
+        };
+        let osc = |r: &Rig, n: usize, end: bool| {
+            format!(
+                "\x1b]7711;{};{}{}",
+                r.mark,
+                pad(n),
+                if end { "\x07" } else { "" }
+            )
+            .into_bytes()
+        };
+        type Make<'a> = &'a dyn Fn(&Rig, usize, bool) -> Vec<u8>;
+        let kinds: [Make; 2] = [&soh, &osc];
+        for make in kinds {
+            // a mark of 64 bytes is one, and never reaches the terminal; one of 65 is ordinary output
+            for (n, shown) in [(64, false), (65, true)] {
+                let mut r = rig(None);
+                let data = make(&r, n, true);
+                let turn = r.out(&data, ms(1));
+                // a last SOH may be held as the possible start of a new mark
+                let seen =
+                    turn.terminal.len() + 1 >= data.len() && data.starts_with(&turn.terminal);
+                assert_eq!(seen && !turn.terminal.is_empty(), shown, "n = {n}");
+                assert_eq!(turn.terminal.is_empty(), !shown, "n = {n}");
+            }
+            // the same cut off before the end: 64 bytes are held for the rest, 65 are shown at once
+            for (n, shown) in [(64, false), (65, true)] {
+                let mut r = rig(None);
+                let data = make(&r, n, false);
+                let turn = r.out(&data, ms(1));
+                assert_eq!(turn.terminal == data, shown, "unterminated, n = {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_after_the_hold_is_over_and_before_the_answer_makes_a_late_rdy_case_d() {
+        // nothing was held, so only the key itself says that something went to the host
+        let mut r = rig(None);
+        r.tick(s(5));
+        r.key(b"x", s(6));
+        let rdy = r.rdy();
+        assert!(r.out(&rdy, s(7)).close);
     }
 
     #[test]

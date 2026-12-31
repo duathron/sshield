@@ -285,3 +285,21 @@ def test_the_payload_is_ascii_without_a_line_break_and_the_command_names_it(tmp_
     command = session_calls(tmp_path)[0][-1]
     assert b"\n" not in payload and payload.isascii()
     assert int(re.search(r"head -c ([0-9]+)", command).group(1)) == len(payload)
+
+
+# --- the ends while the keyboard is held (Session.close checks that nothing of ours is left)
+
+
+@pytest.mark.parametrize("how", ["hangup", "term", "kill"])
+def test_the_tool_ends_while_it_holds_the_keyboard_and_nothing_is_left(tmp_path, how):
+    with run(tmp_path, "silent") as s:
+        started(s, tmp_path)
+        s.type(b"held")
+        time.sleep(0.3)
+        if how == "hangup":
+            s.hangup()
+        else:
+            s.send(15 if how == "term" else 9)
+            result = s.end(10)
+            assert result in (("signaled", 15), ("signaled", 9), ("exited", 143)), result
+    assert typed(tmp_path) == [], "what was held did not go anywhere"
