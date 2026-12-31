@@ -125,3 +125,15 @@ def test_null_control_the_fork_scan_finds_an_allocation_and_the_markers_are_need
         except AssertionError:
             continue
         raise AssertionError("a missing marker must be an error")
+
+
+# CodeQL reports a message that prints a name with the uid in it (`sshield-<uid>-...`) as "cleartext logging".
+NAME_AS_MESSAGE = re.compile(r'"\{file_name\}"')
+
+
+def test_no_assertion_message_prints_the_runtime_directory_name():
+    assert NAME_AS_MESSAGE.findall((SRC / "runtime_dir.rs").read_text()) == []
+
+
+def test_null_control_the_message_scan_finds_a_name_as_message():
+    assert NAME_AS_MESSAGE.findall('assert!(ok, "{file_name}");') == ['"{file_name}"']

@@ -2,7 +2,7 @@
 //! `lock` that the running tool holds with `flock`. It is removed at the end, and what a tool that was killed left behind
 //! is removed by a later start.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -26,7 +26,8 @@ pub struct RuntimeDir {
     socket: PathBuf,
     dir: File,
     /// Holds the `flock` as long as this value lives. Close-on-exec (the standard library opens every file so), so no
-    /// child keeps it, the background `ssh` above all.
+    /// program that is started with `exec` keeps it, the `ssh` children above all. The monitor process is forked and
+    /// never executes anything: it keeps the lock too, until it ends.
     _lock: File,
 }
 
@@ -105,24 +106,45 @@ fn is_runtime_name(name: &str, uid: u32) -> bool {
         })
 }
 
-/// Delete the directory and the two files the tool makes in it. Anything else inside means that all of it stays.
+/// The name of the socket that `ssh` makes first and renames to the control path: the control path, a dot and 16
+/// letters or digits. A killed `ssh` can leave it behind.
+fn is_temporary_socket_name(name: &str) -> bool {
+    name.strip_prefix("s.")
+        .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Delete the directory and the files the tool makes in it (the two names, and a temporary socket of `ssh`). Anything
+/// else inside means that all of it stays.
 fn remove(path: &Path, dir: &File) {
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
+    let mut temporary = Vec::new();
     for entry in entries {
-        let known = entry.is_ok_and(|e| {
-            let name = e.file_name();
-            [LOCK, SOCKET]
-                .iter()
-                .any(|k| name.as_encoded_bytes() == k.to_bytes())
-        });
-        if !known {
+        let Ok(entry) = entry else {
             return;
+        };
+        let name = entry.file_name();
+        if [LOCK, SOCKET]
+            .iter()
+            .any(|k| name.as_encoded_bytes() == k.to_bytes())
+        {
+            continue;
+        }
+        let is_socket = entry.file_type().is_ok_and(|t| t.is_socket());
+        match (name.to_str(), CString::new(name.as_encoded_bytes())) {
+            (Some(text), Ok(name)) if is_socket && is_temporary_socket_name(text) => {
+                temporary.push(name);
+            }
+            _ => return,
         }
     }
     // The lock last: what cannot be removed now is still recognised as a leftover by a later start.
-    for name in [SOCKET, LOCK] {
+    for name in temporary
+        .iter()
+        .map(CString::as_c_str)
+        .chain([SOCKET, LOCK])
+    {
         match sys::unlink_at(dir.as_raw_fd(), name) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return,
             _ => {}
@@ -168,8 +190,12 @@ fn remove_leftover(path: &Path, uid: u32, ssh: Option<&Path>) -> io::Result<()> 
     }
     let socket = path.join("s");
     let is_socket = fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket());
-    let only_known = fs::read_dir(path)?
-        .all(|e| e.is_ok_and(|e| e.file_name() == "lock" || e.file_name() == "s"));
+    let only_known = fs::read_dir(path)?.all(|e| {
+        e.is_ok_and(|e| {
+            let name = e.file_name();
+            name == "lock" || name == "s" || name.to_str().is_some_and(is_temporary_socket_name)
+        })
+    });
     if let (true, true, Some(ssh)) = (is_socket, only_known, ssh) {
         ssh::control(ssh, &socket, "exit", EXIT_LIMIT);
     }
@@ -246,7 +272,7 @@ mod tests {
         let file_name = dir.file_name().unwrap().to_str().unwrap().to_string();
         assert!(
             is_runtime_name(&file_name, crate::pty::sys::geteuid()),
-            "{file_name}"
+            "the directory does not have the name of a runtime directory"
         );
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
@@ -265,6 +291,39 @@ mod tests {
         let old = base.leftover(&name("0000000a"));
         let _made = base.run();
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_temporary_socket_of_a_killed_ssh_goes_with_the_leftover() {
+        let base = Base::new();
+        let old = base.leftover(&name("0000000d"));
+        drop(UnixListener::bind(old.join("s.aZ09aZ09aZ09aZ09")).unwrap());
+        age(&old, 700);
+        let _made = base.run();
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn null_control_other_names_and_kinds_next_to_the_socket_keep_the_directory() {
+        let base = Base::new();
+        let mut kept = Vec::new();
+        for (n, extra) in ["s.aZ09aZ09aZ0", "s.aZ09aZ09aZ09aZ09x", "s.aZ09aZ09aZ09aZ-9"]
+            .iter()
+            .enumerate()
+        {
+            let dir = base.leftover(&name(&format!("0000001{n}")));
+            drop(UnixListener::bind(dir.join(extra)).unwrap());
+            age(&dir, 700);
+            kept.push(dir);
+        }
+        let plain = base.leftover(&name("00000019"));
+        File::create(plain.join("s.aZ09aZ09aZ09aZ09")).unwrap();
+        age(&plain, 700);
+        kept.push(plain);
+        let _made = base.run();
+        for dir in kept {
+            assert!(dir.join("lock").exists(), "{}", dir.display());
+        }
     }
 
     #[test]
