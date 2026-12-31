@@ -3,7 +3,7 @@
     "id": "F001",
     "title": "Walking skeleton: shld --version prints the version",
     "tier": "HIGH",
-    "status": "failing",
+    "status": "passing",
     "smoke_test": "tests/test_smoke.py::test_version_through_entry_point"
   },
   {
@@ -11,7 +11,7 @@
     "title": "T1: args, login, pty: a session like plain ssh, without comfort",
     "tier": "HIGH",
     "status": "failing",
-    "smoke_test": null
+    "smoke_test": "tests/test_smoke_session.py::test_session_through_entry_point"
   },
   {
     "id": "F003",

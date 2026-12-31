@@ -1,25 +1,69 @@
 # SSHield
 
-**Work in progress, not usable yet.** Today there is only the test lab and a `shld --version` command. Names, options
-and behaviour may still change.
+**Work in progress.** `shld` starts a normal interactive SSH session through the real OpenSSH client and behaves like
+plain `ssh` while you work in it. The comfort, the record, the receipt and file transfer are planned and not built.
+Names, options and behaviour may still change.
 
-SSHield (binary `shld`) will be a wrapper around the real OpenSSH client. It will start a normal SSH session and add comfort
-around it. Its tagline: a guarded SSH session, with your shell comfort, a verifiable record of what you did, and no files
-of ours on the host. It is meant mainly for defensive work on customer systems. Authorised offensive engagements use the
-same features and get none of their own.
+SSHield (binary `shld`) is meant to become a wrapper around the real OpenSSH client with comfort around the session. Its
+tagline: a guarded SSH session, with your shell comfort, a verifiable record of what you did, and no files of ours on the
+host. It is meant mainly for defensive work on customer systems. Authorised offensive engagements use the same features
+and get none of their own.
+
+## What works today
+
+- `shld [ssh options] [user@]host` starts an interactive session with the real `ssh`. OpenSSH does the authentication:
+  `shld` never sees a passphrase or password and stores none.
+- The lab in `lab/` compares Ctrl-C, Ctrl-Z, `fg`, a job in the background, window resize and the terminal modes after the
+  session with plain `ssh`, on macOS and in a Linux container.
+- `shld --version` prints the version.
+- `--plain` in front of the host runs `ssh` as it is, with your arguments. A command line that is not an interactive
+  session is also handed to `ssh` unchanged: a remote command, options such as `-N`, `-T` or `-W`, no terminal on stdin,
+  stdout or stderr, or a configuration with `RemoteCommand` or `RequestTTY no`.
+
+## What is still missing
+
+Comfort, record, receipt and file transfer are planned. The options and subcommands that belong to them (`--ir`,
+`--case`, `--tmux`, `--no-record`, `--facts`, `--no-facts`, `--no-history`, `--no-filter`, `get`, `put`, `facts`,
+`diff`, `note`, `out`, `ls`, `play`, `report`, `verify`) end with `shld: NAME is not available yet` and status 2, before
+anything is started.
+
+## Build and run
+
+Needs Rust 1.101.0 (`rust-toolchain.toml`) and an OpenSSH client (`ssh`) in `PATH`.
+
+    cargo build --locked
+    target/debug/shld --version
+    target/debug/shld user@host
+
+## Differences to plain `ssh`
+
+All of these are measured in the lab (`lab/`) or follow from the code; none is hidden.
+
+- `shld` logs in with `ssh` once and then runs the session over a shared connection of its own (a control socket in a
+  directory under `/tmp`). Because of that the escapes `~C` and `~&` answer with the refusal of OpenSSH for shared
+  connections (`~C escape not available to multiplexed sessions`, `~& escape not available to multiplexed sessions`).
+- The last line of a session reads `Shared connection to HOST closed.` instead of `Connection to HOST closed.`.
+- After SIGTERM the exit status is 143 (the tool ends by the signal), where plain `ssh` ends with 255.
+- A `Match exec` in your `ssh_config` runs more than once per start: `shld` asks `ssh` for the configuration, logs in, and
+  starts the session, and each of these reads the configuration.
+- `ssh` is taken from the absolute directories in `PATH` only; relative and empty entries are skipped, and so is a program
+  that is `shld` itself.
+- Inside a session a host name with a character outside `[A-Za-z0-9._:@%[]-]` (or one that starts with `-`) is refused
+  with status 2. Use `--plain` for such a name.
+- After `kill -9` of `shld` the session ends at once. The background connection (`ControlPersist=60`) ends within about
+  60 seconds. A directory that a killed `shld` leaves in `/tmp` is removed by a later start once it is ten minutes old.
+
+On macOS, `ssh host &`, then `fg`, then typing the passphrase shows the passphrase in clear text, with plain `ssh` as
+well as with `shld`. Do not start a connection that asks for a passphrase with `&`.
 
 ## Promises
 
-What the finished tool will do; no feature exists yet.
+What the finished tool will do. The first line already holds for the code that exists: `shld` has no dependency but
+`libc` and opens no network connection of its own.
 
 - No telemetry, no account, no update check, no network except through `ssh`.
 - SSHield does not hide the session from the system operator and does not suppress the operator's logs (login, audit).
   Only your own shell history can be switched off with `--no-history`, and the tool reports that.
-
-## Run
-
-    cargo build
-    target/debug/shld --version
 
 ## Check
 
