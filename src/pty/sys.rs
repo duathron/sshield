@@ -675,7 +675,7 @@ pub fn raise(sig: c_int) -> io::Result<()> {
 
 /// No core file of this process any more: the soft limit of `RLIMIT_CORE` goes to 0 (the hard limit stays). The memory
 /// of the tool holds text of the session, and a signal whose default action dumps core would write it to a file.
-/// Only this process is changed; a child that is started later gets this limit, so it is called when the tool ends.
+/// A child that is started later inherits the limit, so it is called once, when a session starts.
 pub fn forbid_core_file() -> io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
