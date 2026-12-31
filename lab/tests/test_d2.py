@@ -21,7 +21,11 @@ from server import lab
 from test_session import Session, shld
 
 # Says UP and ends on a line. The readiness check of the lab asks for `true`, which runs as asked.
-REMOTE = 'if [ -n "$SSH_ORIGINAL_COMMAND" ]; then exec sh -c "$SSH_ORIGINAL_COMMAND"; fi; echo UP; read line; exit 0'
+# The start command of the tool (`exec sh -c ...`) is not run: nobody answers it, the channel stays the session.
+REMOTE = (
+    'case "$SSH_ORIGINAL_COMMAND" in "" | "exec sh -c "*) ;; *) exec sh -c "$SSH_ORIGINAL_COMMAND";; esac; '
+    "echo UP; read line; exit 0"
+)
 FORWARDING = ("DisableForwarding no",)
 
 
@@ -90,7 +94,8 @@ def test_a_jump_host_gives_one_login_on_each_host(tmp_path, how):
 def test_an_own_control_master_with_persist_does_not_hold_up_the_end(tmp_path):
     with lab("loopback", force_command=REMOTE) as lb:
         add_to_config(lb, "ControlMaster auto", f"ControlPath {lb.dir}/own-%C", "ControlPersist 60")
-        took = one_login(tmp_path, lb)
+        # The keys wait 5 s for an answer of the host (this host gives none): the time is measured after that.
+        took = one_login(tmp_path, lb, during=lambda _s: time.sleep(5.5))
         assert took < 3, took
         assert not list(lb.dir.glob("own-*")), "a master of the user's own was started"
 

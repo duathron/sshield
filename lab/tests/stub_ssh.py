@@ -41,6 +41,7 @@ session call does. With STUB_SOCKET the login leaves a socket at the control pat
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import json
 import os
@@ -243,7 +244,7 @@ def main() -> int:
         return login(directory)
     for number in filter(None, os.environ.get("STUB_IGNORE", "").split(",")):
         signal.signal(int(number), signal.SIG_IGN)  # what `nohup` or a shell would have left
-    with (directory / "session-calls").open("a") as calls:  # every call that is a session, with or without the command
+    with contextlib.suppress(OSError), (directory / "session-calls").open("a") as calls:  # every session call
         calls.write(json.dumps(sys.argv[1:]) + "\n")
     command = start_command()
     if command is not None and (ended := play_host(directory, command)) is not None:

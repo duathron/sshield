@@ -159,10 +159,13 @@ def test_target_shld_takes_the_binary_from_shld_bin(tmp_path, monkeypatch):
     monkeypatch.setenv("SHLD_BIN", str(binary))
     target = cases.lookup_target("shld")
     assert target.sigterm_status == 143
-    assert target.force_command == cases.REMOTE_COMMAND
+    assert target.force_command is None, "the shell is the bash that the tool starts"
     command = target.command(Path("/x/config"))
     assert command == f"{binary} -F /x/config lab"
-    assert cases.REMOTE_COMMAND not in command  # the remote shell comes from ForceCommand, not from the command line
+    assert cases.REMOTE_COMMAND not in command  # the remote shell is not on the command line
+    assert target.prompt == r"P> $"
+    forced = cases.lookup_target("shld-forced")  # null control: the old target keeps the ForceCommand
+    assert forced.force_command == cases.REMOTE_COMMAND and forced.prompt == cases.PROMPT
 
 
 def test_target_shld_defaults_to_the_debug_build_of_this_repository(monkeypatch):
