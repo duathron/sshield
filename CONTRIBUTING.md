@@ -29,8 +29,8 @@ Container (Linux, `sshd -i`, no network, source mounted read-only):
     docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/run.py --server inetd --target ssh
     docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/matrix.py --server inetd
 
-CI runs the same steps (`linux-lab`, `macos-lab`) next to `rust`; the single required check `check` is red unless
-all three jobs ended with `success`.
+CI runs the same steps in the jobs `linux-lab` and `macos-lab`, next to `rust`, `linux-tests` and `macos-tests`; the
+single required check `check` is red unless all five jobs ended with `success`.
 
 ### Known limit: SIGKILL
 

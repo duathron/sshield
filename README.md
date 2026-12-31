@@ -12,7 +12,8 @@ and get none of their own.
 ## What works today
 
 - `shld [ssh options] [user@]host` starts an interactive session with the real `ssh`. OpenSSH does the authentication:
-  `shld` never sees a passphrase or password and stores none.
+  what `ssh` asks for at the login (passphrase, password) never passes through `shld`. What you type in the session
+  does pass through its memory, a key or a `sudo` password too; none of it is stored.
 - The lab in `lab/` compares Ctrl-C, Ctrl-Z, `fg`, a job in the background, window resize and the terminal modes after the
   session with plain `ssh`, on macOS and in a Linux container.
 - `shld --version` prints the version.
@@ -21,6 +22,9 @@ and get none of their own.
   stdout or stderr, or a configuration with `RemoteCommand` or `RequestTTY no`.
 
 ## What is still missing
+
+When the host leaves mouse, focus, paste or keyboard modes, or the second screen, switched on, `shld` does not switch
+them off yet, the same as plain `ssh`.
 
 Comfort, record, receipt and file transfer are planned. The options and subcommands that belong to them (`--ir`,
 `--case`, `--tmux`, `--no-record`, `--facts`, `--no-facts`, `--no-history`, `--no-filter`, `get`, `put`, `facts`,
@@ -37,21 +41,28 @@ Needs Rust 1.101.0 (`rust-toolchain.toml`) and an OpenSSH client (`ssh`) in `PAT
 
 ## Differences to plain `ssh`
 
-All of these are measured in the lab (`lab/`) or follow from the code; none is hidden.
+All of these are measured in the lab (`lab/`) or follow from the code.
 
 - `shld` logs in with `ssh` once and then runs the session over a shared connection of its own (a control socket in a
   directory under `/tmp`). Because of that the escapes `~C` and `~&` answer with the refusal of OpenSSH for shared
   connections (`~C escape not available to multiplexed sessions`, `~& escape not available to multiplexed sessions`).
 - The last line of a session reads `Shared connection to HOST closed.` instead of `Connection to HOST closed.`.
-- After SIGTERM the exit status is 143 (the tool ends by the signal), where plain `ssh` ends with 255.
+- After SIGHUP, SIGINT, SIGQUIT and SIGTERM the tool ends by the same signal (status 129, 130, 131 and 143), where plain
+  `ssh` ends with 255. `shld` sets its own core limit to 0 first: it leaves no core file, which would hold text of the
+  session. SIGQUIT also goes on to the `ssh` of the session, which keeps the core limit it had.
+- `kill -INT` or `kill -QUIT` sent to `shld` alone, during the login, is not passed on to the login `ssh`; SIGTERM and
+  SIGHUP are. Ctrl-C at the keyboard works as with plain `ssh`.
+- `LocalCommand` runs once, at the login, not again for the session.
 - A `Match exec` in your `ssh_config` runs more than once per start: `shld` asks `ssh` for the configuration, logs in, and
   starts the session, and each of these reads the configuration.
 - `ssh` is taken from the absolute directories in `PATH` only; relative and empty entries are skipped, and so is a program
   that is `shld` itself.
+- Large input is slower than with `ssh` on macOS (10 MB: 15.7 s against 4.2 s in the lab). Nothing is lost.
 - Inside a session a host name with a character outside `[A-Za-z0-9._:@%[]-]` (or one that starts with `-`) is refused
   with status 2. Use `--plain` for such a name.
 - After `kill -9` of `shld` the session ends at once. The background connection (`ControlPersist=60`) ends within about
-  60 seconds. A directory that a killed `shld` leaves in `/tmp` is removed by a later start once it is ten minutes old.
+  60 seconds; port and agent forwardings of the login live as long as that connection. A directory that a killed `shld`
+  leaves in `/tmp` is removed by a later start once it is ten minutes old.
 
 On macOS, `ssh host &`, then `fg`, then typing the passphrase shows the passphrase in clear text, with plain `ssh` as
 well as with `shld`. Do not start a connection that asks for a passphrase with `&`.

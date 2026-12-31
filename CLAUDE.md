@@ -14,7 +14,7 @@ Done = `sh scripts/check.sh` prints `check.sh: OK` and the smoke test through th
 
 - Rust crate `sshield` (binary `shld`) lives in `src/`. Python (`scripts/`, `tests/`, later `lab/`) is tooling only;
   `pyproject.toml` has no build system.
-- `unsafe_code = "deny"` in `Cargo.toml` until part T1 releases the `pty` module.
+- `unsafe_code = "deny"` in `Cargo.toml`: `unsafe` is allowed in `src/pty/sys.rs` only, each block with a `// SAFETY:` line.
 - `features.json` is the feature list. All items start `failing`; flip one to `passing` only when its smoke test
   passes on `main`. `smoke_test` may be `null` only while `failing`. Never delete or reword an item to make it pass.
 - `scripts/tier.py` decides LIGHT or HIGH from file paths. Default is HIGH. Add this project's HIGH paths there.
