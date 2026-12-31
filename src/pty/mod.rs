@@ -732,10 +732,11 @@ impl State<'_> {
         }
     }
 
-    /// The signal goes on to `ssh`, and so does SIGCONT: a stopped process gets a signal only when it continues.
+    /// The signal goes on to `ssh` (SIGQUIT as SIGTERM, see `for_ssh`), and so does SIGCONT: a stopped process gets a
+    /// signal only when it continues.
     fn forward(&self, sig: c_int) {
         if let Some(pid) = self.ssh {
-            let _ = sys::kill(pid, sig);
+            let _ = sys::kill(pid, for_ssh(sig));
             let _ = sys::kill(pid, sys::SIGCONT);
         }
     }
@@ -905,6 +906,17 @@ impl State<'_> {
     }
 }
 
+/// The signal that `ssh` gets for one that the tool got. SIGQUIT becomes SIGTERM: `ssh` over a shared connection does not
+/// catch SIGQUIT, and its default action writes a core file with text of the session. The tool itself still ends by the
+/// signal it got.
+fn for_ssh(sig: c_int) -> c_int {
+    if sig == sys::SIGQUIT {
+        sys::SIGTERM
+    } else {
+        sig
+    }
+}
+
 fn is_retry(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -1058,6 +1070,14 @@ mod tests {
             format!("{:?}", end_like(Ending::Exit(7))),
             format!("{:?}", ExitCode::from(8))
         );
+    }
+
+    #[test]
+    fn ssh_gets_sigterm_for_sigquit_and_the_other_signals_as_they_are() {
+        assert_eq!(for_ssh(sys::SIGQUIT), sys::SIGTERM);
+        for sig in [sys::SIGHUP, sys::SIGTERM, sys::SIGINT] {
+            assert_eq!(for_ssh(sig), sig);
+        }
     }
 
     #[test]

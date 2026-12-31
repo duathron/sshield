@@ -9,6 +9,7 @@ Modes:
   exit       end with the status STUB_ARG
   die        end by the signal STUB_ARG
   signals    catch SIGTERM, SIGHUP, SIGQUIT, write `got-TERM` / `got-HUP` / `got-QUIT`, end with status 0 (a clean end)
+  quit-default  as `signals`, but SIGQUIT keeps its default action (a core file, if the limit allows one)
   stop       print UP, stop itself (SIGSTOP) when it reads `s`, print `CONT rows cols` when it is continued, end on `q`
   echo       print UP, write every byte it reads as hex to typed.hex, end on `q`, end by SIGUSR1 on `k`
   flood      print UP, write lines without end, write `got-ctrl-c` and end when it reads 0x03
@@ -179,7 +180,7 @@ def main() -> int:
         return 0
 
     tty.setraw(0)
-    if mode == "signals":
+    if mode in ("signals", "quit-default"):
         done = False
 
         def on_signal(signum: int, _frame: object) -> None:
@@ -189,7 +190,8 @@ def main() -> int:
 
         signal.signal(signal.SIGTERM, on_signal)
         signal.signal(signal.SIGHUP, on_signal)
-        signal.signal(signal.SIGQUIT, on_signal)  # it must not dump core itself: a core file of the tool is looked for
+        if mode == "signals":  # `quit-default` leaves SIGQUIT alone: like `ssh` over a shared connection, it dumps core
+            signal.signal(signal.SIGQUIT, on_signal)
         write_all(1, b"UP")
         while not done:
             time.sleep(0.05)

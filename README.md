@@ -49,7 +49,8 @@ All of these are measured in the lab (`lab/`) or follow from the code.
 - The last line of a session reads `Shared connection to HOST closed.` instead of `Connection to HOST closed.`.
 - After SIGHUP, SIGINT, SIGQUIT and SIGTERM the tool ends by the same signal (status 129, 130, 131 and 143), where plain
   `ssh` ends with 255. `shld` sets its own core limit to 0 first: it leaves no core file, which would hold text of the
-  session. SIGQUIT also goes on to the `ssh` of the session, which keeps the core limit it had.
+  session. SIGHUP, SIGINT and SIGTERM sent to the tool during a session go on to its `ssh`; SIGQUIT goes on as SIGTERM,
+  so that the `ssh` of the session writes no core file either.
 - `kill -INT` or `kill -QUIT` sent to `shld` alone, during the login, is not passed on to the login `ssh`; SIGTERM and
   SIGHUP are. Ctrl-C at the keyboard works as with plain `ssh`.
 - `LocalCommand` runs once, at the login, not again for the session.

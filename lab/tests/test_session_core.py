@@ -60,7 +60,37 @@ def test_no_core_file_when_the_tool_ends_by_sigquit(tmp_path):
             pytest.skip(f"this system writes core files elsewhere (core_pattern {pattern!r}): nothing to look for")
         with Session(tmp_path, "signals") as s:
             session_up(s)
-            s.send(signal.SIGQUIT)  # passed on to the stand-in, which ends in an orderly way
+            s.send(signal.SIGQUIT)
             assert s.end() == ("signaled", signal.SIGQUIT), "the tool still ends by the signal"
+            time.sleep(0.5)
+            assert core_files(tmp_path) == [], "a core file holds text of the session"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS writes core files to /cores, and not by default")
+def test_sigquit_does_not_make_the_ssh_of_the_session_write_a_core_file(tmp_path):
+    """The stand-in keeps the default action of SIGQUIT, as `ssh` does over a shared connection: it would dump core."""
+    with unlimited_core():
+        if not dumps_core_here(tmp_path):
+            pytest.skip("this system writes core files elsewhere: nothing to look for")
+        with Session(tmp_path, "quit-default") as s:
+            session_up(s)
+            s.send(signal.SIGQUIT)
+            assert s.end() == ("signaled", signal.SIGQUIT), "the tool still ends by the signal"
+            time.sleep(0.5)
+            assert not (tmp_path / "got-QUIT").exists()
+            assert core_files(tmp_path) == [], "the ssh of the session got SIGQUIT and wrote a core file"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS writes core files to /cores, and not by default")
+def test_sigquit_with_the_real_ssh_leaves_no_core_file(tmp_path):
+    from real_lab import SLEEP, real_session
+
+    with unlimited_core():
+        if not dumps_core_here(tmp_path):
+            pytest.skip("this system writes core files elsewhere: nothing to look for")
+        with real_session(tmp_path, "shld", SLEEP) as s:
+            assert s.expect(b"UP"), s.received
+            s.send(signal.SIGQUIT)
+            assert s.end() == ("signaled", signal.SIGQUIT)
             time.sleep(0.5)
             assert core_files(tmp_path) == [], "a core file holds text of the session"
