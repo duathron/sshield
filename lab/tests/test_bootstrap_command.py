@@ -2,10 +2,9 @@
 login shell (`<shell> -c <command>`, as `sshd` starts it); no `sshd` is needed.
 
 The command and the payload come from the product: `shld` runs against the stand-in for `ssh` (stub_ssh.py), which
-writes
-down the command it was given and plays the host for the payload (it answers `RDY`, reads what the tool sends, records
-it). Nothing is written by `cargo test`, so the tests run where `cargo` is not there (the container, the test jobs of
-CI).
+writes down the command it was given and plays the host for the payload (it answers `RDY`, reads what the tool sends,
+records it). Nothing is written by `cargo test`, so the tests run where `cargo` is not there (the container, the test
+jobs of CI).
 
 Null controls: each negative result has a run that is the same but for the one thing under test and shows the
 opposite (a mark that does run, a start that does read a file, a command that does change the terminal).

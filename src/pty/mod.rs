@@ -39,9 +39,9 @@ pub enum Ending {
 /// Run `argv` (`argv[0]` is the program, used as it stands) in a PTY of its own and give it the user's terminal.
 ///
 /// `hook` sees every chunk of output of the program before it goes to the terminal, and every key before it goes to the
-/// program (see `handshake`). `escape` is the escape character (`None`: none). Returns when the program has ended and all its output is on the terminal; the terminal is back in
-/// the mode it was in before. If the tool was asked to end by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that
-/// signal, whatever `ssh` did.
+/// program (see `handshake`). `escape` is the escape character (`None`: none). Returns when the program has ended and
+/// all its output is on the terminal; the terminal is back in the mode it was in before. If the tool was asked to end
+/// by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that signal, whatever `ssh` did.
 pub fn run(
     argv: &[CString],
     term_name: &str,
