@@ -109,8 +109,12 @@ fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<E
         }
     };
     login::close(ssh, &dir);
-    // A failed login ends the way `ssh` ended, also after Ctrl-C; the rest is decided in one place.
-    let killed = pty::killed();
+    ended_by(pty::killed(), result)
+}
+
+/// A failed login ends the way `ssh` ended, also after Ctrl-C; the rest is decided in `pty::ending_after`. SIGTERM and
+/// SIGHUP win over an error of the tool.
+fn ended_by(killed: Option<i32>, result: Result<Ending, String>) -> Result<Ending, String> {
     match result {
         Ok(ending) => Ok(pty::ending_after(killed, ending, false)),
         Err(_) if matches!(killed, Some(pty::sys::SIGTERM | pty::sys::SIGHUP)) => {
@@ -147,4 +151,37 @@ fn session_over(
 fn fail(message: &str) -> ExitCode {
     eprintln!("{message}");
     ExitCode::from(FAILED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_and_the_result_of_the_tool_give_the_ending() {
+        use pty::sys::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+        let err = || Err("shld: x".to_string());
+        // no signal: as it is
+        assert_eq!(ended_by(None, Ok(Ending::Exit(255))), Ok(Ending::Exit(255)));
+        assert_eq!(ended_by(None, err()), err());
+        // an error of the tool: only SIGTERM and SIGHUP turn it into the end by the signal
+        for sig in [SIGTERM, SIGHUP] {
+            assert_eq!(ended_by(Some(sig), err()), Ok(Ending::Signal(sig)));
+            assert_eq!(
+                ended_by(Some(sig), Ok(Ending::Exit(255))),
+                Ok(Ending::Signal(sig))
+            );
+        }
+        for sig in [SIGINT, SIGQUIT] {
+            assert_eq!(ended_by(Some(sig), err()), err());
+            assert_eq!(
+                ended_by(Some(sig), Ok(Ending::Exit(255))),
+                Ok(Ending::Exit(255))
+            );
+            assert_eq!(
+                ended_by(Some(sig), Ok(Ending::Exit(0))),
+                Ok(Ending::Signal(sig))
+            );
+        }
+    }
 }

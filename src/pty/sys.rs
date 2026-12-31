@@ -1048,7 +1048,12 @@ mod tests {
             }
         });
         // TCSADRAIN waits until the output is taken: interrupted after 100 ms, it is made again.
+        let started = std::time::Instant::now();
         tcsetattr(slave.as_raw_fd(), &t).unwrap();
+        // Null control, where the system lets the call wait at all: macOS does (410 ms measured), Linux does not (the
+        // call came back after microseconds), so there a signal never interrupts it and a missing restart cannot show.
+        #[cfg(target_os = "macos")]
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
         signal.join().unwrap();
         reader.join().unwrap();
     }

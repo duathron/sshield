@@ -259,11 +259,11 @@ mod tests {
         let made = RuntimeDir::create_in(&base.0, Some(&program)).unwrap();
         let took = started.elapsed();
         assert!(
-            took >= ssh::EXIT_LIMIT,
+            took >= Duration::from_secs(2),
             "{took:?}: the limit was not waited for"
         );
         assert!(
-            took < ssh::EXIT_LIMIT + Duration::from_secs(10),
+            took < Duration::from_secs(10),
             "{took:?}: the start waited for much longer than the limit (the age limit is {LEFTOVER_AGE:?})"
         );
         assert!(
