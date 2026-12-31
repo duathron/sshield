@@ -6,13 +6,13 @@ case "$family" in
 apt)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    apt-get install -y --no-install-recommends openssh-server sudo bash-completion less procps strace
+    apt-get install -y --no-install-recommends openssh-server sudo bash-completion less procps strace tmux
     rm -rf /var/lib/apt/lists/*
     mkdir -p /run/sshd
     useradd -m -s /bin/bash lab
     ;;
 dnf)
-    dnf -y install openssh-server sudo bash-completion less procps-ng strace
+    dnf -y install openssh-server sudo bash-completion less procps-ng strace tmux
     dnf clean all
     useradd -m -s /bin/bash lab
     ;;
@@ -20,7 +20,7 @@ yum)
     # CentOS 7 is out of support: its repositories live in the vault, which keeps the last release, 7.9.2009, in the
     # layout of the mirrors (the base URL of the image names `centos` on x86_64 and `altarch` on arm64).
     sed -i -e 's|^mirrorlist=|#mirrorlist=|' -e 's|^#baseurl=http://mirror.centos.org/|baseurl=http://vault.centos.org/|' -e '/^baseurl=/s|\$releasever|7.9.2009|' /etc/yum.repos.d/CentOS-*.repo
-    yum -y install openssh-server sudo bash-completion less procps-ng strace
+    yum -y install openssh-server sudo bash-completion less procps-ng strace tmux
     yum clean all
     useradd -m -s /bin/bash lab
     ;;

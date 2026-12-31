@@ -40,14 +40,17 @@ CONF_DIR = "/etc/ssh/lab"
 SSHD = "/usr/sbin/sshd"
 
 # --- the modes of the product -----------------------------------------------------------------------------------------
-# One entry per mode: name -> (arguments of `shld`, what is expected of it, or None). A mode is switched on by removing
-# the `#` of its line. `--ir` and `--no-history` are being built (T2); `--tmux` follows.
-MODES: dict[str, tuple[tuple[str, ...], str | None]] = {
-    "plain": ((), None),
-    # "ir": (("--ir",), "no start file of the host is read, no motd; R1 as for plain"),
-    # "no-history": (("--no-history",), "the history file keeps its bytes and its time; R1 as for plain"),
-    # "tmux": (("--tmux", "lab"), "a tmux session on the host; R1 names it"),
+# One entry per mode: name -> (arguments of `shld`, what is expected of it). hosts.py has a check per mode, residue.py
+# names the one difference to plain `ssh` that a mode is meant to make (`tmux`: the server stays).
+MODES: dict[str, tuple[tuple[str, ...], str]] = {
+    "plain": ((), "the checks of H1; R1 the same as plain ssh"),
+    "ir": (("--ir",), "no start file of the host is read, no motd, the history is kept whole; R1 as for plain"),
+    "no-history": (("--no-history",), "the history file keeps its bytes and its time; R1 as for plain"),
+    "tmux": (("--tmux", "lab"), "a tmux session on the host; R1 names the tmux server that stays"),
 }
+# The modes other than `plain` run on these systems only (and on the one without bash, where `--ir` and `--no-history`
+# end with status 2): the time of the steps `hosts` and `residue` (see CONTRIBUTING.md).
+MODE_HOSTS = ("debian13", "centos7", "kali", "alpine")
 
 
 @dataclass(frozen=True)

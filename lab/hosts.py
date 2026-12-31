@@ -1,7 +1,8 @@
 """H1 (and the part of H2 without the login shell): `shld` on eight real Linux systems, and one without bash.
 Python 3.12+, standard library only; needs docker, tmux and the images of lab/hostimage (`--build`).
 
-    python3 lab/hosts.py [--build] [--hosts NAME,...] [--users lab,root] [--parallel N] [--no-controls]
+    python3 lab/hosts.py [--build] [--hosts NAME,...] [--users lab,root] [--modes plain,...] [--parallel N]
+                         [--no-controls]
 
 Every host is a container without a network (lab/hostlab.py); the client is the macOS build of `shld` and plain `ssh`,
 in a pane of a private tmux server (100x30), which is the independent screen model. Per host and per account (the normal
@@ -29,6 +30,7 @@ The modes of the product are in `hostlab.MODES`; the table has one block per mod
 from __future__ import annotations
 
 import argparse
+import itertools
 import re
 import sys
 import time
@@ -39,14 +41,31 @@ from pathlib import Path
 
 import hostlab
 import screens
-from hostlab import HOSTS, MODES, Container, Spec
+from hostlab import HOSTS, MODE_HOSTS, MODES, Container, Spec
 
 USERS = ("lab", "root")
 CONTROL_HOST = "debian13"
 DEFAULT_PARALLEL = 5
 WORK = hostlab.work_dir()
-CHECKS = ("locale", "prompt", "status", "history", "longline", "fullscreen", "env", "noexec", "exit7")
+CHECKS = (
+    "locale",
+    "prompt",
+    "status",
+    "history",
+    "longline",
+    "fullscreen",
+    "env",
+    "noexec",
+    "exit7",
+    "shsu",
+    "ir",
+    "no-history",
+    "tmux",
+)
+SESSION = ("prompt", "status", "history", "longline", "fullscreen", "exit7")
 BUILTINS = ("true", "false", ":", "pwd", "cd /", "cd", "echo x", "type cd", "printf y", "test -d /")
+IR_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+OLD_HISTORY = "hostlab-old-1\nhostlab-old-2\nhostlab-old-3\n"
 
 Cell = screens.Cell
 BLANK = screens.BLANK
@@ -315,7 +334,8 @@ def check_exit7(cx: Ctx, cl: Client, typed: int = 7) -> list[str]:
 
 def run_session(cx: Ctx, names: tuple[str, ...]) -> dict[str, list[str]]:
     """The checks of the session in one client, in this order; `exit7` last. A check that needs the prompt is `not run`
-    if the prompt did not come."""
+    if the prompt did not come. In the mode `tmux` the shell of the session is the one of `tmux`, not ours: the checks
+    of the prompt do not apply there (see `check_tmux`)."""
     table: dict[str, Callable[[Ctx, Client], list[str]]] = {
         "prompt": check_prompt,
         "status": check_status,
@@ -408,6 +428,150 @@ def check_noexec(cx: Ctx) -> list[str]:
     return [f"a program was started: {line}" for line in exec_calls(cx, BUILTINS)]
 
 
+# --- the modes: what each one promises ------------------------------------------------------------------------------
+
+
+def home_of(user: str) -> str:
+    return "/root" if user == "root" else f"/home/{user}"
+
+
+def put(cx: Ctx, path: str, text: str) -> None:
+    """A file in the host, written as root and given to the account."""
+    done = cx.c.exec(["sh", "-c", f"cat > {path} && chown {cx.user}: {path}"], input=text.encode())
+    if done.returncode != 0:
+        raise RuntimeError(f"cannot write {path} in the host: {done.stderr.decode(errors='replace').strip()}")
+
+
+_tags = itertools.count(1)
+
+
+def said(cl: Client, expression: str) -> str:
+    """The value of a shell expression as the session prints it: `echo "<<TAG:EXPR>>"`; the printed line starts with
+    `<<`, the typed line does not."""
+    tag = f"v{next(_tags)}"
+    cl.line(f'echo "<<{tag}:{expression}>>"')
+    found = re.compile(rf"<<{tag}:(.*)>>")
+
+    def values(s: screens.Screen) -> list[str]:
+        return [m[1] for line in s.lines if line.startswith("<<") and (m := found.fullmatch(line.rstrip()))]
+
+    return values(cl.wait(f"value of {expression}", lambda s: bool(values(s))))[0]
+
+
+def ended(cl: Client) -> None:
+    cl.line("exit 0")
+    cl.wait("end of the client", lambda s: "client status" in s.text)
+
+
+def file_state(cx: Ctx, path: str) -> str:
+    """Size, modification time and content hash of a file of the host."""
+    return cx.c.sh(f"stat -c '%s %Y' {path} && sha256sum {path}").strip()
+
+
+def prefix_kept(cx: Ctx, path: str, old: str) -> bool:
+    """The file starts with the bytes of `old` (the history of the host is kept whole)."""
+    return (
+        cx.c.sh(
+            f'[ "$(head -c {len(old.encode())} {path})" = "$(cat /tmp/old-history-{cx.user})" ] && echo yes'
+        ).strip()
+        == "yes"
+    )
+
+
+def check_ir(cx: Ctx) -> list[str]:
+    """`--ir`: no start file is read, no message of the day, the clean PATH, the history of the host kept whole."""
+    home = home_of(cx.user)
+    history = f"{home}/.bash_history"
+    put(cx, f"{home}/.bash_profile", "export HOSTLAB_START=read\n")
+    put(cx, history, OLD_HISTORY)
+    put(cx, f"/tmp/old-history-{cx.user}", OLD_HISTORY)  # noqa: S108  # in the host
+    cx.c.exec(["sh", "-c", "echo HOSTLAB-MOTD > /etc/motd"])
+    problems: list[str] = []
+    with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
+        s = cl.wait("prompt", at_prompt(cx.signs))
+        if "HOSTLAB-MOTD" in s.text:
+            problems.append("the message of the day was shown")
+        for expression, want in (
+            ("${HOSTLAB_START-unset}", "unset"),
+            ("$PATH", IR_PATH),
+            ("$(history | grep -c 'hostlab-ol[d]')", "3"),
+        ):
+            got = said(cl, expression)
+            if got != want:
+                problems.append(f"{expression} is {got!r}, want {want!r}")
+        ended(cl)
+    if not prefix_kept(cx, history, OLD_HISTORY):
+        problems.append("the history file of the host does not start with its old bytes")
+    if "HOSTLAB_START" not in cx.c.sh(f"cat {history}"):
+        problems.append("the new lines are not in the history file")
+    return problems
+
+
+def check_no_history(cx: Ctx) -> list[str]:
+    """`--no-history`: the history file keeps its bytes and its time, HISTFILE is gone, the lines of the host are in
+    memory, one line says so."""
+    history = f"{home_of(cx.user)}/.bash_history"
+    put(cx, history, OLD_HISTORY)
+    cx.c.exec(["touch", "-d", "2020-01-01 00:00:00", history])
+    before = file_state(cx, history)
+    banner = "shld: shell history is NOT written on this host (--no-history); logins and audit logs still are"
+    problems: list[str] = []
+    with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
+        s = cl.wait("prompt", at_prompt(cx.signs))
+        if banner not in s.text:
+            problems.append("the line that says the history is not written is missing")
+        for expression, want in (("${HISTFILE-unset}", "unset"), ("$(history | grep -c 'hostlab-ol[d]')", "3")):
+            got = said(cl, expression)
+            if got != want:
+                problems.append(f"{expression} is {got!r}, want {want!r}")
+        cl.line("echo typed-in-the-session")
+        ended(cl)
+    after = file_state(cx, history)
+    if after != before:
+        problems.append(f"the history file changed: {before!r} then {after!r}")
+    return problems
+
+
+def check_tmux(cx: Ctx) -> list[str]:
+    """`--tmux lab`: the first command is `tmux new-session -A -s lab`; detached, the shell of the tool is back, the
+    session is on the host, and the client ends with the status that was typed."""
+    problems: list[str] = []
+    with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
+        cl.wait("tmux", lambda s: any(re.match(r"\[lab\] 0:", line) for line in s.lines))
+        cl.line("echo in-tmux-$((6*7))")
+        cl.wait("the shell of tmux", lambda s: "in-tmux-42" in s.lines)
+        cl.type("\x02")
+        cl.type("d")
+        s = cl.wait("detached", lambda s: "[detached" in s.text and at_prompt(cx.signs)(s))
+        line = "shld: tmux session lab (new): keeps running on this host until you end it"
+        if line not in s.lines:
+            problems.append(f"the line before tmux is missing: {shown(s)}")
+        cl.line("tmux ls")
+        cl.wait("session list", lambda s: any(x.startswith("lab: 1 windows") for x in s.lines))
+        problems += check_exit7(cx, cl)
+    return problems
+
+
+def check_shsu(cx: Ctx, grant: bool = True) -> list[str]:
+    """`shsu` on an account that may run anything without a password: the prompt of root, `exit 3` gives status 3, and
+    the prompt of the account is back."""
+    if grant:
+        cx.c.sh("echo 'lab ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/hostlab && chmod 440 /etc/sudoers.d/hostlab")
+    problems: list[str] = []
+    with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
+        cl.wait("prompt", at_prompt(cx.signs))
+        cl.line('shsu; echo "st=$?"')
+        root = prompt_cells("root", cx.host, home_of(cx.user), cx.signs)
+        s = cl.wait("prompt of root", lambda s: not prompt_problems(s, root))
+        problems += prompt_problems(s, root)
+        cl.line("exit 3")
+        s = cl.wait("back", lambda s: "st=3" in s.lines and at_prompt(cx.signs)(s))
+        problems += [f"after `exit`: {p}" for p in prompt_problems(s, cx.prompt())]
+        cl.line("exit 0")
+        cl.wait("end", lambda s: "client status" in s.text)
+    return problems
+
+
 # --- one host --------------------------------------------------------------------------------------------------------
 
 
@@ -418,8 +582,13 @@ def locale_problem(c: Container, spec: Spec) -> str:
     return "" if charmap == "UTF-8" else f"LANG={spec.lang} gives the charmap {charmap!r}, not UTF-8"
 
 
-def check_host(spec: Spec, users: tuple[str, ...], options: tuple[str, ...]) -> dict[str, dict[str, list[str]]]:
-    """user -> check -> problems, for one system. A failure of the set-up is a problem of every check of the user."""
+def check_host(
+    spec: Spec, users: tuple[str, ...], mode: str, options: tuple[str, ...]
+) -> dict[str, dict[str, list[str]]]:
+    """user -> check -> problems, for one system. A failure of the set-up is a problem of every check of the user.
+    `plain`: all checks, `shsu` for the account that may use `sudo`. `ir` and `no-history`: the checks of the session
+    and `noexec`, and the check of the mode in place of `env` (the bash of the mode is not the bash of plain `ssh`).
+    `tmux`: the shell of the session is the one of `tmux`: only the check of the mode."""
     result: dict[str, dict[str, list[str]]] = {}
     with Container(spec, WORK) as c:
         result_locale = locale_problem(c, spec)
@@ -428,27 +597,55 @@ def check_host(spec: Spec, users: tuple[str, ...], options: tuple[str, ...]) -> 
             cx = Ctx(c, spec, user, "shld", options, signs)
             out: dict[str, list[str]] = {"locale": [result_locale] if result_locale else []}
             try:
-                out |= run_session(cx, ("prompt", "status", "history", "longline", "fullscreen", "exit7"))
-                out["env"] = check_env(cx)
-                out["noexec"] = check_noexec(cx)
+                if mode == "tmux":
+                    out["tmux"] = check_tmux(cx)
+                else:
+                    out |= run_session(cx, SESSION)
+                    out["noexec"] = check_noexec(cx)
+                    if mode == "plain":
+                        out["env"] = check_env(cx)
+                        if user == "lab":
+                            out["shsu"] = check_shsu(cx)
+                    elif mode == "ir":
+                        out["ir"] = check_ir(cx)
+                    else:
+                        out["no-history"] = check_no_history(cx)
             except Exception as exc:  # noqa: BLE001  a driver error is a red check, not a crash of the other hosts
                 out["driver"] = [f"{type(exc).__name__}: {exc}"]
             result[user] = out
     return result
 
 
-def check_plain_host(spec: Spec, users: tuple[str, ...], options: tuple[str, ...]) -> dict[str, dict[str, list[str]]]:
-    """The system without bash: one line of the tool, a working plain session, `exit 7` comes back."""
+def check_plain_host(
+    spec: Spec, users: tuple[str, ...], mode: str, options: tuple[str, ...]
+) -> dict[str, dict[str, list[str]]]:
+    """The system without bash. `plain` and `tmux`: one line of the tool (with `tmux`: ending in `tmux was not
+    started`), a working plain session, `exit 7` comes back. `ir` and `no-history`: no session, one line that says why,
+    client status 2."""
     result: dict[str, dict[str, list[str]]] = {}
     with Container(spec, WORK) as c:
         for user in users:
             problems: list[str] = []
+            key = "plain"
             try:
                 with Client(c, spec, user, "shld", options) as cl:
+                    if mode in ("ir", "no-history"):
+                        key = "refusal"
+                        s = cl.wait("refusal", lambda s: "client status" in s.text)
+                        text = "".join(s.lines)
+                        want = f"shld: {options[0]} cannot be kept on this host: bash cannot be started"
+                        if want not in text:
+                            problems.append(f"the refusal is not on the screen: {shown(s)}")
+                        if "client status 2" not in text:
+                            problems.append(f"the status of the client is not 2: {shown(s)}")
+                        result[user] = {key: problems}
+                        continue
                     s = cl.wait("session", lambda s: any(line.rstrip().endswith(("$", "#")) for line in s.lines))
                     tool_lines = [line for line in s.lines if line.startswith("shld:")]
                     if len(tool_lines) != 1:
                         problems.append(f"want one line of the tool, got {tool_lines}")
+                    if mode == "tmux" and not "".join(s.lines).count("; tmux was not started"):
+                        problems.append(f"the line does not say that tmux was not started: {shown(s)}")
                     if "SHD" in s.text or "command not found" in s.text or "not found" in s.text:
                         problems.append(f"the start command is visible on the screen: {shown(s)}")
                     if any(sign in s.text for sign in ("❯", "╭", "╰")):
@@ -458,12 +655,14 @@ def check_plain_host(spec: Spec, users: tuple[str, ...], options: tuple[str, ...
                     problems += check_exit7(Ctx(c, spec, user, "shld", options, UTF8), cl)
             except screens.NotReached as exc:
                 problems.append(f"step {exc.step}: not reached; screen: {shown(exc.grid) if exc.grid else exc}")
-            result[user] = {"plain": problems}
+            result[user] = {key: problems}
     return result
 
 
-def check_one(spec: Spec, users: tuple[str, ...], options: tuple[str, ...]) -> dict[str, dict[str, list[str]]]:
-    return (check_host if spec.bash else check_plain_host)(spec, users, options)
+def check_one(
+    spec: Spec, users: tuple[str, ...], mode: str, options: tuple[str, ...]
+) -> dict[str, dict[str, list[str]]]:
+    return (check_host if spec.bash else check_plain_host)(spec, users, mode, options)
 
 
 # --- null controls -------------------------------------------------------------------------------------------------
@@ -508,7 +707,9 @@ def controls() -> dict[str, list[str]]:
         with Client(c, spec, "lab", "shld") as cl:
             cl.wait("prompt", at_prompt(UTF8))
             out["exit7: another number"] = check_exit7(shld_cx, cl, typed=8)
-        out["plain: a host with bash taken for one without"] = check_plain_host(spec, ("lab",), ())["lab"]["plain"]
+        out["plain: a host with bash taken for one without"] = check_plain_host(spec, ("lab",), "plain", ())["lab"][
+            "plain"
+        ]
         # a variable more in the shell of the tool
         differences = comparison()[1]
         found = list(differences(dump_of(shld, "ssh"), dump_of(shld, "shld", before="export __shld_one_more=1")))
@@ -517,6 +718,16 @@ def controls() -> dict[str, list[str]]:
         # a program among the builtins
         calls = exec_calls(shld, (*BUILTINS, "/bin/true"))
         out["noexec: /bin/true among the builtins"] = [f"started: {x}" for x in calls if "/bin/true" in x]
+    # the checks of the modes against a session without the option, in a host of their own (they write files into it)
+    with Container(spec, WORK) as c:
+        bare = Ctx(c, spec, "lab", "shld", (), UTF8)
+        out["ir: a session without --ir"] = red(check_ir, bare)
+        out["no-history: a session without --no-history"] = red(check_no_history, bare)
+        out["tmux: a session without --tmux"] = red(check_tmux, bare)
+        out["shsu: sudo that asks for a password"] = red(check_shsu, bare, False)
+        out["refusal: a host with bash taken for one that refuses --ir"] = check_plain_host(
+            spec, ("lab",), "ir", ("--ir",)
+        )["lab"]["refusal"]
     return out
 
 
@@ -525,7 +736,7 @@ def controls() -> dict[str, list[str]]:
 
 def table(mode: str, rows: dict[str, dict[str, dict[str, list[str]]]]) -> tuple[str, int]:
     """The text of the table and the number of red cells."""
-    names = [*CHECKS, "plain", "driver"]
+    names = [*CHECKS, "plain", "refusal", "driver"]
     shown_names = [n for n in names if any(n in per for users in rows.values() for per in users.values())]
     lines = [f"mode {mode}", "{:<12} {:<5} ".format("host", "user") + " ".join(f"{n:<10}" for n in shown_names)]
     red = 0
@@ -562,6 +773,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--build", action="store_true", help="build the missing images first (uses the network)")
     ap.add_argument("--hosts", default=",".join(HOSTS))
     ap.add_argument("--users", default=",".join(USERS))
+    ap.add_argument("--modes", default=",".join(MODES), help="the modes of hostlab.MODES to run")
     ap.add_argument("--parallel", type=int, default=DEFAULT_PARALLEL)
     ap.add_argument("--no-controls", action="store_true")
     ap.add_argument("--build-only", action="store_true", help="build the missing images, then stop")
@@ -586,9 +798,17 @@ def main(argv: list[str]) -> int:
         print(f"hosts.py: no image for {missing}; run with --build", file=sys.stderr)
         return 2
     code = 0
+    wanted = [m for m in args.modes.split(",") if m]
+    if [m for m in wanted if m not in MODES]:
+        print(f"hosts.py: unknown mode in {wanted}; known: {', '.join(MODES)}", file=sys.stderr)
+        return 2
     for mode, (options, _expected) in MODES.items():
+        if mode not in wanted:
+            continue
+        # the other modes run on the systems of MODE_HOSTS only, and only where the caller asked for them
+        on = [n for n in names if mode == "plain" or n in MODE_HOSTS]
         with ThreadPoolExecutor(max_workers=args.parallel) as pool:
-            futures = {n: pool.submit(check_one, HOSTS[n], users, options) for n in names}
+            futures = {n: pool.submit(check_one, HOSTS[n], users, mode, options) for n in on}
             rows = {n: f.result() for n, f in futures.items()}
         text, red = table(mode, rows)
         print(text, flush=True)

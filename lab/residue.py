@@ -77,6 +77,40 @@ LOOP_SCRIPT = f"# SAMPLER-{{n}}\nwhile :; do find {WATCH} -xdev -printf 'S %p\\n
 
 Record = tuple[str, str, str, str, str]  # type, mode, owner, size, hash
 
+# What a mode is meant to do differently from plain `ssh` on the host: per mode and end, per area, patterns of the
+# entries of the comparison (digits made N in the processes). Each pattern must match at least one entry, else the
+# run is red; an entry that matches one is named in the output and not counted as a difference. `--tmux`: the
+# session and its server stay on the host when the connection ends (all ends but `exit`, which ends the shell of
+# tmux, and `kill-remote`, which kills it); the directory of the socket stays in every end.
+_TMUX_SOCKET = {
+    "files": (
+        r"^/tmp/tmux-\d+: ssh no change, shld created d$",
+        r"^/tmp/tmux-\d+/default: ssh no change, shld created s$",
+    ),
+    "loop": (r"^/tmp/tmux-\d+(/default(\.lock)?)?$",),
+}
+_TMUX_STAYS = {
+    "files": (*_TMUX_SOCKET["files"], r"^/home/lab/\.bash_history: ssh created f, shld no change$"),
+    "processes": (
+        r"^left lab tmux new-session -A -s lab: ssh no, shld yes$",
+        r"^left lab -bash: ssh no, shld yes$",
+    ),
+    "loop": _TMUX_SOCKET["loop"],
+}
+# `--no-history`: plain `ssh` creates `~/.bash_history` when the shell ends, the shell of the tool does not (the
+# account of the lab has none before; the promise is that nothing of the host's history is written or touched).
+_NO_HISTORY = {"files": (r"^/home/lab/\.bash_history: ssh created f, shld no change$",)}
+EXPECTED: dict[str, dict[str, dict[str, tuple[str, ...]]]] = {
+    "no-history": {"exit": _NO_HISTORY, "tilde-dot": _NO_HISTORY, "kill-client": _NO_HISTORY, "cut": _NO_HISTORY},
+    "tmux": {
+        "exit": _TMUX_SOCKET,
+        "kill-remote": _TMUX_SOCKET,
+        "tilde-dot": _TMUX_STAYS,
+        "kill-client": _TMUX_STAYS,
+        "cut": _TMUX_STAYS,
+    },
+}
+
 
 # --- snapshots ------------------------------------------------------------------------------------------------
 
@@ -225,9 +259,12 @@ def kill9(pids: list[int]) -> None:
                 pass
 
 
-def end_session(c: Container, cl: hosts.Client, end: str) -> None:
+def end_session(c: Container, cl: hosts.Client, end: str, tmux: bool = False) -> None:
     if end == "exit":
         cl.line("exit")
+        if tmux:  # the first `exit` ends the shell of tmux and with it the session; the shell of the tool is back
+            cl.wait("the shell of the tool", hosts.at_prompt(hosts.UTF8))
+            cl.line("exit")
     elif end == "tilde-dot":
         cl.type("\r")
         time.sleep(0.3)
@@ -252,6 +289,7 @@ def end_session(c: Container, cl: hosts.Client, end: str) -> None:
 
 def run_once(spec: hostlab.Spec, tool: str, end: str, options: tuple[str, ...], binary: Path | None, n: int) -> Run:
     run = Run(tool, end)
+    tmux = tool == "shld" and "--tmux" in options  # the shell of the session is the one of tmux
     with Container(spec, WORK) as c:
         procs_before = snapshot_procs(c)
         files_before = snapshot_files(c)
@@ -260,7 +298,9 @@ def run_once(spec: hostlab.Spec, tool: str, end: str, options: tuple[str, ...], 
         base = sampler.baseline()
         try:
             with hosts.Client(c, spec, "lab", tool, options, binary=binary) as cl:
-                if tool == "shld" and spec.bash:
+                if tmux and spec.bash:
+                    cl.wait("tmux", lambda s: any(re.match(r"\[lab\] 0:", line) for line in s.lines))
+                elif tool == "shld" and spec.bash:
                     cl.wait("prompt", hosts.at_prompt(hosts.UTF8))
                 else:
                     cl.wait("login", lambda s: bool(s.text.strip()))
@@ -269,7 +309,7 @@ def run_once(spec: hostlab.Spec, tool: str, end: str, options: tuple[str, ...], 
                 cl.wait("hello", lambda s: "hello-r1" in s.lines)
                 time.sleep(3.0)
                 try:
-                    end_session(c, cl, end)
+                    end_session(c, cl, end, tmux=tmux)
                 except RuntimeError as exc:
                     run.notes.append(f"driver: {exc}; processes: {c.sh('ps -eo pid,sid,tty,user,args')}")
                 try:
@@ -280,11 +320,13 @@ def run_once(spec: hostlab.Spec, tool: str, end: str, options: tuple[str, ...], 
                     run.status = "client did not end"
                     run.notes.append("the client did not end within 20 s")
                 run.mid = sampler.stop() - base
-                settle(c, procs_before)
+                settle(c, procs_before, 2 if tmux else 15)
                 run.local = [x for x in local_processes(c) if "pgrep" not in x]
                 run.procs = proc_changes(procs_before, snapshot_procs(c))
                 run.files = changes(files_before, snapshot_files(c))
-                if run.procs:  # how long do they stay? (ControlPersist of the shared connection is 60 s)
+                # How long do they stay? (ControlPersist of the shared connection is 60 s.) Not asked for `--tmux`: its
+                # server stays until somebody ends it, which is the point of the mode.
+                if run.procs and not tmux:
                     started = time.monotonic()
                     while time.monotonic() - started < LATE and proc_changes(procs_before, snapshot_procs(c)):
                         time.sleep(1.0)
@@ -335,6 +377,22 @@ def compare(ssh: Run, tool: Run) -> dict[str, list[str]]:
     }
 
 
+def split_expected(
+    diff: dict[str, list[str]], expected: dict[str, tuple[str, ...]]
+) -> tuple[dict[str, list[str]], dict[str, list[str]], list[tuple[str, str]]]:
+    """The entries of `diff` that a mode names are taken out: (the rest, the named ones by area, the patterns
+    that matched no entry, as (area, pattern))."""
+    rest: dict[str, list[str]] = {}
+    named: dict[str, list[str]] = {}
+    missing: list[tuple[str, str]] = []
+    for area, items in diff.items():
+        patterns = expected.get(area, ())
+        rest[area] = [x for x in items if not any(re.search(p, x) for p in patterns)]
+        named[area] = [x for x in items if any(re.search(p, x) for p in patterns)]
+        missing += [(area, p) for p in patterns if not any(re.search(p, x) for x in items)]
+    return rest, {k: v for k, v in named.items() if v}, missing
+
+
 # --- null controls --------------------------------------------------------------------------------------------
 
 
@@ -383,12 +441,17 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="residue.py")
     ap.add_argument("--hosts", default=",".join(R1_HOSTS))
     ap.add_argument("--ends", default=",".join(ENDS))
+    ap.add_argument("--modes", default=",".join(MODES), help="the modes of hostlab.MODES to run")
     ap.add_argument("--parallel", type=int, default=PARALLEL)
     ap.add_argument("--no-nulls", action="store_true")
     args = ap.parse_args(argv)
     hostlab.exit_on_signals()
     names = [n for n in args.hosts.split(",") if n]
     ends = [e for e in args.ends.split(",") if e]
+    wanted = [m for m in args.modes.split(",") if m]
+    if [m for m in wanted if m not in MODES]:
+        print(f"residue.py: unknown mode in {wanted}; known: {', '.join(MODES)}", file=sys.stderr)
+        return 2
     missing = [n for n in names if not hostlab.image_exists(HOSTS[n])]
     if missing:
         print(f"residue.py: no image for {missing}; run lab/hosts.py --build", file=sys.stderr)
@@ -398,24 +461,34 @@ def main(argv: list[str]) -> int:
     root.mkdir(parents=True)
     counter = iter(range(1, 10_000))
     code = 0
+    plain_runs: dict[tuple[str, str, str], Run] = {}
     for mode, (options, _expected) in MODES.items():
+        if mode not in wanted:
+            continue
         jobs = [(n, tool, e) for n in names for e in ends for tool in ("ssh", "shld")]
         with ThreadPoolExecutor(max_workers=args.parallel) as pool:
             futures = {j: pool.submit(run_once, HOSTS[j[0]], j[1], j[2], options, None, next(counter)) for j in jobs}
             runs = {j: f.result() for j, f in futures.items()}
+        if mode == "plain":
+            plain_runs = runs
         print(f"mode {mode}")
         print(f"{'host':<10} {'end':<12} {'ssh status':<16} {'shld status':<16} {'files':<7} {'procs':<7} {'loop':<5}")
         for n in names:
             for e in ends:
                 a, b = runs[(n, "ssh", e)], runs[(n, "shld", e)]
-                diff = compare(a, b)
-                bad = [k for k, v in diff.items() if v]
+                diff, named, missing = split_expected(compare(a, b), EXPECTED.get(mode, {}).get(e, {}))
+                bad = [k for k, v in diff.items() if v] + (["expected"] if missing else [])
                 code |= 1 if bad else 0
                 row = f"{n:<10} {e:<12} {a.status:<16} {b.status:<16} "
                 print(row + " ".join(f"{('DIFF' if diff[k] else 'same'):<7}" for k in ("files", "processes", "loop")))
                 for k in bad:
-                    for item in diff[k][:12]:
+                    for item in diff.get(k, [])[:12]:
                         print(f"    {k}: {item}")
+                for k, items in named.items():
+                    for item in items[:12]:
+                        print(f"    named by the mode ({mode}, {e}), {k}: {item}")
+                for k, pattern in missing:
+                    print(f"    EXPECTED by the mode ({mode}, {e}) and not there, {k}: {pattern}")
                 for t, r in (("ssh", a), ("shld", b)):
                     for note in r.notes:
                         print(f"      {t} NOTE: {note}")
@@ -434,8 +507,8 @@ def main(argv: list[str]) -> int:
         (root / f"result-{mode}.json").write_text(
             json.dumps({"|".join(j): vars(r) | {"mid": sorted(r.mid)} for j, r in runs.items()}, indent=1)
         )
-    if not args.no_nulls:
-        code |= nulls(root, options, runs, counter)
+    if not args.no_nulls and "plain" in wanted:
+        code |= nulls(root, MODES["plain"][0], plain_runs, counter)
     print("residue.py:", "same as plain ssh everywhere" if code == 0 else "RED")
     return code
 
@@ -453,6 +526,25 @@ def nulls(root: Path, options: tuple[str, ...], runs: dict[tuple[str, str, str],
         ok = where in seen and (kind != "transient" or seen == ["loop"])
         print(f"  {'ok  ' if ok else 'FAIL'} {kind}: shows in {seen or 'nothing'}, wanted {where}")
         code |= 0 if ok else 1
+        if kind == "file":
+            # What a mode names does not hide a difference that it did not name: the planted file is still there.
+            rest, _named, _missing = split_expected(diff, EXPECTED["tmux"]["exit"])
+            hidden = not any("shld-null-file" in x for x in rest["files"])
+            print(
+                f"  {'FAIL' if hidden else 'ok  '} naming: a planted file stays a difference with the names of a mode"
+            )
+            code |= 1 if hidden else 0
+    # A named difference that is not there is red: the same ends of a plain session lack the server of tmux.
+    shown_ends = [e for e in ("tilde-dot", "cut") if ("debian13", "ssh", e) in runs and ("debian13", "shld", e) in runs]
+    for e in shown_ends:
+        _rest, _named, missing = split_expected(
+            compare(runs[("debian13", "ssh", e)], runs[("debian13", "shld", e)]), EXPECTED["tmux"][e]
+        )
+        print(
+            f"  {'ok  ' if missing else 'FAIL'} naming: a plain session lacks what tmux names ({e}): "
+            f"{len(missing)} missing"
+        )
+        code |= 0 if missing else 1
     return code
 
 
