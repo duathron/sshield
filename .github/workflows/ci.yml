@@ -92,8 +92,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 \
-            -e SHLD_BIN=/work/target/linux/shld -e SHLD_NULL_BIN=/work/target/linux-null/shld \
-            -e SHARD="$SHARD" sshield-lab sh -c '
+            -e SHLD_BIN=/work/target/linux/shld -e SHARD="$SHARD" \
+            -e SHLD_NULL_BIN=/work/target/linux-null/shld sshield-lab sh -c '
             set -eu
             files=$(python3 -I lab/shard.py "$SHARD")
             python3 -m pytest -p no:cacheprovider --timeout=30 --junitxml=/tmp/junit.xml $files
