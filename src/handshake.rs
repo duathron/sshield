@@ -690,8 +690,9 @@ impl Handshake {
         });
     }
 
-    /// `sudo` is gone: no request stays open at the prompt. What the user typed while the keyboard was held belongs to the
-    /// old prompt now.
+    /// `sudo` is gone: no request stays open at the prompt. What the user typed while the keyboard was held may be a
+    /// password with its Enter (a fake `RDY`, then `sudo` ended by its time limit): it is dropped, and Ctrl-U clears
+    /// what of the word or the payload may still stand in the input of the terminal.
     fn on_end(&mut self, turn: &mut Turn) {
         if self.sudo.is_none() {
             return;
@@ -700,7 +701,8 @@ impl Handshake {
         self.close_sudo();
         if held {
             self.holding = false;
-            self.release_held(turn);
+            self.discard_held();
+            turn.host.push(CTRL_U);
         }
     }
 
@@ -762,7 +764,10 @@ impl Handshake {
         self.holding = false;
         self.discard_held();
         turn.host.push(CTRL_U);
-        self.tell("unexpected ready signal, type your password again", turn);
+        self.tell(
+            "unexpected ready signal, nothing was sent to it: press Ctrl-C and start shsu again",
+            turn,
+        );
     }
 
     /// Ctrl-C while the keyboard is held for `shsu`: what is held goes, the Ctrl-C and what came after it in this read go
@@ -2068,7 +2073,8 @@ mod tests {
         }
     }
 
-    const FAIL_LINE: &str = "shld: unexpected ready signal, type your password again";
+    const FAIL_LINE: &str =
+        "shld: unexpected ready signal, nothing was sent to it: press Ctrl-C and start shsu again";
 
     #[test]
     fn a_request_counts_only_after_up() {
@@ -2243,20 +2249,33 @@ mod tests {
     }
 
     #[test]
-    fn end_closes_the_request_and_gives_the_keys_that_were_held_to_the_old_prompt() {
-        let mut r = worded();
-        r.key(b"ls\r", s(2) + ms(50));
+    fn end_closes_the_request_drops_what_was_held_and_clears_the_prompt_with_ctrl_u() {
+        // What is held may be a password with its Enter (the `RDY` was a fake and `sudo` ended by its own time limit):
+        // it must reach neither the prompt nor its history. The word, or the payload, may stand in the input queue.
+        for (name, mut r, from) in [("Word", worded(), s(2)), ("Sent", sent(), s(2) + ms(200))] {
+            r.key(b"hunter2\r", from + ms(50));
+            let end = r.end();
+            let turn = r.out(&end, from + ms(60));
+            assert_eq!(
+                turn.host,
+                [0x15],
+                "{name}: Ctrl-U only, nothing that was held"
+            );
+            assert!(turn.terminal.is_empty(), "{name}");
+            assert_eq!(stage(&r), "closed", "{name}");
+            assert!(r.h.held.is_empty(), "{name}");
+            assert_eq!(r.key(b"x", from + s(1)).host, b"x", "{name}");
+            // A late `OK` and `ACK` do nothing and are not shown.
+            let ok = r.sok(&b2(1), WORD);
+            assert_eq!(r.out(&ok, from + s(2)), Turn::default(), "{name}");
+            let ack = r.sack(&b2(1), LEN);
+            assert_eq!(r.out(&ack, from + s(2)), Turn::default(), "{name}");
+        }
+        // Null control: while the request is only open nothing is held and `END` sends nothing, not even Ctrl-U.
+        let mut r = requested();
+        assert_eq!(r.key(b"ls\r", s(1) + ms(50)).host, b"ls\r");
         let end = r.end();
-        let turn = r.out(&end, s(2) + ms(60));
-        assert_eq!(turn.host, b"ls\r");
-        assert_eq!(stage(&r), "closed");
-        assert!(r.h.held.is_empty());
-        assert_eq!(r.key(b"x", s(3)).host, b"x");
-        // A late `OK` and `ACK` do nothing and are not shown.
-        let ok = r.sok(&b2(1), WORD);
-        assert_eq!(r.out(&ok, s(3)), Turn::default());
-        let ack = r.sack(&b2(1), LEN);
-        assert_eq!(r.out(&ack, s(3)), Turn::default());
+        assert_eq!(r.out(&end, s(1) + ms(60)), Turn::default());
         // `END` without a request is nothing.
         let mut r = up_rig();
         let end = r.end();
@@ -2521,7 +2540,8 @@ mod tests {
                 ("none", "req") | (_, "req") => nothing("open"),
                 ("none", _) => nothing("none"),
                 ("open", "rdy") => (WORD.as_bytes().to_vec(), "word"),
-                ("open", "end") | ("word", "end") | ("sent", "end") => nothing("closed"),
+                ("open", "end") => nothing("closed"),
+                ("word", "end") | ("sent", "end") => (vec![0x15], "closed"),
                 ("open", _) => nothing("open"),
                 ("word", "ok") => (PAYLOAD.to_vec(), "sent"),
                 ("word", _) => nothing("word"),

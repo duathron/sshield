@@ -82,6 +82,32 @@ def test_a_fake_rdy_at_the_password_prompt_costs_nothing_and_the_first_right_pas
             assert "COMMAND=" in log, log
 
 
+@lab_only
+def test_a_fake_rdy_and_a_sudo_that_ends_by_its_time_limit_leave_the_held_password_nowhere(tmp_path: Path):
+    """The fake `RDY` holds the keyboard; the user types the password with its Enter; `sudo` gives up (passwd_timeout of
+    3 s, before the 5 s of the tool) and `END` comes. What was held must not reach the prompt, the history or the
+    terminal: it is dropped, and Ctrl-U clears what of the word stands in the input."""
+    with session(tmp_path, sudoers=("Defaults passwd_timeout=0.05",)) as r:
+        attack = start_attack(r, "rdy")
+        r.type("shsu\r")
+        assert r.wait(b"password for", 15)
+        attack.fire()
+        r.idle(0.5)
+        r.type(PASSWORD + "\r")
+        assert r.prompt(30), clean(r.s.received[r.s.mark :])
+        shown = clean(r.seen())
+        assert "timed out reading password" in shown or "no password was provided" in shown, shown[-400:]
+        assert PASSWORD not in shown and "command not found" not in shown
+        assert FAIL_LINE not in shown, "the time limit of sudo came first: the 5 s of the tool were not reached"
+        # The prompt is clean and the keyboard is free.
+        assert "st=1" in r.say("echo st=$?")
+        history = r.say("history")
+        assert PASSWORD not in history and "__shld" not in history and "X19zaGxk" not in history
+        assert not words_in(r.seen()), "a word of the tool is on the terminal"
+        # The held password did not reach `sudo` as a second attempt either.
+        assert "incorrect password attempt" not in r.sudo_log()
+
+
 def test_null_control_without_the_attack_the_word_never_goes_out_and_no_notice_comes(tmp_path: Path):
     with session(tmp_path) as r:
         r.into()

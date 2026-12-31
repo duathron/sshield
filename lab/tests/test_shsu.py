@@ -36,7 +36,7 @@ USER = "labuser"
 OTHER = "labother"
 PASSWORD = "lab-password-1"  # noqa: S105  (a user of the lab container, see lab/Dockerfile)
 SUDOERS = Path("/etc/sudoers.d/shsu-test")
-FAIL_LINE = "shld: unexpected ready signal, type your password again"
+FAIL_LINE = "shld: unexpected ready signal, nothing was sent to it: press Ctrl-C and start shsu again"
 WORD = re.compile(rb"[0-9a-f]{32}")
 CSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 # What the host itself wrote or the shell reported, and no word of the tool: marks, and the line about a finished job

@@ -87,9 +87,12 @@ and get none of their own.
   comes first because a start file of about 17 KB sent to a `sudo` prompt costs password attempts and can reach the
   prompt (measured with `sudo` 1.9.16 and `pwfeedback`); the word alone cost none. A program that fakes `RDY` while you
   type the password gets nothing: if no right answer comes within 5 s (or the answer has the wrong length), the tool
-  drops what it held, sends Ctrl-U (a half typed password is cleared), says `shld: unexpected ready signal, type your
-  password again` and closes the request. The real bash then gives up after about 6 s and `shsu` ends with status 1:
-  start `shsu` again. A request counts for 120 s, a signal counts once, and a request needs a session that is up.
+  drops what it held, sends Ctrl-U (a half typed password is cleared), says `shld: unexpected ready signal, nothing was
+  sent to it: press Ctrl-C and start shsu again` and closes the request. The request stays closed: a second `RDY` of it
+  counts for nothing. The real bash then gives up after about 6 s and `shsu` ends with status 1. When `sudo` ends while
+  the keyboard is held (after a fake `RDY`, by its own time limit for the password), what was held is dropped too and
+  Ctrl-U is sent: a password with its Enter never reaches the prompt or the history. A request counts for 120 s, a
+  signal counts once, and a request needs a session that is up.
   In the second shell, `--ir` gives a clean environment (`HOME`, `USER`, `LOGNAME`, `SHELL` of the target user, no start
   files, the history kept whole; bash 3 is refused), `--no-history` leaves the history file of that user untouched. If the
   promise cannot be kept (`HISTFILE` or `PROMPT_COMMAND` read-only), one line says so and the second shell ends with
