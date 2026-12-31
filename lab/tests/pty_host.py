@@ -73,7 +73,10 @@ def container_argv(
 ) -> list[str]:
     """`argv` in a container of `image`: no network, the files of `share` at the same path, the environment given."""
     _counter[0] += 1
-    out = ["docker", "run", "--rm", "-it", "--network", "none", "--name", f"t2-rc-{os.getpid()}-{_counter[0]}"]
+    # `--init`: the shell is not process 1 (which ignores a signal that it does not handle itself, such as the SIGHUP
+    # that bash sends itself after it has saved its history)
+    name = f"{os.environ.get('SHLD_RC_NAME', 't2-rc')}-{os.getpid()}-{_counter[0]}"
+    out = ["docker", "run", "--rm", "-it", "--init", "--network", "none", "--name", name]
     if unprivileged:
         out += ["--user", "1000:1000"]
     for path in share:
@@ -288,14 +291,19 @@ def needs_login_shell(name: str) -> str:
     return found
 
 
-def start(host: Host, case: Case, payload: bytes | None = None, timeout: float = 10.0, prompt: bytes = PROMPT) -> int:
-    """Answer `RDY` with the payload; return the length from `ACK`. Ends at the first prompt of the shell (`prompt`,
-    a pattern: the prompt of the tool unless the test gives the shell another one)."""
+def answer(host: Host, case: Case, payload: bytes | None = None, timeout: float = 10.0) -> re.Match[bytes]:
+    """Answer `RDY` with the payload and read `ACK`; returns the match, group 1 is the length."""
     data = case.payload if payload is None else payload
     host.expect(case.rdy, timeout)
     for i in range(0, len(data), 1024):
         host.send(data[i : i + 1024])
-    ack = host.expect_re(rb"\x01SHD:" + case.ready.encode() + rb":ACK:([0-9]+)\x01", timeout)
+    return host.expect_re(rb"\x01SHD:" + case.ready.encode() + rb":ACK:([0-9]+)\x01", timeout)
+
+
+def start(host: Host, case: Case, payload: bytes | None = None, timeout: float = 10.0, prompt: bytes = PROMPT) -> int:
+    """Answer `RDY` with the payload; return the length from `ACK`. Ends at the first prompt of the shell (`prompt`,
+    a pattern: the prompt of the tool unless the test gives the shell another one)."""
+    ack = answer(host, case, payload, timeout)
     host.expect(case.up, timeout)
     host.expect_re(prompt, timeout)
     return int(ack.group(1))

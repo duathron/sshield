@@ -3,6 +3,22 @@ shopt -u inherit_errexit 2>/dev/null
 unset ENV
 exec 3<&-
 [ "$HISTFILE" = ~/.sh_history ] && HISTFILE=~/.bash_history
+# --no-history: bash cuts the history file at once when a start file sets HISTFILESIZE while HISTFILE is set, so HISTFILE
+# is gone before any start file runs (the file it named is read into memory later). --ir: the history of the host is kept
+# whole: bash reads the history after the start file, and a value that is right from bash 4.2 on (a negative one means no
+# limit only from 4.3) keeps it from being cut at the end; with `--no-history` the file is not ours to touch, so only the
+# list in memory gets the room.
+if [[ $__shld_nh == 1 ]]; then
+    __shld_hf=${HISTFILE-}
+    unset HISTFILE
+fi
+if [[ $__shld_ir == 1 ]]; then
+    HISTSIZE=2000000000
+    if [[ $__shld_nh != 1 ]]; then
+        HISTFILESIZE=2000000000
+        shopt -s histappend
+    fi
+fi
 # Prompt, colours and readline are a function that is read before any start file runs, so that no alias of the host
 # reaches it. Each builtin is called with `builtin`, so that a function of the host with its name does not either (the
 # text of `$(...)` is read again when it runs: there `"builtin"` is quoted against an alias). The options and the IFS of
@@ -12,6 +28,35 @@ __shld_main() {
     __shld_i=${IFS+s}$IFS
     builtin set +eux
     IFS=$' \t\n'
+    # --no-history: the history file of the host (the default, or the one a start file named) is read into memory, so
+    # that arrow up finds it, and HISTFILE goes again; a PROMPT_COMMAND of the host gets `unset HISTFILE` as its last
+    # entry. If either is read-only the promise cannot be kept: say so (the tool ends the session) and stop here.
+    if [[ $__shld_nh == 1 ]]; then
+        __shld_hf=${HISTFILE-$__shld_hf}
+        builtin unset HISTFILE 2>/dev/null
+        if [[ -n ${HISTFILE+set} ]]; then
+            builtin printf '\033]7711;%s;NO:histfile\a' "$__shld_m"
+            builtin exit 1
+        fi
+        if [[ -n ${PROMPT_COMMAND+set} ]]; then
+            __shld_x=$("builtin" declare -p PROMPT_COMMAND 2>/dev/null)
+            __shld_x=${__shld_x#declare -}
+            __shld_x=${__shld_x%% *}
+            if [[ $__shld_x == *r* ]]; then
+                builtin printf '\033]7711;%s;NO:promptcmd\a' "$__shld_m"
+                builtin exit 1
+            fi
+            # An array runs entry by entry from bash 5.1 on; before that only the first entry runs, and it is the text
+            # that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash) after the text of the host,
+            # which may end in `;` or a comment.
+            if [[ $__shld_x == *a* ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
+                PROMPT_COMMAND+=('unset HISTFILE')
+            else
+                PROMPT_COMMAND=$PROMPT_COMMAND$'\n\nunset HISTFILE'
+            fi
+        fi
+        if [[ -n $__shld_hf && -r $__shld_hf ]]; then builtin history -r "$__shld_hf"; fi
+    fi
     # Prompt: all in PS1, so that the PROMPT_COMMAND of the host stays as it is. The array has the empty value for
     # status 0 only, every other status gets the default (the number in red and a space). The directory is cleaned in a
     # subshell of bash (no program is run): `\w` passes control characters of the name on in every bash measured; the
@@ -77,13 +122,29 @@ __shld_main() {
     for __shld_d in '\e[B' '\eOB'; do
         [[ $__shld_o == *'"'"$__shld_d"'"'* ]] && builtin bind "\"$__shld_d\": history-search-forward" 2>/dev/null
     done
-    builtin unset __shld_c_user __shld_c_host __shld_c_path __shld_c_frame __shld_c_alarm __shld_c_off __shld_s_top __shld_s_top_ascii __shld_s_bottom __shld_s_bottom_ascii __shld_s_arrow __shld_s_arrow_ascii __shld_wf __shld_wu __shld_wh __shld_wp __shld_wa __shld_wo __shld_wr __shld_top __shld_bottom __shld_arrow __shld_t __shld_d __shld_o
+    builtin unset __shld_x __shld_c_user __shld_c_host __shld_c_path __shld_c_frame __shld_c_alarm __shld_c_off __shld_s_top __shld_s_top_ascii __shld_s_bottom __shld_s_bottom_ascii __shld_s_arrow __shld_s_arrow_ascii __shld_wf __shld_wu __shld_wh __shld_wp __shld_wa __shld_wo __shld_wr __shld_top __shld_bottom __shld_arrow __shld_t __shld_d __shld_o
     case $__shld_i in s*) IFS=${__shld_i#s} ;; *) builtin unset IFS ;; esac
     case $__shld_f in *e*) builtin set -e ;; esac
     case $__shld_f in *u*) builtin set -u ;; esac
     case $__shld_f in *x*) builtin set -x ;; esac
     builtin unset __shld_f __shld_i
+    if [[ $__shld_nh == 1 ]]; then
+        builtin printf 'shld: shell history is NOT written on this host (--no-history); logins and audit logs still are\n'
+    fi
     builtin printf '\033]7711;%s;UP\a' "$__shld_m"
+    # --tmux comes after UP, as the first command of the session. The shell is back at its prompt when tmux is left.
+    if [[ -n $__shld_tmux ]]; then
+        if [[ -n ${TMUX-} ]]; then
+            builtin printf 'shld: already inside tmux: %s is not started\n' "$__shld_tmux"
+        elif ! "builtin" type -P tmux >/dev/null 2>&1; then
+            builtin printf 'shld: tmux is missing on this host: session without it\n'
+        else
+            if "builtin" command tmux has-session -t "=$__shld_tmux" >/dev/null 2>&1; then __shld_x=existing; else __shld_x=new; fi
+            builtin printf 'shld: tmux session %s (%s): keeps running on this host until you end it\n' "$__shld_tmux" "$__shld_x"
+            "builtin" command tmux new-session -A -s "$__shld_tmux" || builtin printf 'shld: tmux ended with status %s\n' "$?"
+        fi
+    fi
+    builtin unset __shld_m __shld_ir __shld_nh __shld_tmux __shld_hf __shld_x
     builtin unset -f __shld_main
 }
 # Said when the login shell is another one.

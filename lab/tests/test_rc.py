@@ -96,13 +96,19 @@ def session(
     shell: str = "sh",
     dirs: tuple[str, ...] = (),
     wrap: tuple[str, ...] = (),
+    share: tuple[Path, ...] = (),
+    aged: int | None = None,
+    ready: bool = True,
 ) -> Iterator[Session]:
     """The host of the test: `sh -c <command>` as `sshd` runs it, in a directory of its own with a home directory of
-    its own that holds `files`; ends at the first prompt."""
+    its own that holds `files`; ends at the first prompt. `aged`: the modification time of the files, in nanoseconds
+    since 1970 (so that a change of it shows). `ready=False`: nothing is answered, the test plays the host itself."""
     run = new_run()
     (run / "home").mkdir()
     for name, text in (files or {}).items():
         (run / "home" / name).write_text(text)
+        if aged is not None:
+            os.utime(run / "home" / name, ns=(aged, aged))
     for name in dirs:
         (run / name).mkdir()
     open_up(run)
@@ -112,10 +118,15 @@ def session(
     for name, v in wanted.items():
         if v is None:
             environment.pop(name, None)
-    if not IMAGE:
+    if not IMAGE and "PATH" not in wanted:
         environment["PATH"] = "/usr/bin:/bin"
     args = [*wrap, login, "-c", case.command]
-    with Host(args, environment, run, image=IMAGE, share=[run], rows=30, cols=cols, unprivileged=unprivileged) as host:
+    with Host(
+        args, environment, run, image=IMAGE, share=[run, *share], rows=30, cols=cols, unprivileged=unprivileged
+    ) as host:
+        if not ready:
+            yield Session(host, run, case, b"")
+            return
         start(host, case, prompt=prompt)
         up = host.buf.find(case.up)
         yield Session(host, run, case, host.buf[up + len(case.up) : host.pos])
