@@ -59,18 +59,30 @@ cannot keep its promise: there is no fallback to a plain session for `--ir` and 
   the day first, unless `~/.hushlogin` exists.
 - **The prompt.** It has two lines, `╭─ user@host  ~/path` and `╰─❯`, in colour (root: user name and `❯` in red). After a
   command that failed, its status stands in red before the `❯`. Where bash does not count UTF-8, the signs are ASCII.
-  `NO_COLOR` switches the colours off. The path is cleaned: a control character in a directory name shows as `?` and no
-  name runs anything.
+  `NO_COLOR` switches the colours off. The path, the user name and the host name are cleaned: a control character or an
+  invisible one (soft hyphen, zero-width and direction marks, line and paragraph separators, the word joiner and its
+  neighbours, the byte order mark, tag characters) shows as `?` and no name runs anything. Umlauts, CJK and emoji stay.
 - **Comfort.** `ls` and `grep` get colour. The readline settings for coloured completion, `show-all-if-ambiguous` and
   search with the arrow keys from the start of the line are set. Your own start files, `~/.inputrc` or an alias of yours
   win over all of this. If your start files make `PS1` read-only or set it in `PROMPT_COMMAND`, your prompt stays.
 - **The login shell.** When the login shell is another one (zsh, fish), one line says `shld: using bash instead of
   NAME`.
-- **Keys typed early.** Keys typed while the host starts are held (at most 5 s, 64 KB) and arrive in order afterwards.
-  Ctrl-C is not held.
+- **Keys typed early.** Keys typed while the host starts are held (64 KB) and arrive in order afterwards. Without a
+  mode the keyboard is held for 5 s at most. A host whose start files take longer than that while you type (a `~/.bashrc`
+  that sleeps, a slow `NSS` lookup) gets what you typed as it is, and when it then answers it gets a plain session
+  without prompt and colours: what you typed went to the first shell and is not run again. Type nothing and the prompt
+  comes, however late (one line at 10 s says that the host has not answered yet). With `--ir` or `--no-history` the
+  keyboard is held until the prompt is there, for 30 s at most (then `shld` ends with status 2): a start file that asks
+  a question cannot be answered. Ctrl-C is not held: it goes to the host at once, what was held is dropped, and the start
+  is over (with `--ir` or `--no-history` `shld` ends with status 2).
 - **Fallback.** Where the start does not work, you get a normal session and one line that says why (`shld: bash cannot
-  be started on this host: plain session without prompt and colours`). A host that does not answer within 5 s keeps its
-  normal session.
+  be started on this host: plain session without prompt and colours`). With `--ir` or `--no-history` there is no
+  fallback: status 2.
+- **Start files run once more.** The login shell of `sshd` (bash from Debian or Red Hat) reads `~/.bashrc` for the start
+  command, as it does for a command of plain `ssh`. With `shld` the interactive bash reads it a second time, so a
+  `~/.bashrc` runs twice where plain `ssh` runs it once (with `--ir` once, as the bash of the tool reads no start file).
+  The bash that the tool starts for its own checks and for the payload is started with `--norc` and does not read it.
+  The time of a slow `~/.bashrc` is paid twice.
 
 ## `--ir`
 
@@ -110,7 +122,11 @@ Limits:
 
 - A start file or a prompt command of the host that writes history by itself, to a file of its own (`HISTFILE=~/h;
   history -a`, `history -a ~/file`), is not stopped.
-- A start file that sets `HISTFILE` itself and then `HISTFILESIZE` cuts that file, as it does without the tool.
+- A start file that sets `HISTFILE` itself and then `HISTFILESIZE` cuts that file, as it does without the tool. This
+  holds for a file that you source in the middle of the session as well: after `HISTFILE=~/.bash_history` and
+  `HISTFILESIZE=...` in one sourced file the history file is cut at once, before the prompt command can take `HISTFILE`
+  away again.
+- `HISTFILE=...; exit` on one line writes the history at the exit: the prompt command does not run in between.
 - A start file that ends the shell, or runs another program with `exec`, gives no prompt. After 30 s at the latest (or
   when the channel ends) `shld` ends with status 2.
 - Logins and audit logs of the host (`sshd`, `auth.log`, `auditd`) are not touched.
@@ -136,7 +152,7 @@ A function in the shell that `shld` starts: a root shell through `sudo`, with th
 
 - `shsu` gives a shell as root. `shsu -u NAME` gives the shell of another user (NAME is not empty and does not start
   with `-`; it goes to `sudo` as one word). Other arguments print `usage: shsu [-u NAME]` and give status 2.
-- It runs `sudo -H bash -c '...'` with the `sudo` of the host and returns the status of the second shell. `exit` or
+- It runs `sudo -H bash --norc -c '...'` with the `sudo` of the host and returns the status of the second shell. `exit` or
   Ctrl-D leads back to the old prompt. Ctrl-C, Ctrl-Z and `&` work as with `sudo -i`. `shsu` inside a `shsu` shell works
   (root to another user).
 - OpenSSH and `sudo` do the authentication. You type the password at the prompt of `sudo`. It goes through `shld` like
@@ -153,11 +169,16 @@ How the start works:
 1. `shsu` makes a new random identifier, tells the tool (`REQ`), and `sudo` starts a bash that waits for the start file.
 2. While `sudo` asks for the password, the keyboard goes to the host unchanged.
 3. When the bash is ready, it sends a signal (`RDY`) with the identifier. The tool holds the keyboard (64 KB, 5 s), sends
-   a random word of 32 hex digits and no line break, and the bash answers with it.
+   a random word of 32 hex digits and a `%`, no line break, and the bash reads up to the `%` and answers with the last 32
+   characters of what it read.
 4. Only then the tool sends the start file.
 
 The word comes first because a start file of about 17 KB sent to a `sudo` prompt costs password attempts and can reach
 the prompt. This was measured with `sudo` 1.9.16 and `pwfeedback`. The word alone cost none.
+
+What you type right after `shsu`, before the prompt of the new shell, is dropped: the bash reads it together with the
+word (up to the `%`), as `sudo` drops keys that were typed ahead of its password prompt. A `%` among those keys, or an
+answer that is not the word, ends the request like a fake `RDY` (see below), and you start `shsu` again.
 
 A program that fakes `RDY` while you type the password gets nothing:
 
