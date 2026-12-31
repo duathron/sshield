@@ -124,7 +124,10 @@ def test_a_host_that_says_nothing_keeps_the_channel_and_frees_the_keyboard_after
         assert wait_for(lambda: typed(tmp_path) == ["78"], 8), typed(tmp_path)
         took = time.monotonic() - began
         assert 3.5 < took < 7, f"the keys came out after {took:.1f} s"
-        assert s.expect(b"shld: no answer from the host yet: plain session without prompt and colours", 3), s.received
+        want = (
+            b"shld: no answer from the host yet: what you typed went to the host as it is, so if the host answers now"
+        )
+        assert s.expect(want, 3), s.received
         s.type(b"q")
         assert s.end() == ("exited", 0)
     calls = session_calls(tmp_path)

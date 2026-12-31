@@ -614,10 +614,15 @@ impl Handshake {
     fn late_notice(&mut self, turn: &mut Turn) {
         if !self.notice {
             self.notice = true;
-            let text = format!(
-                "no answer from the host yet: plain session without prompt and colours{}",
-                self.tail()
-            );
+            // Only a session that may fall back gets this line (a promise waits for the prompt and is refused at its
+            // limit). What it says is what follows: keys that went to the host as they are make the late answer a plain
+            // session; with none the prompt of the tool still comes when the host answers.
+            let what = if self.leaked {
+                "what you typed went to the host as it is, so if the host answers now you get a plain session without prompt and colours"
+            } else {
+                "still waiting for it, and a plain session without prompt and colours follows if you type before it answers"
+            };
+            let text = format!("no answer from the host yet: {what}{}", self.tail());
             self.tell(&text, turn);
         }
     }
@@ -1512,7 +1517,7 @@ mod tests {
         let turn = r.tick(s(5));
         assert_eq!(turn.host, b"ab", "what was typed goes to the host");
         assert!(
-            text(&turn).contains("shld: no answer from the host yet"),
+            text(&turn).contains(&format!("shld: {LATE_TYPED}")),
             "typed: the line comes at once"
         );
         assert!(!turn.close);
@@ -1525,9 +1530,7 @@ mod tests {
         assert_eq!(turn, Turn::default());
         assert_eq!(r.h.deadline(), Some(r.at(s(10))));
         assert_eq!(r.tick(ms(9999)), Turn::default());
-        assert!(text(&r.tick(s(10))).contains(
-            "shld: no answer from the host yet: plain session without prompt and colours"
-        ));
+        assert!(text(&r.tick(s(10))).contains(&format!("shld: {LATE_WAITING}")));
         assert!(r.tick(s(11)).terminal.is_empty());
         assert!(matches!(
             r.h.next(&Ending::Exit(0), || panic!("asked")),
@@ -1538,7 +1541,62 @@ mod tests {
         r.tick(s(5));
         let turn = r.key(b"q", s(6));
         assert_eq!(turn.host, b"q");
-        assert!(text(&turn).contains("shld: no answer"));
+        assert!(text(&turn).contains(&format!("shld: {LATE_TYPED}")));
+    }
+
+    /// What the line says about the plain session is true: it comes only when keys went to the host, and a host that
+    /// answers after a pause and was not typed to gets its prompt.
+    const LATE_TYPED: &str = "no answer from the host yet: what you typed went to the host as it is, so if the host answers now you get a plain session without prompt and colours";
+    const LATE_WAITING: &str = "no answer from the host yet: still waiting for it, and a plain session without prompt and colours follows if you type before it answers";
+
+    #[test]
+    fn the_line_after_10_s_is_true_for_the_host_that_answers_later_and_a_promise_has_no_such_line()
+    {
+        // Nothing typed: the line at 10 s, and the answer at 12 s gives the prompt (the payload goes out).
+        let mut r = rig(None);
+        r.tick(s(5));
+        let late = text(&r.tick(s(10)));
+        assert!(
+            late.contains(LATE_WAITING) && !late.contains(LATE_TYPED),
+            "{late}"
+        );
+        let rdy = r.rdy();
+        assert_eq!(
+            r.out(&rdy, s(12)).host,
+            PAYLOAD,
+            "no plain session: the payload goes"
+        );
+        assert!(matches!(r.h.outcome, Outcome::Running));
+        // Typed after the line, then the answer: the plain session that the other line names.
+        let mut r = rig(None);
+        r.tick(s(5));
+        r.tick(s(10));
+        r.key(b"x", s(11));
+        let rdy = r.rdy();
+        r.out(&rdy, s(12));
+        assert!(matches!(r.h.outcome, Outcome::Retry(_)));
+        // `--tmux`: the plain session does not start it.
+        let mut r = rig_with(None, true);
+        let tail = text(&r.tick(s(10)));
+        assert!(
+            tail.contains(&format!("{LATE_WAITING}; tmux was not started")),
+            "{tail}"
+        );
+        // With a promise there is no plain session and no line about one, at 10 s, at 29 s, and the end is a refusal.
+        for option in ["--ir", "--no-history"] {
+            let mut r = rig(Some(option));
+            for at in [5, 10, 29] {
+                let shown = text(&r.tick(s(at)));
+                assert!(
+                    !shown.contains("plain session") && !shown.contains("no answer"),
+                    "{option}: {shown}"
+                );
+            }
+            r.key(b"x", s(20));
+            let shown = text(&r.tick(s(30)));
+            assert!(!shown.contains("plain session"), "{option}: {shown}");
+            assert!(matches!(r.h.outcome, Outcome::Refuse(_)));
+        }
     }
 
     #[test]
@@ -1936,9 +1994,7 @@ mod tests {
         r.key(b"a", ms(1));
         let turn = r.tick(s(5));
         assert!(
-            text(&turn).contains(&format!(
-                "shld: no answer from the host yet: plain session without prompt and colours{tail}\r\n"
-            )),
+            text(&turn).contains(&format!("shld: {LATE_TYPED}{tail}\r\n")),
             "{}",
             text(&turn)
         );
