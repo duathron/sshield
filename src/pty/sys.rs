@@ -175,10 +175,11 @@ pub fn set_winsize(fd: Fd, w: &Winsize) -> io::Result<()> {
 /// A new PTY with the given settings and size. Both ends are close-on-exec and above descriptor 2.
 pub fn openpty(term: &Termios, size: &Winsize) -> io::Result<(OwnedFd, OwnedFd)> {
     let (mut master, mut slave) = (0 as c_int, 0 as c_int);
-    // openpty reads the termios and the winsize but its prototype lacks `const`, so it gets copies.
+    // openpty reads the termios and the winsize. libc declares them `*mut` on macOS and `*const` on Linux, so they
+    // go in as raw `*mut` pointers to copies (a `*mut` coerces to `*const`; a `&mut` would trip clippy on Linux).
     let (mut t, mut w) = (term.0, size.0);
     // SAFETY: the two ints and the two structs are valid for openpty; the name buffer is not wanted (null).
-    check(unsafe { libc::openpty(&mut master, &mut slave, null_mut(), &mut t, &mut w) })?;
+    check(unsafe { libc::openpty(&mut master, &mut slave, null_mut(), &raw mut t, &raw mut w) })?;
     let (master, slave) = (owned(master), owned(slave));
     Ok((move_above_stdio(master)?, move_above_stdio(slave)?))
 }
