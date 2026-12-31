@@ -591,6 +591,12 @@ def test_keyboard_input_is_neither_stored_nor_logged(tmp_path):
         session_up(s)
         s.type(secret + b"\r")
         time.sleep(0.5)
+        # The only files of the tool itself are in its runtime directory under /tmp: look there while it is running.
+        s.note_runtime_dirs()
+        assert s.made, "null control: the runtime directory of the running tool was found"
+        for directory in s.made:
+            assert (directory / "lock").is_file(), "null control: there is a file in it that the scan reads"
+            assert _files_containing(directory, secret) == []
         s.type(b"q")
         assert s.end() == ("exited", 0)
         assert secret not in s.received, "the terminal showed the typed text although nothing echoed it"
