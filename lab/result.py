@@ -30,6 +30,7 @@ RESULTS = "lab/results"
 STEPS = (
     "mac-build",  # cargo build --locked
     "mac-run",  # run.py --target ssh
+    "mac-forced",  # run.py --target ssh-forced
     "mac-matrix",
     "mac-shld-run",  # run.py --target shld
     "mac-shld-repeat",  # J2: run.py --target shld --repeat 50
@@ -37,6 +38,7 @@ STEPS = (
     "linux-build",  # the image
     "linux-shld-build",  # the Linux binary of shld (lab/build-linux.sh)
     "linux-run",
+    "linux-forced",
     "linux-matrix",
     "linux-shld-run",
     "linux-shld-repeat",

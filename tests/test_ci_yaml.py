@@ -161,7 +161,6 @@ def rule_lab_jobs(text: str) -> list[str]:
         "docker build",
         "--network none",
         ":ro",
-        "--server inetd --target ssh",
         "lab/matrix.py --server inetd",
         "--target shld --repeat 10",
         "lab/screens.py --server inetd --target shld",
@@ -170,12 +169,16 @@ def rule_lab_jobs(text: str) -> list[str]:
             bad.append(f"lab-jobs: linux-lab lacks {need!r}")
     for need in (
         "cargo build --locked",
-        "--server loopback --target ssh",
         "lab/matrix.py --server loopback",
         "--target shld --repeat 10",
     ):
         if need not in mac:
             bad.append(f"lab-jobs: macos-lab lacks {need!r}")
+    # `--target ssh` is a prefix of `--target ssh-forced`: each is looked for as a whole word, in its own step.
+    for job, runs, server in (("linux-lab", lin, "inetd"), ("macos-lab", mac, "loopback")):
+        for target in ("ssh", "ssh-forced"):
+            if not re.search(rf"--server {server} --target {target}(?![\w-])", runs):
+                bad.append(f"lab-jobs: {job} lacks a run against {target}")
     # The plain run against shld is a step of its own, apart from the repeat run (whose text contains it).
     for job, server in (("linux-lab", "inetd"), ("macos-lab", "loopback")):
         plain = [r for _, r in job_runs(wf, job) if f"lab/run.py --server {server} --target shld" in r]
@@ -389,6 +392,21 @@ NULL_CONTROLS = [
     (rule_lab_jobs, "writable mount", lambda: once(":ro", ":rw", all_=True)),
     (rule_lab_jobs, "no cargo build", lambda: once("cargo build --locked", "echo skipped", all_=True)),
     (rule_lab_jobs, "wrong server", lambda: once("--server loopback --target ssh", "--server inetd --target ssh")),
+    (
+        rule_lab_jobs,
+        "linux: no ssh-forced",
+        lambda: once("lab/run.py --server inetd --target ssh-forced", "lab/run.py --server inetd --target ssh"),
+    ),
+    (
+        rule_lab_jobs,
+        "macos: no ssh-forced",
+        lambda: once("--server loopback --target ssh-forced", "--server loopback --target ssh"),
+    ),
+    (
+        rule_lab_jobs,
+        "linux: no plain ssh",
+        lambda: once("lab/run.py --server inetd --target ssh\n", "lab/run.py --server inetd --target ssh-forced\n"),
+    ),
     (rule_lab_jobs, "linux: no J2", lambda: once("--target shld --repeat 10", "--target shld --repeat 1")),
     (rule_lab_jobs, "linux: no screens", lambda: once("lab/screens.py --server inetd --target shld", "lab/run.py")),
     (rule_lab_jobs, "linux: no run against shld", lambda: once("lab/run.py --server inetd --target shld\n", "x\n")),

@@ -171,8 +171,16 @@ def test_the_step_names_are_the_steps_of_full_sh_in_order() -> None:
     """One definition (result.STEPS); full.sh must run exactly these, each once, in this order."""
     ran = re.findall(r"^run_step (\S+) ", FULL_SH.read_text(), re.MULTILINE)
     assert ran == list(result.STEPS)
-    assert len(result.STEPS) == 13
-    assert len(set(result.STEPS)) == 13
+    assert len(result.STEPS) == 15
+    assert len(set(result.STEPS)) == 15
+
+
+def test_the_run_against_ssh_forced_is_a_step_of_both_systems() -> None:
+    for system in ("mac", "linux"):
+        assert f"{system}-forced" in result.STEPS
+        assert result.STEPS.index(f"{system}-run") < result.STEPS.index(f"{system}-forced")
+    ran = re.findall(r"^run_step (\S+) .*--target ssh-forced$", FULL_SH.read_text(), re.MULTILINE)
+    assert ran == ["mac-forced", "linux-forced"]
 
 
 def test_the_steps_of_the_shld_target_are_there_for_both_systems() -> None:
@@ -592,18 +600,20 @@ def test_full_runs_the_steps_for_the_shld_target_in_this_order(repo: Path, tmp_p
         f"docker run --rm --network none -v {repo}:/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1"
         " -e SHLD_BIN=/work/target/linux/shld sshield-lab python3"
     )
-    build_linux = calls[7]  # lab/build-linux.sh: the one step that has the network, so no `--network none`
+    build_linux = calls[8]  # lab/build-linux.sh: the one step that has the network, so no `--network none`
     assert build_linux.startswith("docker run --rm -v ") and "rust:" in build_linux
     assert "--network" not in build_linux
-    assert calls[:7] + calls[8:] == [
+    assert calls[:8] + calls[9:] == [
         "cargo build --locked",
         "py lab/run.py --server loopback --target ssh SHLD_BIN=unset",
+        "py lab/run.py --server loopback --target ssh-forced SHLD_BIN=unset",
         "py lab/matrix.py --server loopback SHLD_BIN=unset",
         "py lab/run.py --server loopback --target shld SHLD_BIN=unset",
         "py lab/run.py --server loopback --target shld --repeat 50 SHLD_BIN=unset",
         "py lab/screens.py --server loopback --target shld SHLD_BIN=unset",
         "docker build -t sshield-lab -f lab/Dockerfile lab",
         f"{container} lab/run.py --server inetd --target ssh",
+        f"{container} lab/run.py --server inetd --target ssh-forced",
         f"{container} lab/matrix.py --server inetd",
         f"{container} lab/run.py --server inetd --target shld",
         f"{container} lab/run.py --server inetd --target shld --repeat 50",

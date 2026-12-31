@@ -125,6 +125,7 @@ docker_run() {
 
 run_step mac-build cargo build --locked
 run_step mac-run "$py" lab/run.py --server loopback --target ssh
+run_step mac-forced "$py" lab/run.py --server loopback --target ssh-forced
 run_step mac-matrix "$py" lab/matrix.py --server loopback
 run_step mac-shld-run "$py" lab/run.py --server loopback --target shld
 run_step mac-shld-repeat "$py" lab/run.py --server loopback --target shld --repeat 50
@@ -132,6 +133,7 @@ run_step mac-screens "$py" lab/screens.py --server loopback --target shld
 run_step linux-build docker build -t sshield-lab -f lab/Dockerfile lab
 run_step linux-shld-build sh lab/build-linux.sh
 run_step linux-run docker_run python3 lab/run.py --server inetd --target ssh
+run_step linux-forced docker_run python3 lab/run.py --server inetd --target ssh-forced
 run_step linux-matrix docker_run python3 lab/matrix.py --server inetd
 run_step linux-shld-run docker_run python3 lab/run.py --server inetd --target shld
 run_step linux-shld-repeat docker_run python3 lab/run.py --server inetd --target shld --repeat 50
