@@ -73,6 +73,34 @@ and get none of their own.
   `shld: already inside tmux: NAME is not started`. When the host falls back to a plain session, its line ends with
   `; tmux was not started`. It cannot be combined with `--ir` or `--no-history` (status 2).
 
+- `shsu` (a function in the shell that `shld` starts): a root shell through `sudo`, with the same prompt, colours and
+  modes. `shsu -u NAME` gives the shell of another user (NAME is not empty and does not start with `-`; it goes to `sudo`
+  as one word). Other arguments print `usage: shsu [-u NAME]` and give status 2. `shsu` runs `sudo -H bash -c '...'` with
+  `sudo` of the host and returns the status of the second shell; `exit` or Ctrl-D leads back to the old prompt. Ctrl-C,
+  Ctrl-Z and `&` work as with `sudo -i`. OpenSSH and `sudo` do the authentication: the password is typed at the prompt of
+  `sudo`, goes through `shld` like any other key and is not stored. `shsu` inside a `shsu` shell works (root to another
+  user).
+  How the start works: `shsu` makes a new random identifier, tells the tool (`REQ`), and `sudo` starts a bash that waits
+  for the start file. While `sudo` asks for the password, the keyboard goes to the host unchanged. When the bash is
+  ready, it sends a signal (`RDY`) with the identifier; the tool holds the keyboard (64 KB, 5 s), sends a random word
+  of 32 hex digits and no line break, and the bash answers with it. Only then the tool sends the start file. The word
+  comes first because a start file of about 17 KB sent to a `sudo` prompt costs password attempts and can reach the
+  prompt (measured with `sudo` 1.9.16 and `pwfeedback`); the word alone cost none. A program that fakes `RDY` while you
+  type the password gets nothing: if no right answer comes within 5 s (or the answer has the wrong length), the tool
+  drops what it held, sends Ctrl-U (a half typed password is cleared), says `shld: unexpected ready signal, type your
+  password again` and closes the request. The real bash then gives up after about 6 s and `shsu` ends with status 1:
+  start `shsu` again. A request counts for 120 s, a signal counts once, and a request needs a session that is up.
+  In the second shell, `--ir` gives a clean environment (`HOME`, `USER`, `LOGNAME`, `SHELL` of the target user, no start
+  files, the history kept whole; bash 3 is refused), `--no-history` leaves the history file of that user untouched. If the
+  promise cannot be kept (`HISTFILE` or `PROMPT_COMMAND` read-only), one line says so and the second shell ends with
+  status 1: you are back at the first prompt, the session goes on. Without `--ir` the start files of a login shell
+  run as with `sudo -i`. `--tmux` does nothing in the second shell and there is no message of the day.
+  What the host logs: `sudo` writes the whole command line into its log and into `auth.log` or the journal. That line
+  holds the start part of the second shell (about 0.7 KB, no secret; the start file itself is not in it) and the random
+  identifier. The host sees that `shsu` was used, as it sees `sudo -i`. Limits: needs `sudo` that may run `bash` as the
+  target user and `bash` and `base64` on the host. A host with `Defaults requiretty` is not tested.
+  Nothing is held while you type the password: the tool holds keys only from the signal to the answer of the bash.
+
 ## What is still missing
 
 When the host leaves mouse, focus, paste or keyboard modes, or the second screen, switched on, `shld` does not switch
