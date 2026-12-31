@@ -931,6 +931,8 @@ pub fn end_like(ending: Ending) -> ExitCode {
     match ending {
         Ending::Exit(code) => ExitCode::from(u8::try_from(code & 0xff).unwrap_or(255)),
         Ending::Signal(sig) => {
+            // The memory holds text of the session: no core file, whatever the signal does by default.
+            let _ = sys::forbid_core_file();
             let _ = sys::set_default(sig);
             let _ = sys::raise(sig);
             ExitCode::from(u8::try_from(128 + sig).unwrap_or(255))

@@ -8,7 +8,7 @@ Modes:
   report     write who it is (pids, groups, session, open descriptors, arguments) to report.json, print UP, wait for `q`
   exit       end with the status STUB_ARG
   die        end by the signal STUB_ARG
-  signals    catch SIGTERM and SIGHUP, write `got-TERM` / `got-HUP` and end with status 0 (a clean end after a signal)
+  signals    catch SIGTERM, SIGHUP, SIGQUIT, write `got-TERM` / `got-HUP` / `got-QUIT`, end with status 0 (a clean end)
   stop       print UP, stop itself (SIGSTOP) when it reads `s`, print `CONT rows cols` when it is continued, end on `q`
   echo       print UP, write every byte it reads as hex to typed.hex, end on `q`, end by SIGUSR1 on `k`
   flood      print UP, write lines without end, write `got-ctrl-c` and end when it reads 0x03
@@ -189,6 +189,7 @@ def main() -> int:
 
         signal.signal(signal.SIGTERM, on_signal)
         signal.signal(signal.SIGHUP, on_signal)
+        signal.signal(signal.SIGQUIT, on_signal)  # it must not dump core itself: a core file of the tool is looked for
         write_all(1, b"UP")
         while not done:
             time.sleep(0.05)

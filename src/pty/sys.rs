@@ -568,6 +568,21 @@ pub fn raise(sig: c_int) -> io::Result<()> {
     kill(getpid(), sig)
 }
 
+/// No core file of this process any more: the soft limit of `RLIMIT_CORE` goes to 0 (the hard limit stays). The memory
+/// of the tool holds text of the session, and a signal whose default action dumps core would write it to a file.
+/// Only this process is changed; a child that is started later gets this limit, so it is called when the tool ends.
+pub fn forbid_core_file() -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` that the call fills in.
+    check(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) })?;
+    limit.rlim_cur = 0;
+    // SAFETY: `limit` is a valid `rlimit`; the call only reads it.
+    check(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }).map(|_| ())
+}
+
 #[cfg(target_os = "linux")]
 fn errno_location() -> *mut c_int {
     // SAFETY: returns the address of this thread's errno.
@@ -621,6 +636,35 @@ pub fn test_pty(ws: &Winsize) -> (OwnedFd, OwnedFd) {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    fn core_limit() -> libc::rlimit {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid `rlimit` that the call fills in.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        limit
+    }
+
+    #[test]
+    fn forbid_core_file_sets_the_soft_limit_to_zero_and_keeps_the_hard_limit() {
+        let before = core_limit();
+        // The test process is shared with other tests: the limit is put back, as far as the hard limit allows.
+        let raised = libc::rlimit {
+            rlim_cur: before.rlim_max,
+            rlim_max: before.rlim_max,
+        };
+        // SAFETY: `raised` is a valid `rlimit`; the call only reads it.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) }, 0);
+        assert_eq!(core_limit().rlim_cur, before.rlim_max, "null control");
+        forbid_core_file().unwrap();
+        let after = core_limit();
+        assert_eq!(after.rlim_cur, 0);
+        assert_eq!(after.rlim_max, before.rlim_max);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &before) }, 0);
+    }
 
     #[test]
     fn kill_refuses_pid_0_1_and_minus_1_without_sending_anything() {
