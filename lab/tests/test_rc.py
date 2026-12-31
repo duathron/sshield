@@ -744,6 +744,7 @@ OWN_VALUES = (
     "declare -x PWD=",
     "declare -x OLDPWD=",
     "declare -x _=",
+    "declare -f shsu",  # the one function of the tool that stays: the user types it
 )
 
 

@@ -19,6 +19,9 @@ from pathlib import Path
 
 # Seconds per file, measured on macOS (lab/tests of T1, one worker). Rough on purpose: only the balance matters.
 WEIGHTS: dict[str, int] = {
+    "test_shsu_attack.py": 164,  # the three `shsu` files: measured in the lab container (real sudo, waits of 5 s)
+    "test_shsu_modes.py": 126,
+    "test_shsu.py": 120,
     "test_login.py": 112,
     "test_matrix.py": 95,
     "test_session_ignored.py": 74,
