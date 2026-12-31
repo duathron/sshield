@@ -92,6 +92,8 @@ __shld_main() {
     __shld_t=${__shld_t#declare -}
     if [[ ${__shld_t%% *} != *r* ]]; then
         PS1=$__shld_wf$__shld_top$__shld_wo' '$__shld_wu'${__shld_u}'$__shld_wo$__shld_wf@$__shld_wo$__shld_wh'${__shld_h}'$__shld_wo'  '$__shld_wp$__shld_d$__shld_wo'\n'$__shld_wf$__shld_bottom$__shld_wo'${__shld_sp[$?]-'$__shld_wa'$?'$__shld_wo' }'$__shld_wr$__shld_arrow$__shld_wo' '
+        # A host that exports PS1 would hand our text to every shell below this one, where `__shld_u` is not set.
+        builtin export -n PS1
     fi
     # ls and grep in colour, unless the host has its own; chosen by the system, never by a trial call.
     if [[ -n $__shld_c_user ]]; then
@@ -112,7 +114,9 @@ __shld_main() {
     __shld_o=
     if [[ -r $__shld_t ]]; then IFS= builtin read -r -d '' __shld_o < "$__shld_t"; fi
     for __shld_d in colored-stats colored-completion-prefix show-all-if-ambiguous mark-symlinked-directories; do
-        [[ $'\n'$__shld_o == *$'\n'"set $__shld_d"* ]] || builtin bind "set $__shld_d on" 2>/dev/null
+        # Readline takes blanks before `set` and between `set` and the name.
+        __shld_x=$'\n[[:blank:]]*set[[:blank:]]+'$__shld_d
+        [[ $'\n'$__shld_o =~ $__shld_x ]] || builtin bind "set $__shld_d on" 2>/dev/null
     done
     __shld_t=$("builtin" bind -q previous-history 2>/dev/null)
     __shld_o=$("builtin" bind -q next-history 2>/dev/null)

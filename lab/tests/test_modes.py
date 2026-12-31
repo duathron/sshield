@@ -641,6 +641,60 @@ def test_tmux_with_a_bad_name_or_with_ir_or_no_history_is_refused_with_status_2_
     assert run_tool(*words) == (2, message)
 
 
+# --- two findings of the review of the rc ----------------------------------------------------------------------
+
+
+EXPORTED = "if printenv PS1 >/dev/null; then echo CH-exported; else echo CH-not-exported; fi"
+
+
+def test_a_host_that_exports_ps1_does_not_hand_the_prompt_of_the_tool_to_the_shells_below():
+    profile = {".bash_profile": "export PS1='host> '\n"}
+    with session(case_for(), files=profile, env=NO_HISTFILE) as s:
+        assert "CH-not-exported" in ask(s.host, EXPORTED)
+        assert rc.value(s.host, "$(bash --norc -i </dev/null 2>&1 | grep -c '╭─')") == "0"
+        leave(s.host)
+    # Null control: once PS1 is exported again, the shell below gets the text of the tool.
+    with session(case_for(), env=NO_HISTFILE) as s:
+        ask(s.host, "export PS1")
+        assert "CH-exported" in ask(s.host, EXPORTED)
+        assert int(rc.value(s.host, "$(bash --norc -i </dev/null 2>&1 | grep -c '╭─')")) >= 1
+        leave(s.host)
+
+
+BROKEN = re.compile(r"Bad substitution|Syntax error")
+
+
+@pytest.mark.skipif(shutil.which("dash") is None, reason="needs dash as the `sh` that reads PS1 from the environment")
+def test_dash_as_a_shell_below_does_not_stop_with_bad_substitution():
+    profile = {".bash_profile": "export PS1='host> '\n"}
+    command = "echo 'echo CHILD-OK' | dash -i 2>&1"
+    with session(case_for(), files=profile, env=NO_HISTFILE) as s:
+        out = ask(s.host, command)
+        assert "CHILD-OK" in out and not BROKEN.search(out), out
+        leave(s.host)
+    with session(case_for(), env=NO_HISTFILE) as s:  # null control: exported again
+        ask(s.host, "export PS1")
+        assert BROKEN.search(ask(s.host, command))
+        leave(s.host)
+
+
+def test_blanks_before_set_in_the_inputrc_of_the_user_are_read_as_readline_reads_them():
+    rcfile = "  set show-all-if-ambiguous off\n\tset mark-symlinked-directories off\nset  completion-ignore-case on\n"
+    with session(case_for(), files={".inputrc": rcfile}, env={**NO_HISTFILE, "INPUTRC": "{home}/.inputrc"}) as s:
+        for name in ("show-all-if-ambiguous", "mark-symlinked-directories"):
+            assert rc.bound(s, name).endswith("off"), (name, rc.bound(s, name))
+        leave(s.host)
+    # Null control: the same names without those lines in the file get the setting of the tool.
+    with session(
+        case_for(),
+        files={".inputrc": "set completion-ignore-case on\n"},
+        env={**NO_HISTFILE, "INPUTRC": "{home}/.inputrc"},
+    ) as s:
+        for name in ("show-all-if-ambiguous", "mark-symlinked-directories"):
+            assert rc.bound(s, name).endswith("on"), (name, rc.bound(s, name))
+        leave(s.host)
+
+
 # --- the real tool against the lab `sshd`: how the session ends, and the start files (the container) -----------
 
 container_only = pytest.mark.skipif(
