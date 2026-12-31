@@ -271,8 +271,11 @@ fn length_field(length: usize) -> Option<String> {
 ///
 /// `second` is the part of the shell that `shsu` starts under `sudo`. A program on the host can fake `RDY` while the user
 /// types the password, and `sudo` takes a long payload badly there (measured: with `pwfeedback` it counts as wrong
-/// passwords, and the rest reaches the next prompt). So the tool answers `RDY` with a word of 32 characters first, this
-/// part sends it back as `OK:<word>`, and only then does the tool send the payload. Each read has a time limit: a tool
+/// passwords, and the rest reaches the next prompt). So the tool answers `RDY` with a word of 32 characters and a `%`
+/// first; this part reads up to the `%` and sends the last 32 characters of that back as `OK:<word>`, and only then does
+/// the tool send the payload. Keys that the user typed ahead (after `shsu`, before this prompt) are read before the word
+/// and dropped with it, as `sudo` itself drops them when it asks for a password; a `%` among them ends the read early
+/// and the answer is wrong, so the request fails and nothing is sent. Each read has a time limit: a tool
 /// that does not answer leaves the user at the old prompt, not in a shell that waits. The shell is told that it is a second
 /// one by a variable that its rc takes out of the environment at once. The session and the connection come as `$1` and
 /// `$2`, because `sudo` does not pass the environment.
@@ -299,7 +302,7 @@ pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool, second: bool) -> io
     };
     let give_up = r#"{ stty "$s"; exit 1; }"#;
     let get = format!(
-        r#"s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; IFS= read -r -t {READ_SECONDS} -n 32 w || {give_up}; printf "\001SHD:{b}:OK:%s\001" "$w"; IFS= read -r -t {READ_SECONDS} -n {length} r || {give_up}; p=$(printf %s "$r" | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; "#
+        r#"s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; IFS= read -r -t {READ_SECONDS} -d % w || {give_up}; printf "\001SHD:{b}:OK:%s\001" "${{w: -32}}"; IFS= read -r -t {READ_SECONDS} -n {length} r || {give_up}; p=$(printf %s "$r" | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; "#
     );
     let start = if ir {
         format!(
@@ -738,13 +741,18 @@ mod tests {
                 part.find(needle)
                     .unwrap_or_else(|| panic!("{needle}: {part}"))
             };
-            assert!(at("RDY") < at("-n 32 w"));
-            assert!(at("-n 32 w") < at(":OK:%s"));
+            assert!(at("RDY") < at("-d % w"));
+            assert!(at("-d % w") < at(":OK:%s"));
+            // Up to the `%` that the tool sends after the word, and the last 32 characters of that are the answer: what
+            // the user typed before is not part of it.
+            assert!(part.contains(r#""${w: -32}""#), "{part}");
             assert!(at(":OK:%s") < at("-n 00001234 r"));
             assert!(at("-n 00001234 r") < at(":ACK:"));
             assert!(at("stty raw") < at("RDY"));
             // Every read has a time limit, and a failed read gives the terminal back and ends with status 1.
-            assert_eq!(part.matches("read -r -t 6 -n").count(), 2);
+            assert_eq!(part.matches("read -r -t 6 -d % w").count(), 1);
+            assert_eq!(part.matches("read -r -t 6 -n 00001234 r").count(), 1);
+            assert!(!part.contains("-n 32"));
             assert_eq!(part.matches(r#"|| { stty "$s"; exit 1; }"#).count(), 2);
             assert!(part.contains("__shld_sub=1"));
             assert_eq!(part.contains("env -i"), ir);

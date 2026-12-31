@@ -10,8 +10,9 @@
 //! readiness before it starts `sudo`, and `END` when `sudo` is gone. A request lives for 120 s. `RDY` of the request
 //! is not authentic (a program on the host can fake it while the user types the password into `sudo`), and a payload
 //! is too long for a password prompt (measured: `sudo` with `pwfeedback` takes it for wrong passwords). So the tool
-//! answers `RDY` with a word of 32 hex digits and no line break, holds the keyboard, and sends the payload only when
-//! the shell answers `OK:<word>`. What a fake `RDY` costs is 32 characters in the password prompt, which Ctrl-U clears.
+//! answers `RDY` with a word of 32 hex digits and a `%` (no line break), holds the keyboard, and sends the payload only
+//! when the shell answers `OK:<word>`. What a fake `RDY` costs is 33 characters in the password prompt, which Ctrl-U
+//! clears.
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,8 @@ const REQUEST_TIME: Duration = Duration::from_secs(120);
 const MAX_BODY: usize = 64;
 const MAX_OSC_BODY: usize = 64;
 
+/// The byte after the word of a request of `shsu`: the shell reads up to it (the word is hex, so it holds none).
+const WORD_END: u8 = b'%';
 const CTRL_C: u8 = 0x03;
 const CTRL_U: u8 = 0x15;
 const ESC: u8 = 0x1b;
@@ -743,8 +746,10 @@ impl Handshake {
                     sudo.stage = Stage::Closed;
                     return;
                 };
-                // Only the word goes out: if this `RDY` is a fake, it lands in a password prompt, where it is short.
+                // Only the word goes out, and a `%` that ends what the shell reads: if this `RDY` is a fake, it lands in a
+                // password prompt, where it is short and has no line break.
                 turn.host.extend_from_slice(word.as_str().as_bytes());
+                turn.host.push(WORD_END);
                 sudo.stage = Stage::Word(word, now);
                 self.holding = true;
                 self.dropped = false;
@@ -981,6 +986,11 @@ mod tests {
     const PAYLOAD: &[u8] = b"PAYLOAD";
     /// The word that the tool sends after the `RDY` of a request of `shsu` (the rig has a fixed source).
     const WORD: &str = "0123456789abcdef0123456789abcdef";
+
+    /// What the tool sends to the host after `RDY` of a request: the word and a `%`, which ends what the shell reads.
+    fn sent_word() -> Vec<u8> {
+        format!("{WORD}%").into_bytes()
+    }
     const LEN: usize = 5;
 
     struct Rig {
@@ -2107,7 +2117,7 @@ mod tests {
     fn worded() -> Rig {
         let mut r = requested();
         let rdy = r.srdy(&b2(1));
-        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        assert_eq!(r.out(&rdy, s(2)).host, sent_word());
         r
     }
 
@@ -2147,7 +2157,7 @@ mod tests {
         let mut r = requested();
         assert_eq!(stage(&r), "open");
         let rdy = r.srdy(&b2(1));
-        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        assert_eq!(r.out(&rdy, s(2)).host, sent_word());
         // `UP` counts only after `ACK`: before it, nothing.
         let mut r = rig(None);
         let up = r.up();
@@ -2164,7 +2174,7 @@ mod tests {
         assert_eq!(r.key(b"secret\r", s(1) + ms(500)).host, b"secret\r");
         let rdy = r.srdy(&b2(1));
         let turn = r.out(&rdy, s(2));
-        assert_eq!(turn.host, WORD.as_bytes());
+        assert_eq!(turn.host, sent_word());
         assert!(turn.terminal.is_empty() && !turn.close);
         assert_eq!(r.key(b"ls", s(2) + ms(100)), Turn::default());
         assert_eq!(r.key(b"\r", s(2) + ms(110)), Turn::default());
@@ -2200,6 +2210,23 @@ mod tests {
         assert!(r.out(&ok, s(2) + ms(150)).host.is_empty());
         let ok = r.sok(&b2(1), &WORD[..31]);
         assert!(r.out(&ok, s(2) + ms(160)).host.is_empty());
+        // A word of 33 characters (the right one and one more) and one that is the right one twice.
+        let ok = r.sok(&b2(1), &format!("{WORD}0"));
+        assert!(r.out(&ok, s(2) + ms(162)).host.is_empty());
+        let ok = r.sok(&b2(1), &format!("{WORD}{WORD}"));
+        assert!(r.out(&ok, s(2) + ms(164)).host.is_empty());
+        // The word with the `%` that the tool sent: the shell cuts it off, so it is not part of the answer.
+        let ok = r.sok(&b2(1), &format!("{WORD}%"));
+        assert!(r.out(&ok, s(2) + ms(166)).host.is_empty());
+        // A word that came in two reads, cut in the middle, is the word once the rest is there (null control: the
+        // first half alone is nothing).
+        let ok = r.sok(&b2(1), WORD);
+        let (first, rest) = ok.split_at(20);
+        assert!(r.out(first, s(2) + ms(170)).host.is_empty());
+        assert_eq!(stage(&r), "word");
+        assert_eq!(r.out(rest, s(2) + ms(171)).host, PAYLOAD);
+        assert_eq!(stage(&r), "sent");
+        let mut r = worded();
         // Null control: the right word.
         let ok = r.sok(&b2(1), WORD);
         assert_eq!(r.out(&ok, s(2) + ms(200)).host, PAYLOAD);
@@ -2219,7 +2246,7 @@ mod tests {
             assert_eq!(shown, rdy, "not a mark: it is shown as it came");
         }
         let rdy = r.srdy(&b2(1));
-        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        assert_eq!(r.out(&rdy, s(2)).host, sent_word());
         // Null control: the second one of the same request sends nothing, in any stage after the first.
         assert_eq!(r.out(&rdy, s(2) + ms(1)), Turn::default());
         let ok = r.sok(&b2(1), WORD);
@@ -2257,7 +2284,7 @@ mod tests {
         assert!(turn.host.is_empty() && turn.terminal.is_empty());
         // Null control: without `END` the same `RDY` is answered.
         let mut r = requested();
-        assert_eq!(r.out(&rdy, s(3)).host, WORD.as_bytes());
+        assert_eq!(r.out(&rdy, s(3)).host, sent_word());
     }
 
     #[test]
@@ -2272,7 +2299,7 @@ mod tests {
         // Null control: one millisecond earlier it is answered.
         let mut r = requested();
         let turn = r.out(&rdy, late - ms(1));
-        assert_eq!(turn.host, WORD.as_bytes());
+        assert_eq!(turn.host, sent_word());
     }
 
     #[test]
@@ -2286,7 +2313,7 @@ mod tests {
         assert!(turn.host.is_empty());
         // The new one counts, and its 120 s start at its `REQ`.
         let new = r.srdy(&b2(2));
-        assert_eq!(r.out(&new, s(6)).host, WORD.as_bytes());
+        assert_eq!(r.out(&new, s(6)).host, sent_word());
         // A request that is half done: replaced, the held keys are thrown away and the keyboard is free.
         r.key(b"abc", s(6) + ms(10));
         let req = r.req(&b2(3));
@@ -2295,13 +2322,13 @@ mod tests {
         assert_eq!(r.key(b"d", s(7) + ms(1)).host, b"d");
         assert_eq!(stage(&r), "open");
         let new = r.srdy(&b2(3));
-        assert_eq!(r.out(&new, s(8)).host, WORD.as_bytes());
+        assert_eq!(r.out(&new, s(8)).host, sent_word());
         // Its time starts again.
         let mut r = requested();
         let req = r.req(&b2(2));
         r.out(&req, s(100));
         let new = r.srdy(&b2(2));
-        assert_eq!(r.out(&new, s(100) + s(119)).host, WORD.as_bytes());
+        assert_eq!(r.out(&new, s(100) + s(119)).host, sent_word());
     }
 
     #[test]
@@ -2439,7 +2466,7 @@ mod tests {
         assert_eq!(r.key(b"\x03", s(1) + ms(500)).host, b"\x03");
         assert_eq!(stage(&r), "open");
         let rdy = r.srdy(&b2(1));
-        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        assert_eq!(r.out(&rdy, s(2)).host, sent_word());
         // A Ctrl-C while the first shell is held is still the old case (`cancel`): the machine is not confused.
         let mut r = rig(None);
         r.key(b"a", ms(1));
@@ -2525,7 +2552,7 @@ mod tests {
                 let shown = String::from_utf8_lossy(&shown).into_owned();
                 assert_eq!(shown, "abcd", "{kind} at {at}");
                 match kind {
-                    "rdy" => assert_eq!(host, WORD.as_bytes(), "{kind} at {at}"),
+                    "rdy" => assert_eq!(host, sent_word(), "{kind} at {at}"),
                     "ok" => assert_eq!(host, PAYLOAD, "{kind} at {at}"),
                     _ => assert!(host.is_empty(), "{kind} at {at}"),
                 }
@@ -2547,7 +2574,7 @@ mod tests {
         data.extend_from_slice(&r.srdy(&b2(1)));
         data.extend_from_slice(b"\x01SHD:other:RDY\x01 y");
         let turn = r.out(&data, s(2));
-        assert_eq!(turn.host, WORD.as_bytes());
+        assert_eq!(turn.host, sent_word());
         assert_eq!(
             text(&turn),
             "x\u{1b}[31mred\u{1b}[0m\u{1}SHD:other:RDY\u{1} y"
@@ -2558,7 +2585,7 @@ mod tests {
         let (a, b) = rdy.split_at(10);
         assert!(r.out(a, s(2)).terminal.is_empty());
         assert_eq!(r.h.marks.deadline(), Some(r.at(s(2) + ms(50))));
-        assert_eq!(r.out(b, s(2) + ms(10)).host, WORD.as_bytes());
+        assert_eq!(r.out(b, s(2) + ms(10)).host, sent_word());
         assert!(r.h.marks.deadline().is_none());
     }
 
@@ -2595,7 +2622,7 @@ mod tests {
             match (state, event) {
                 ("none", "req") | (_, "req") => nothing("open"),
                 ("none", _) => nothing("none"),
-                ("open", "rdy") => (WORD.as_bytes().to_vec(), "word"),
+                ("open", "rdy") => (sent_word(), "word"),
                 ("open", "end") => nothing("closed"),
                 ("word", "end") | ("sent", "end") => (vec![0x15], "closed"),
                 ("open", _) => nothing("open"),
