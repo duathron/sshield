@@ -15,6 +15,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,6 +52,9 @@ def null_binary(tmp_path_factory) -> str:
     given = os.environ.get("SHLD_NULL_BIN")
     if given:
         return given
+    built = REPO / "target" / "linux-null" / "shld"  # made by `sh lab/build-null-linux.sh`
+    if sys.platform.startswith("linux") and not shutil.which("cargo") and built.is_file():
+        return str(built)
     cargo = shutil.which("cargo")
     assert cargo, "no cargo here: build the null control with `sh lab/build-null-linux.sh`, set SHLD_NULL_BIN"
     tree = tmp_path_factory.mktemp("null-tree")

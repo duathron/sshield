@@ -152,6 +152,16 @@ class Run:
     def history_of_user(self) -> Path:
         return self.dir / "user-history"
 
+    def leave(self) -> None:
+        """End the session as a user does: Ctrl-C, then `exit` until the tool is gone. Without it the end of the test
+        sends SIGTERM and waits 5 s for a stand-in host that does not answer it: about 5 s for every test."""
+        self.type(b"\x03")
+        for _ in range(3):
+            self.type(b"exit\r")
+            ended = self.s.status(2)
+            if ended is not None and ended[0] != "stopped":
+                return
+
 
 @contextlib.contextmanager
 def session(
@@ -207,6 +217,7 @@ def session(
             for path_ in run.rglob("*"):
                 if path_.is_file() and path_.name != "attack.py" and path_.stat().st_size < 10_000_000:
                     assert PASSWORD.encode() not in path_.read_bytes(), path_
+            r.leave()
     finally:
         if LAB:
             reset_sudoers()

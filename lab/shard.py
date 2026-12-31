@@ -17,28 +17,39 @@ import re
 import sys
 from pathlib import Path
 
-# Seconds per file, measured on macOS (lab/tests of T1, one worker). Rough on purpose: only the balance matters.
+# Seconds per file, measured in the lab container with all the shards of `all.sh 8` running at the same time (the
+# sum of the pytest durations of the tests of the file). Rough on purpose: only the balance matters. Measure again with
+# `--durations=0` in a shard run when a file changes a lot.
 WEIGHTS: dict[str, int] = {
-    "test_shsu_attack.py": 164,  # the three `shsu` files: measured in the lab container (real sudo, waits of 5 s)
-    "test_shsu_modes.py": 126,
-    "test_shsu.py": 120,
-    "test_login.py": 112,
-    "test_matrix.py": 95,
-    "test_session_ignored.py": 74,
-    "test_screens.py": 73,
+    "test_shsu_attack.py": 125,  # real `sudo`: the waits of the real bash for its start file (6 s) are in it
+    "test_matrix.py": 94,
+    "test_login.py": 90,
+    "test_d2.py": 69,
+    "test_screens.py": 69,
+    "test_session_ignored.py": 67,
+    "test_shsu.py": 63,
     "test_repeat.py": 55,
-    "test_server.py": 52,
-    "test_session.py": 41,
-    "test_run.py": 39,
-    "test_cases.py": 35,
-    "test_term.py": 24,
-    "test_passthrough.py": 13,
+    "test_shsu_modes.py": 55,
+    "test_handshake.py": 47,
+    "test_modes.py": 39,
+    "test_run.py": 37,
+    "test_cases.py": 33,
+    "test_session_killed.py": 32,
+    "test_handshake_lab.py": 31,
+    "test_server.py": 29,
+    "test_session_core.py": 26,
+    "test_term.py": 22,
+    "test_session.py": 20,
+    "test_rc.py": 15,
     "test_result.py": 11,
-    "test_d2.py": 9,
-    "test_d1_tools.py": 6,
-    "test_session_hardkill.py": 4,
+    "test_session_termgone.py": 11,
+    "test_session_stty.py": 6,
+    "test_shard.py": 6,
+    "test_d1_tools.py": 2,
+    "test_bootstrap_command.py": 2,
     "test_session_fixes.py": 2,
-    "test_session_stty.py": 2,
+    "test_passthrough.py": 1,
+    "test_session_hardkill.py": 1,
     "test_ssh_options.py": 1,
     "test_source_rules.py": 1,
 }
