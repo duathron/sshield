@@ -169,10 +169,11 @@ def _shld(config: Path) -> str:
     return f"{shlex.quote(str(shld_binary()))} -F {shlex.quote(str(config))} {HOST}"
 
 
-# The bash that the tool starts on the host: its prompt is `P> `, and `HISTFILE=/dev/null` comes from the lab `sshd`,
-# so that
-# the bash of the real user (loopback server) writes no history file.
-SHLD_PROMPT = r"P> $"
+# The bash that the tool starts on the host: its prompt has two lines and ends with the arrow, or with `>` where the
+# host has no UTF-8 (the lab host has none unless a test gives it one); the terminal text has no colour codes. The one
+# place for this pattern. `HISTFILE=/dev/null` comes from the lab `sshd`, so that the bash of the real user (loopback
+# server) writes no history file.
+SHLD_PROMPT = r"(?:❯|>) $"
 NO_HISTORY_FILE = ("SetEnv HISTFILE=/dev/null",)
 
 
@@ -185,8 +186,8 @@ TARGETS = {
     # `ForceCommand`): the cases run against what a user gets.
     "shld": Target("shld", _shld, SHLD_PROMPT, 143, None, SHARED_CONNECTION, NO_HISTORY_FILE),
     # The same client against a `ForceCommand` that gives the test shell and ignores the start command of the tool:
-    # nobody
-    # answers it, so this target shows the fallback that keeps the channel as the session (5 s, the keyboard held).
+    # nobody answers it, so this target shows the fallback that keeps the channel as the session (5 s, the keyboard
+    # held).
     "shld-forced": Target("shld-forced", _shld, PROMPT, 143, REMOTE_COMMAND, SHARED_CONNECTION),
 }
 

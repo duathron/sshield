@@ -156,6 +156,7 @@ fn payload_text(
     let sign = |s: Sign| (ansi_c(s.utf8), ansi_c(s.ascii));
     let (top, top_ascii) = sign(theme.top);
     let (bottom, bottom_ascii) = sign(theme.bottom);
+    let (arrow, arrow_ascii) = sign(theme.arrow);
     let off = if depth == Depth::None { "" } else { "\x1b[0m" };
     let mut text = String::new();
     for (name, value) in [
@@ -173,6 +174,8 @@ fn payload_text(
         ("__shld_s_top_ascii", top_ascii),
         ("__shld_s_bottom", bottom),
         ("__shld_s_bottom_ascii", bottom_ascii),
+        ("__shld_s_arrow", arrow),
+        ("__shld_s_arrow_ascii", arrow_ascii),
     ] {
         // Writing to a `String` cannot fail.
         let _ = writeln!(text, "{name}={value}");
@@ -455,7 +458,7 @@ mod tests {
             &made(&modes(true, false, None), Depth::TrueColor).payload,
         ))
         .unwrap();
-        let head: Vec<&str> = all.lines().take(14).collect();
+        let head: Vec<&str> = all.lines().take(16).collect();
         assert_eq!(head[1], "__shld_ir=1");
         assert_eq!(head[2], "__shld_nh=0");
         assert_eq!(head[3], "__shld_tmux=");
@@ -467,11 +470,10 @@ mod tests {
         assert_eq!(head[9], r"__shld_c_off=$'\033\1330m'");
         assert_eq!(head[10], r"__shld_s_top=$'\342\225\255\342\224\200'");
         assert_eq!(head[11], r"__shld_s_top_ascii=$'\053\055'");
-        assert_eq!(
-            head[12],
-            r"__shld_s_bottom=$'\342\225\260\342\224\200\342\235\257'"
-        );
-        assert_eq!(head[13], r"__shld_s_bottom_ascii=$'\053\055\076'");
+        assert_eq!(head[12], r"__shld_s_bottom=$'\342\225\260\342\224\200'");
+        assert_eq!(head[13], r"__shld_s_bottom_ascii=$'\053\055'");
+        assert_eq!(head[14], r"__shld_s_arrow=$'\342\235\257'");
+        assert_eq!(head[15], r"__shld_s_arrow_ascii=$'\076'");
         let nh = String::from_utf8(decode(
             &made(&modes(false, true, None), Depth::None).payload,
         ))

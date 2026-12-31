@@ -163,7 +163,10 @@ def test_target_shld_takes_the_binary_from_shld_bin(tmp_path, monkeypatch):
     command = target.command(Path("/x/config"))
     assert command == f"{binary} -F /x/config lab"
     assert cases.REMOTE_COMMAND not in command  # the remote shell is not on the command line
-    assert target.prompt == r"P> $"
+    assert target.prompt == cases.SHLD_PROMPT
+    assert (
+        re.search(target.prompt, "╰─❯ ") and re.search(target.prompt, "+-1 > ") and not re.search(target.prompt, "P> x")
+    )
     forced = cases.lookup_target("shld-forced")  # null control: the old target keeps the ForceCommand
     assert forced.force_command == cases.REMOTE_COMMAND and forced.prompt == cases.PROMPT
 

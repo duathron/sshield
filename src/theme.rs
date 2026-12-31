@@ -43,6 +43,8 @@ pub struct Theme {
     pub alarm: Rgb,
     pub top: Sign,
     pub bottom: Sign,
+    /// The sign before the cursor; the prompt gives it a colour of its own (red for root).
+    pub arrow: Sign,
 }
 
 /// Catppuccin Mocha.
@@ -57,8 +59,12 @@ pub const CATPPUCCIN: Theme = Theme {
         ascii: "+-",
     },
     bottom: Sign {
-        utf8: "\u{2570}\u{2500}\u{276f}",
-        ascii: "+->",
+        utf8: "\u{2570}\u{2500}",
+        ascii: "+-",
+    },
+    arrow: Sign {
+        utf8: "\u{276f}",
+        ascii: ">",
     },
 };
 
@@ -152,9 +158,14 @@ mod tests {
         assert_eq!(t.frame, Rgb(0x6c, 0x70, 0x86));
         assert_eq!(t.alarm, Rgb(0xf3, 0x8b, 0xa8));
         assert_eq!(t.top.utf8, "╭─");
-        assert_eq!(t.bottom.utf8, "╰─❯");
-        assert!(t.top.ascii.is_ascii() && t.bottom.ascii.is_ascii());
-        assert!(!t.top.ascii.is_empty() && !t.bottom.ascii.is_empty());
+        assert_eq!(t.bottom.utf8, "╰─");
+        assert_eq!(t.arrow.utf8, "❯");
+        for sign in [t.top, t.bottom, t.arrow] {
+            assert!(sign.ascii.is_ascii() && !sign.ascii.is_empty());
+        }
+        // The arrow is the one sign of three bytes that the rc counts to decide on UTF-8.
+        assert_eq!(t.arrow.utf8.len(), 3);
+        assert_eq!(t.arrow.utf8.chars().count(), 1);
     }
 
     #[test]

@@ -15,54 +15,34 @@ from __future__ import annotations
 
 import base64
 import os
-import pty
 import re
-import select
-import shlex
 import shutil
-import signal
 import subprocess
-import sys
-import time
-from dataclasses import dataclass
 from pathlib import Path
 
-import cases
 import pytest
+from pty_host import (
+    CLEAN_PATH,
+    IN_CONTAINER,
+    PROMPT,
+    Case,
+    Host,
+    ask,
+    host_env,
+    leave,
+    needs_login_shell,
+    start,
+    value,
+)
+from pty_host import (
+    capture as capture_with,
+)
 from stub_ssh import write_all  # noqa: F401  (the stand-in is run as a program; this keeps its path importable)
 
-HERE = Path(__file__).resolve().parent
-STUB = HERE / "stub_ssh.py"
-IN_CONTAINER = Path("/.dockerenv").exists()
-CLEAN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOGIN_SHELLS = ["sh", "dash", "bash", "zsh", "csh", "tcsh", "ksh", "fish"]
-PROMPT = b"P> "
+PLAIN = b"P> "  # the prompt of a plain bash that the tests start themselves, for what the tool's bash is compared with
 TMP = Path("/tmp")  # noqa: S108  the places where a start of bash could leave a file
 SHM = Path("/dev/shm")  # noqa: S108
-
-
-@dataclass
-class Case:
-    command: str
-    payload: bytes
-    part: str
-    ready: str
-    mark: str
-    decoded_len: int
-
-    @property
-    def session(self) -> str:
-        found = re.search(r"SSHIELD_SESSION=([0-9a-f]{32});", self.command)
-        assert found, self.command
-        return found.group(1)
-
-    @property
-    def rdy(self) -> bytes:
-        return f"\x01SHD:{self.ready}:RDY\x01".encode()
-
-    @property
-    def up(self) -> bytes:
-        return f"\x1b]7711;{self.mark};UP\x07".encode()
 
 
 # What each name of a case asks of the tool.
@@ -79,47 +59,7 @@ def _capture_directory(tmp_path_factory: pytest.TempPathFactory) -> None:
 
 def capture(name: str) -> Case:
     """Run the product with the stand-in for `ssh`; the command and the payload are what the stand-in saw."""
-    directory = WORK[0] / name
-    directory.mkdir()
-    bin_dir = directory / "bin"
-    bin_dir.mkdir()
-    ssh = bin_dir / "ssh"
-    ssh.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n')
-    ssh.chmod(0o755)
-    env = {
-        "PATH": f"{bin_dir}{os.pathsep}/usr/bin:/bin",
-        "STUB_MODE": "exit",
-        "STUB_ARG": "0",
-        "STUB_DIR": str(directory),
-        "HOME": str(directory),
-        "TMPDIR": str(directory),
-        "TERM": "xterm",
-        "COLORTERM": "truecolor",
-    }
-    argv = [str(cases.shld_binary()), "-F", str(directory / "config"), *OPTIONS[name], "lab"]
-    with Host(argv[:1] + argv[1:], env, directory) as host:
-        host.finish(timeout=30)
-        assert host.status == 0, host.output()
-    return read_capture(directory)
-
-
-def read_capture(directory: Path) -> Case:
-    command = (directory / "session-command").read_text()
-    payload = (directory / "session-payload").read_bytes()
-    text = base64.b64decode(payload).decode("ascii")
-    ready = re.search(r"SHD:([0-9a-f]{32}):RDY", command)
-    mark = re.search(r"^__shld_m=([0-9a-f]{32})$", text, re.MULTILINE)
-    quoted = re.search(r'bash -c "(.*)"; fi; fi; fi;', command)
-    assert ready and mark and quoted, command
-    return Case(
-        command=command,
-        payload=payload,
-        # What `sh` makes of the double quotes: the part as bash gets it.
-        part=re.sub(r'\\([\\"$`])', r"\1", quoted.group(1)),
-        ready=ready.group(1),
-        mark=mark.group(1),
-        decoded_len=len(text.rstrip("\n")),
-    )
+    return capture_with(WORK[0] / name, OPTIONS[name])
 
 
 def load(name: str) -> Case:
@@ -128,164 +68,16 @@ def load(name: str) -> Case:
     return CAPTURES[name]
 
 
-class Host:
-    """A program in a PTY of its own, read by the test. `close` ends it by its pid."""
-
-    def __init__(self, argv: list[str], env: dict[str, str], cwd: Path):
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            try:
-                os.chdir(cwd)
-                os.execve(argv[0], argv, env)  # noqa: S606
-            finally:
-                os._exit(127)
-        self.buf = b""
-        self.pos = 0
-        self.eof = False
-        self.status: int | None = None
-
-    def __enter__(self) -> Host:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
-
-    def _fill(self, timeout: float) -> None:
-        if select.select([self.fd], [], [], timeout)[0]:
-            try:
-                data = os.read(self.fd, 65536)
-            except OSError:
-                data = b""
-            if data:
-                self.buf += data
-            else:
-                self.eof = True
-
-    def expect(self, needle: bytes, timeout: float = 10.0) -> bytes:
-        """The output from the last match up to the end of `needle`."""
-        end = time.monotonic() + timeout
-        while True:
-            at = self.buf.find(needle, self.pos)
-            if at >= 0:
-                got = self.buf[self.pos : at + len(needle)]
-                self.pos = at + len(needle)
-                return got
-            if self.eof or time.monotonic() > end:
-                raise AssertionError(f"{needle!r} not seen (eof={self.eof}); the output was {self.buf[self.pos :]!r}")
-            self._fill(0.1)
-
-    def expect_re(self, pattern: bytes, timeout: float = 10.0) -> re.Match[bytes]:
-        end = time.monotonic() + timeout
-        while True:
-            found = re.compile(pattern).search(self.buf, self.pos)
-            if found:
-                self.pos = found.end()
-                return found
-            if self.eof or time.monotonic() > end:
-                raise AssertionError(f"{pattern!r} not seen (eof={self.eof}); the output was {self.buf[self.pos :]!r}")
-            self._fill(0.1)
-
-    def send(self, data: bytes) -> None:
-        while data:
-            data = data[os.write(self.fd, data) :]
-
-    def finish(self, timeout: float = 10.0) -> int:
-        """Read to the end of the output and return the exit status (`-n` for the signal `n`)."""
-        end = time.monotonic() + timeout
-        while not self.eof and time.monotonic() < end:
-            self._fill(0.1)
-        assert self.eof, f"the program did not end; the output was {self.buf[self.pos :]!r}"
-        _, raw = os.waitpid(self.pid, 0)
-        self.status = os.waitstatus_to_exitcode(raw)
-        return self.status
-
-    def output(self) -> bytes:
-        return self.buf
-
-    def close(self) -> None:
-        if self.status is None:
-            try:
-                os.kill(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(self.pid, 0)
-            except ChildProcessError:
-                pass
-            self.status = -9
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
-
-
-def host_env(tmp: Path, shell: str, path: str | None = None, **extra: str) -> dict[str, str]:
-    for name in ("home", "tmp"):
-        (tmp / name).mkdir(exist_ok=True)
-    env = {
-        "HOME": str(tmp / "home"),
-        "PATH": path if path is not None else os.environ["PATH"],
-        "TERM": "xterm",
-        "SHELL": shell,
-        "USER": "lab",
-        "LOGNAME": "lab",
-        "LANG": "C",
-        "SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22",
-        "TMPDIR": str(tmp / "tmp"),
-    }
-    env.update(extra)
-    return env
-
-
-def start(host: Host, case: Case, payload: bytes | None = None) -> int:
-    """Answer `RDY` with the payload; return the length from `ACK`. Ends at the first prompt of the shell."""
-    data = case.payload if payload is None else payload
-    host.expect(case.rdy)
-    for i in range(0, len(data), 1024):
-        host.send(data[i : i + 1024])
-    ack = host.expect_re(rb"\x01SHD:" + case.ready.encode() + rb":ACK:([0-9]+)\x01")
-    host.expect(case.up)
-    host.expect(PROMPT)
-    return int(ack.group(1))
-
-
-def ask(host: Host, line: str) -> str:
-    """Type a line into the session; the text up to and including the next prompt."""
-    host.send(line.encode() + b"\r")
-    text = host.expect(PROMPT).decode(errors="replace")
-    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)  # readline switches bracketed paste on and off around a line
-
-
-def value(host: Host, expression: str) -> str:
-    """What the shell makes of `expression` (the typed echo has a `$` in it, the answer has not)."""
-    found = re.findall(r"<<([^$<>]*)>>", ask(host, f'echo "<<{expression}>>"'))
-    assert found, expression
-    return found[-1]
-
-
-def leave(host: Host) -> None:
-    host.send(b"exit\r")
-    assert host.finish() == 0
-
-
 def modes_of_a_plain_bash(tmp: Path, before: str = "") -> str:
     """`stty -g` as a plain interactive bash shows it on a PTY that nothing has changed (readline sets a flag of its own
     on some systems, so the reference is a bash and not `stty` alone); with `before`, after that command."""
     bash = needs_login_shell("bash")
-    with Host([bash, "--norc", "--noprofile", "-i"], host_env(tmp, bash, PS1=PROMPT.decode()), tmp) as host:
-        host.expect(PROMPT)
+    with Host([bash, "--norc", "--noprofile", "-i"], host_env(tmp, bash, PS1=PLAIN.decode()), tmp) as host:
+        host.expect(PLAIN)
         lines = ask(host, f"{before}stty -g").replace("\r", "").splitlines()
         host.send(b"exit\r")
         host.finish()
         return lines[-2]
-
-
-def needs_login_shell(name: str) -> str:
-    found = shutil.which(name)
-    if found is None:
-        assert not IN_CONTAINER, f"{name} is not installed in the lab container (lab/Dockerfile)"
-        pytest.skip(f"{name} is not installed here")
-    return found
 
 
 def clean_bash_major() -> int:
@@ -331,9 +123,9 @@ def test_null_control_the_comparison_of_the_terminal_modes_sees_a_changed_termin
 def test_null_control_a_posix_start_with_env_leaves_the_history_file_of_posix_mode(tmp_path: Path):
     """Without the rc, bash in POSIX mode writes `~/.sh_history`; the rc puts the name back (the test above)."""
     bash = needs_login_shell("bash")
-    env = host_env(tmp_path, bash, ENV="/dev/null", PS1=PROMPT.decode())
+    env = host_env(tmp_path, bash, ENV="/dev/null", PS1=PLAIN.decode())
     with Host([bash, "--posix", "-i"], env, tmp_path) as host:
-        host.expect(PROMPT)
+        host.expect(PLAIN)
         found = value(host, "$HISTFILE")
         leave(host)
     assert found.endswith("/.sh_history"), found
@@ -374,7 +166,7 @@ def test_the_payload_is_sent_in_blocks_and_the_head_reads_exactly_its_length(tmp
             host.send(case.payload[i : i + 100])
         host.expect_re(rb":ACK:[0-9]+\x01")
         host.expect(case.up)
-        host.expect(PROMPT)
+        host.expect_re(PROMPT)
         leave(host)
 
 
@@ -694,7 +486,7 @@ def test_the_bash_part_works_the_same_inside_bash_c_with_single_quotes(tmp_path:
         host.expect(case.rdy)
         host.send(case.payload)
         host.expect(case.up)
-        host.expect(PROMPT)
+        host.expect_re(PROMPT)
         leave(host)
 
 
