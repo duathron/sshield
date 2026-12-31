@@ -257,7 +257,7 @@ def test_the_password_right_at_the_first_time_gives_a_shell_with_the_same_prompt
         assert r.value("$USER") == first
         # The call that `sudo` got: `-H`, the bash with its part, and the session of the tool as its first word.
         called = r.sudo_log() if LAB else r.log.read_text()
-        assert "COMMAND=/usr/bin/bash -c" in called if LAB else called.startswith("|-H|bash|-c|")
+        assert "COMMAND=/usr/bin/bash --norc -c" in called if LAB else called.startswith("|-H|bash|--norc|-c|")
         assert " -u " not in called and "|-u|" not in called
 
 
@@ -399,7 +399,7 @@ def test_a_name_goes_to_sudo_as_one_word_and_is_not_read_by_a_shell_on_the_way(t
             # `sudo` names the user it could not find: the whole word, as typed.
             assert f"unknown user {name}" in out or f"unknown user: {name}" in out, out
         else:
-            assert f"|-u|{name}|bash|-c|" in r.log.read_text().replace("\n", "")
+            assert f"|-u|{name}|bash|--norc|-c|" in r.log.read_text().replace("\n", "")
         assert "st=2" not in r.say("echo st=$?")
 
 

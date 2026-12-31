@@ -232,7 +232,7 @@ def read_capture(directory: Path) -> Case:
     text = base64.b64decode(payload).decode("ascii")
     ready = re.search(r"SHD:([0-9a-f]{32}):RDY", command)
     mark = re.search(r"^__shld_m=([0-9a-f]{32})$", text, re.MULTILINE)
-    quoted = re.search(r'bash -c "(.*)"; fi; fi; fi;', command)
+    quoted = re.search(r'bash --norc -c "(.*)"; fi; fi; fi;', command)
     assert ready and mark and quoted, command
     return Case(
         command=command,

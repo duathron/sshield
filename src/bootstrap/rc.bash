@@ -51,9 +51,9 @@ shsu() {
     __shld_p=${__shld_part//$__shld_ph/$__shld_b}
     builtin printf '\033]7711;%s;REQ;%s\a' "$__shld_m" "$__shld_b"
     if [[ -n $__shld_u ]]; then
-        "builtin" command sudo -H -u "$__shld_u" bash -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
+        "builtin" command sudo -H -u "$__shld_u" bash --norc -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
     else
-        "builtin" command sudo -H bash -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
+        "builtin" command sudo -H bash --norc -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
     fi
     __shld_k=$?
     builtin printf '\033]7711;%s;END\a' "$__shld_m"

@@ -16,6 +16,8 @@ user `lab` and root), at the same time on all hosts:
   env        the bash of `shld` against the bash of plain `ssh` on the same account (the comparison of test_rc.py)
   noexec     ten builtins typed at the prompt start no program on the host (`strace -f -e execve` around `sshd`)
   exit7      `exit 7` comes back as the status of the client
+  bashrc     a counting `~/.bashrc`: at most one run more than plain `ssh` (the login shell of `sshd`), one with `--ir`
+  slowrc     a `~/.bashrc` that takes 2 s and a command typed after 1 s: the prompt comes and the command runs
 
 The system without bash (Alpine) gets one check, `plain`: the session is the plain one of the login shell, with one
 line of the tool, and `exit 7` comes back. Locale: each system gets a locale of its own that has UTF-8; a system that
@@ -31,7 +33,10 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -58,6 +63,8 @@ CHECKS = (
     "noexec",
     "exit7",
     "shsu",
+    "bashrc",
+    "slowrc",
     "ir",
     "no-history",
     "tmux",
@@ -572,6 +579,65 @@ def check_shsu(cx: Ctx, grant: bool = True) -> list[str]:
     return problems
 
 
+# --- the start file of the host: how often `~/.bashrc` runs -----------------------------------------------------------
+
+SLOW_RC_SECONDS = 2
+
+
+def bashrc_runs(cx: Ctx, tool: str, options: tuple[str, ...] = (), binary: Path | None = None) -> list[str]:
+    """The shell options (`$-`) of every run of `~/.bashrc` while `tool` opens a session and `exit` ends it."""
+    path = f"/tmp/bashrc-runs-{cx.user}"  # noqa: S108  # in the host
+    cx.c.sh(f"rm -f {path}; touch {path}; chmod 666 {path}")
+    put(cx, f"{home_of(cx.user)}/.bashrc", f'echo "$-" >> {path}\n')
+    with Client(cx.c, cx.spec, cx.user, tool, options, binary) as cl:
+        if tool == "shld":
+            cl.wait("prompt", at_prompt(cx.signs))
+        else:
+            cl.wait("login", lambda s: any(x.rstrip().endswith(("$", "#")) for x in s.lines))
+        cl.line("exit 0")
+        cl.wait("end of the client", lambda s: "client status" in s.text)
+    return cx.c.sh(f"cat {path}").split()
+
+
+def check_bashrc(cx: Ctx, binary: Path | None = None) -> list[str]:
+    """The file of the host runs at most once more than with plain `ssh` (the login shell that `sshd` starts, which the
+    tool cannot stop), and once with `--ir`."""
+    plain = bashrc_runs(cx, "ssh")
+    tool = bashrc_runs(cx, "shld", (), binary)
+    ir = bashrc_runs(cx, "shld", ("--ir",), binary)
+    problems: list[str] = []
+    if not plain:
+        problems.append("control failed: plain ssh did not run ~/.bashrc")
+    if not tool:
+        problems.append("control failed: the session of the tool did not run ~/.bashrc")
+    if len(tool) > len(plain) + 1:
+        problems.append(f"~/.bashrc ran {len(tool)} times {tool} against {len(plain)} {plain} with plain ssh")
+    if len(ir) > 1:
+        problems.append(f"~/.bashrc ran {len(ir)} times {ir} with --ir")
+    return problems
+
+
+def check_slow_bashrc(cx: Ctx, binary: Path | None = None) -> list[str]:
+    """A `~/.bashrc` that takes 2 s and a command typed after 1 s: the prompt comes and the command runs. (The tool
+    holds the keys for 5 s while it waits for the host: with the file run more than once the host answers too late, and
+    the session is a plain one without the prompt of the tool.)"""
+    put(cx, f"{home_of(cx.user)}/.bashrc", f"sleep {SLOW_RC_SECONDS}\n")
+    problems: list[str] = []
+    with Client(cx.c, cx.spec, cx.user, "shld", (), binary) as cl:
+        time.sleep(1.0)
+        cl.line("echo typed-$((6*7))")
+        try:
+            s = cl.wait("the typed command ran", lambda s: "typed-42" in s.lines and at_prompt(cx.signs)(s))
+            problems += prompt_problems(s, cx.prompt())
+        except screens.NotReached as exc:
+            problems.append(
+                f"the prompt or the typed command did not come; screen: {shown(exc.grid) if exc.grid else ''}"
+            )
+            return problems
+        ended(cl)
+    return problems
+
+
 # --- one host --------------------------------------------------------------------------------------------------------
 
 
@@ -606,6 +672,8 @@ def check_host(
                         out["env"] = check_env(cx)
                         if user == "lab":
                             out["shsu"] = check_shsu(cx)
+                        out["bashrc"] = check_bashrc(cx)
+                        out["slowrc"] = check_slow_bashrc(cx)
                     elif mode == "ir":
                         out["ir"] = check_ir(cx)
                     else:
@@ -668,6 +736,24 @@ def check_one(
 # --- null controls -------------------------------------------------------------------------------------------------
 
 
+def null_binary_without_norc() -> Path | None:
+    """`shld` as it was before `--norc`: the trial start and the main start of bash read `~/.bashrc` on a system that
+    builds bash with SSH_SOURCE_BASHRC. A copy of the tree in the work folder, built there; None if that fails."""
+    tree = WORK / "null-norc"
+    shutil.copytree(hostlab.REPO / "src", tree / "src", dirs_exist_ok=True)
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        shutil.copy2(hostlab.REPO / name, tree / name)
+    source = tree / "src" / "bootstrap" / "mod.rs"
+    text = source.read_text()
+    if "bash --norc -c" not in text:
+        return None
+    source.write_text(text.replace("bash --norc -c", "bash -c"))
+    env = {**os.environ, "CARGO_TARGET_DIR": str(tree / "target")}
+    built = subprocess.run(["cargo", "build", "--locked"], cwd=tree, env=env, capture_output=True, timeout=900)
+    binary = tree / "target" / "debug" / "shld"
+    return binary if built.returncode == 0 and binary.exists() else None
+
+
 def red(check: Callable[..., list[str]], *args: object) -> list[str]:
     """The problems of a check of a control; a state that is not reached is a problem too."""
     try:
@@ -728,6 +814,10 @@ def controls() -> dict[str, list[str]]:
         out["refusal: a host with bash taken for one that refuses --ir"] = check_plain_host(
             spec, ("lab",), "ir", ("--ir",)
         )["lab"]["refusal"]
+        # a tool whose bash reads ~/.bashrc for its own start (no `--norc`)
+        old = null_binary_without_norc()
+        out["bashrc: a start of bash without --norc"] = red(check_bashrc, bare, old) if old else []
+        out["slowrc: a start of bash without --norc"] = red(check_slow_bashrc, bare, old) if old else []
     return out
 
 

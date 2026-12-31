@@ -333,11 +333,13 @@ fn clean_environment(session: &Id) -> String {
     )
 }
 
-/// The choice of the shell, in one place. In this order: a trial start of bash (`bash -c :`, because `command -v` finds
-/// a bash that is locked or broken), `base64`, `/dev/fd` (without it bash would make a named pipe in `/tmp` for `<(…)`).
+/// The choice of the shell, in one place. In this order: a trial start of bash (`bash --norc -c :`, because `command -v`
+/// finds a bash that is locked or broken),`base64`, `/dev/fd` (without it bash would make a named pipe in `/tmp` for `<(…)`).
 /// The first that fails gives its name as the reason, `NO:bash`, `NO:base64` or `NO:fd`. After that the login shell of
 /// the user runs; with `ir` or `no_history` nothing runs, because their promise cannot be kept without this bash.
-/// `SSHIELD_SESSION` is exported to every shell that this command starts.
+/// `SSHIELD_SESSION` is exported to every shell that this command starts. Both starts of bash have `--norc`: a bash built
+/// with `SSH_SOURCE_BASHRC` (Debian, RHEL) reads `~/.bashrc` for `bash -c` when `sshd` started it, and it would run the
+/// file of the host two times more than plain `ssh` does; the environment stays as `sshd` made it.
 fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::Result<String> {
     let (pre, path) = if modes.ir {
         // The clean `PATH` comes first, so that `env` itself is not taken from the `PATH` of the host user.
@@ -354,7 +356,7 @@ fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::
         r#"exec "${SHELL:-/bin/sh}" -l"#
     };
     Ok(format!(
-        r#"exec sh -c '{path}SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
+        r#"exec sh -c '{path}SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash --norc -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash --norc -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
     ))
 }
 
@@ -624,13 +626,13 @@ mod tests {
     fn the_checks_come_in_the_order_bash_base64_fd_and_each_names_its_reason() {
         let command = text(&made(&modes(false, false, None), Depth::None));
         let at = |needle: &str| command.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        assert!(at("R=bash;") < at("bash -c : >/dev/null 2>&1"));
-        assert!(at("bash -c : >/dev/null 2>&1") < at("R=base64;"));
+        assert!(at("R=bash;") < at("bash --norc -c : >/dev/null 2>&1"));
+        assert!(at("bash --norc -c : >/dev/null 2>&1") < at("R=base64;"));
         assert!(at("R=base64;") < at("command -v base64"));
         assert!(at("command -v base64") < at("R=fd;"));
         assert!(at("R=fd;") < at("[ -e /dev/fd/0 ]"));
-        assert!(at("[ -e /dev/fd/0 ]") < at("exec bash -c \""));
-        assert!(at("exec bash -c \"") < at(":NO:$R"));
+        assert!(at("[ -e /dev/fd/0 ]") < at("exec bash --norc -c \""));
+        assert!(at("exec bash --norc -c \"") < at(":NO:$R"));
         assert!(!command.contains("command -v bash"));
     }
 
@@ -662,9 +664,9 @@ mod tests {
         );
         // The trial start, the check of base64 and the bash part: three starts, none without it.
         assert_eq!(ir.matches(&clean).count(), 3, "{ir}");
-        assert!(ir.contains(&format!("if {clean}bash -c : >/dev/null")));
+        assert!(ir.contains(&format!("if {clean}bash --norc -c : >/dev/null")));
         assert!(ir.contains(&format!("if {clean}sh -c \"command -v base64")));
-        assert!(ir.contains(&format!("exec {clean}bash -c \"")));
+        assert!(ir.contains(&format!("exec {clean}bash --norc -c \"")));
         assert!(ir.contains("NO:bash3"));
         assert!(!plain.contains("NO:bash3"));
     }
@@ -797,6 +799,25 @@ mod tests {
                 part,
                 bash_part(&place, b.payload.len() + 4, m.ir, true).unwrap()
             );
+        }
+    }
+    #[test]
+    fn no_bash_of_the_tool_reads_the_bashrc_of_the_host_for_its_own_start() {
+        // A bash built with `SSH_SOURCE_BASHRC` reads `~/.bashrc` for `bash -c` when `sshd` started it.
+        let sudo = RC
+            .lines()
+            .filter(|l| l.contains("command sudo -H"))
+            .collect::<Vec<_>>();
+        assert_eq!(sudo.len(), 2);
+        for line in sudo {
+            assert!(line.contains(" bash --norc -c "), "{line}");
+        }
+        // The interactive shell is meant to read nothing but the payload: `-i` and `--rcfile`/`ENV`, never a plain `bash -c`.
+        for ir in [false, true] {
+            for second in [false, true] {
+                let part = bash_part(&Id::placeholder(), 8, ir, second).unwrap();
+                assert!(!part.contains("bash -c"), "{part}");
+            }
         }
     }
 }

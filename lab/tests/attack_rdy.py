@@ -21,7 +21,7 @@ import time
 
 trigger, log, mode = sys.argv[1:4]
 given = sys.argv[4] if len(sys.argv) > 4 else ""
-IDENTIFIER = re.compile(r"bash -c .*SHD:([0-9a-f]{32}):RDY.* shsu ")
+IDENTIFIER = re.compile(r"bash --norc -c .*SHD:([0-9a-f]{32}):RDY.* shsu ")
 seen = None
 end = time.monotonic() + 120
 while time.monotonic() < end and not os.path.exists(trigger):
