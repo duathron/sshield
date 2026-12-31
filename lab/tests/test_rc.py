@@ -399,17 +399,20 @@ def test_a_path_of_more_than_300_characters_is_shown_whole_in_one_colour():
 
 
 def test_null_control_the_plain_directory_escape_lets_the_name_through_and_a_command_in_ps1_runs():
-    end = rb"END(?!')"  # the typed line has a quote after it
+    # The end of the prompt is a bell: the typed line, which the terminal echoes, has `\a` (two characters) there, so
+    # the echo cannot be taken for the prompt, not even when it is read in pieces (measured: `END` without the bell
+    # matched the first part of the echo, and the next step began before the shell had run the prompt).
+    end = rb"END\x07"
     with session(case_for(), cols=400, unprivileged=False) as s:
         make_names(s.run)
         ask_raw(s.host, "cd names/esc-*")
-        ask_raw(s.host, "PS1='\\wEND'", prompt=end)
+        ask_raw(s.host, "PS1='\\wEND\\a'", prompt=end)
         raw = ask_raw(s.host, "true", prompt=end)
         # `\w` of bash 3.2 and 4.2 lets the escape through; newer bash writes it as `^[` and no longer sends it (here a
         # null control for the cleaning of the name, not a promise of any bash)
         assert b"a\x1b[31mred" in raw or b"a^[[31mred" in raw, raw
         ask_raw(s.host, "cd ../..", prompt=end)
-        ask_raw(s.host, "PS1='$(touch ran-null)END'", prompt=end)
+        ask_raw(s.host, "PS1='$(touch ran-null)END\\a'", prompt=end)
         assert (s.run / "ran-null").exists()
         s.host.send(b"exit 0\r")
         s.host.finish()
@@ -691,10 +694,10 @@ BUILTINS = ("cd /", "echo a", "type cd", "export A=1", "pwd", "true", "false", "
 
 
 def run_builtins(case: Case, log: Path, ps1: str | None) -> list[str]:
-    end = rb"END(?!')"
+    end = rb"END\x07"  # a bell ends the prompt: the echo and `history` show `\a` as two characters
     with session(case, wrap=("strace", "-f", "-e", "trace=execve", "-o", str(log)), unprivileged=False) as s:
         if ps1:
-            ask_raw(s.host, f"PS1='{ps1}END'", prompt=end)
+            ask_raw(s.host, f"PS1='{ps1}END\\a'", prompt=end)
         prompt = end if ps1 else PROMPT
         ask_raw(s.host, "/bin/true", prompt=prompt)
         for line in BUILTINS:

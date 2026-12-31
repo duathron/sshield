@@ -198,6 +198,10 @@ class Host:
                 os.kill(self.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            # The terminal goes first: on macOS a killed session leader can stay in the kernel while its terminal is
+            # still open and unread (measured: the wait below ran into the 30 s limit of the test, and its message hid
+            # the failure that led here).
+            self._close_fd()
             try:
                 os.waitpid(self.pid, 0)
             except ChildProcessError:
@@ -210,10 +214,16 @@ class Host:
                 timeout=60,
                 check=False,
             )
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        self._close_fd()
+
+    def _close_fd(self) -> None:
+        """Once only: a second close could end a descriptor that another file got in the meantime."""
+        if self.fd >= 0:
+            fd, self.fd = self.fd, -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def read_capture(directory: Path) -> Case:
