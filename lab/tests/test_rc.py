@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -775,11 +776,25 @@ def differences(plain: list[str], tool: list[str]) -> list[str]:
     ]
 
 
+@contextlib.contextmanager
+def soft_core_limit_zero() -> Iterator[None]:
+    """The tool sets the soft core limit to 0 for itself and its children (README). In this lab the host is a child of
+    `ssh` (ProxyCommand), so its shell has the limit of the client: 0 for the tool, but the limit of whoever started the
+    test for plain `ssh` (0 in one container, `unlimited` on a CI runner). On a real host the limit comes from its own
+    `sshd`. So both sides start with the same soft limit, the one the tool sets; the hard limit stays."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+
+
 @container_only
 def test_the_bash_of_the_tool_is_the_bash_of_plain_ssh_but_for_the_values_of_the_tool(tmp_path):
     from test_handshake_lab import real_run
 
-    with real_run(tmp_path, None, host_env={"LANG": "C.UTF-8"}) as lb:
+    with soft_core_limit_zero(), real_run(tmp_path, None, host_env={"LANG": "C.UTF-8"}) as lb:
         plain = dump_of(tmp_path, "ssh", lb)
         tool = dump_of(tmp_path, "shld", lb)
         red = dump_of(tmp_path, "shld", lb, before="export __shld_one_more=1")
