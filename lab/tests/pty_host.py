@@ -9,6 +9,7 @@ its program in a container of that image, without a network, and the files that 
 from __future__ import annotations
 
 import base64
+import fcntl
 import os
 import pty
 import re
@@ -16,7 +17,9 @@ import select
 import shlex
 import shutil
 import signal
+import struct
 import sys
+import termios
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,10 +67,14 @@ class Case:
         return base64.b64decode(self.payload).decode("ascii")
 
 
-def container_argv(argv: list[str], env: dict[str, str], cwd: Path, image: str, share: list[Path]) -> list[str]:
+def container_argv(
+    argv: list[str], env: dict[str, str], cwd: Path, image: str, share: list[Path], unprivileged: bool = False
+) -> list[str]:
     """`argv` in a container of `image`: no network, the files of `share` at the same path, the environment given."""
     _counter[0] += 1
     out = ["docker", "run", "--rm", "-it", "--network", "none", "--name", f"t2-rc-{os.getpid()}-{_counter[0]}"]
+    if unprivileged:
+        out += ["--user", "1000:1000"]
     for path in share:
         out += ["-v", f"{path}:{path}"]
     out += ["-w", str(cwd)]
@@ -89,23 +96,24 @@ class Host:
         share: list[Path] | None = None,
         rows: int | None = None,
         cols: int | None = None,
+        unprivileged: bool = False,
     ):
+        """`unprivileged`: the program does not run as root (in a container of `image`: as user 1000; in the lab
+        container, which is root: through `setpriv`; on a Mac the test already runs as a normal user)."""
         if image:
-            argv = container_argv(argv, env, cwd, image, share or [cwd])
+            argv = container_argv(argv, env, cwd, image, share or [cwd], unprivileged)
             env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TERM": "xterm"}
+        elif unprivileged and os.geteuid() == 0:
+            argv = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", *argv]
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             try:
+                if rows and cols:
+                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
                 os.chdir(cwd)
                 os.execvpe(argv[0], argv, env)  # noqa: S606
             finally:
                 os._exit(127)
-        if rows and cols:
-            import fcntl
-            import struct
-            import termios
-
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.buf = b""
         self.pos = 0
         self.eof = False
@@ -271,15 +279,16 @@ def needs_login_shell(name: str) -> str:
     return found
 
 
-def start(host: Host, case: Case, payload: bytes | None = None, timeout: float = 10.0) -> int:
-    """Answer `RDY` with the payload; return the length from `ACK`. Ends at the first prompt of the shell."""
+def start(host: Host, case: Case, payload: bytes | None = None, timeout: float = 10.0, prompt: bytes = PROMPT) -> int:
+    """Answer `RDY` with the payload; return the length from `ACK`. Ends at the first prompt of the shell (`prompt`,
+    a pattern: the prompt of the tool unless the test gives the shell another one)."""
     data = case.payload if payload is None else payload
     host.expect(case.rdy, timeout)
     for i in range(0, len(data), 1024):
         host.send(data[i : i + 1024])
     ack = host.expect_re(rb"\x01SHD:" + case.ready.encode() + rb":ACK:([0-9]+)\x01", timeout)
     host.expect(case.up, timeout)
-    host.expect_re(PROMPT, timeout)
+    host.expect_re(prompt, timeout)
     return int(ack.group(1))
 
 
@@ -287,21 +296,26 @@ def clean(data: bytes) -> str:
     return _CSI.sub(b"", data).decode(errors="replace")
 
 
-def ask(host: Host, line: str, timeout: float = 10.0) -> str:
-    """Type a line into the session; the text up to and including the next prompt."""
+def ask_raw(host: Host, line: str, timeout: float = 10.0, prompt: bytes = PROMPT) -> bytes:
+    """Type a line into the session; the bytes up to and including the next prompt."""
     host.send(line.encode() + b"\r")
     begin = host.pos
-    host.expect_re(PROMPT, timeout)
-    return clean(host.buf[begin : host.pos])
+    host.expect_re(prompt, timeout)
+    return host.buf[begin : host.pos]
 
 
-def value(host: Host, expression: str) -> str:
+def ask(host: Host, line: str, timeout: float = 10.0, prompt: bytes = PROMPT) -> str:
+    """The same, without control sequences."""
+    return clean(ask_raw(host, line, timeout, prompt))
+
+
+def value(host: Host, expression: str, prompt: bytes = PROMPT) -> str:
     """What the shell makes of `expression` (the typed echo has a `$` in it, the answer has not)."""
-    found = re.findall(r"<<([^$<>]*)>>", ask(host, f'echo "<<{expression}>>"'))
+    found = re.findall(r"<<([^$<>]*)>>", ask(host, f'echo "<<{expression}>>"', prompt=prompt))
     assert found, expression
     return found[-1]
 
 
 def leave(host: Host) -> None:
-    host.send(b"exit\r")
+    host.send(b"exit 0\r")
     assert host.finish() == 0
