@@ -56,10 +56,11 @@ All of these are measured in the lab (`lab/`) or follow from the code.
   start (`ProxyCommand`, `LocalCommand`), inherit it. Where core dumps go to a program (`core_pattern` with a pipe),
   that program decides: the kernel does not apply the limit there. Pass-through to plain `ssh` keeps the limit of the
   caller.
-- After a hard kill of `shld` (SIGKILL), the session `ssh` and the process that holds the session end by themselves within
-  seconds, also when the caller blocks SIGHUP. The shared connection stays for up to 60 s (`ControlPersist`; measured:
-  still there after 10 s, gone after 70 s), and its directory under `/tmp` stays until the next start of `shld`, which
-  removes it once it is older than 10 minutes.
+- After a hard kill of `shld` (`kill -9`), the session `ssh` and the process that holds the session end by themselves,
+  also when the caller blocks SIGHUP (measured: gone after 2 s). The shared connection stays for up to 60 s
+  (`ControlPersist=60`; measured: still there after 10 s, gone after 70 s), and port and agent forwardings of the login
+  live as long as it does. Its directory under `/tmp` stays until the next start of `shld`, which removes it once it is
+  older than 10 minutes.
 - `kill -INT` or `kill -QUIT` sent to `shld` alone, during the login, is not passed on to the login `ssh`; SIGTERM and
   SIGHUP are. Ctrl-C at the keyboard works as with plain `ssh`.
 - `LocalCommand` runs once, at the login, not again for the session.
@@ -70,9 +71,6 @@ All of these are measured in the lab (`lab/`) or follow from the code.
 - Large input is slower than with `ssh` on macOS (10 MB: 15.7 s against 4.2 s in the lab). Nothing is lost.
 - Inside a session a host name with a character outside `[A-Za-z0-9._:@%[]-]` (or one that starts with `-`) is refused
   with status 2. Use `--plain` for such a name.
-- After `kill -9` of `shld` the session ends at once. The background connection (`ControlPersist=60`) ends within about
-  60 seconds; port and agent forwardings of the login live as long as that connection. A directory that a killed `shld`
-  leaves in `/tmp` is removed by a later start once it is ten minutes old.
 
 On macOS, `ssh host &`, then `fg`, then typing the passphrase shows the passphrase in clear text, with plain `ssh` as
 well as with `shld`. Do not start a connection that asks for a passphrase with `&`.
