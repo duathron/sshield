@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -122,6 +123,14 @@ HOSTS: dict[str, Spec] = {
         ),
     )
 }
+
+
+def work_dir() -> Path:
+    """The folder of this machine for logs and builds of the host lab: `sshield-hosts` in $TMPDIR, so that the caller
+    chooses where the data of a run goes. Never deleted."""
+    path = Path(tempfile.gettempdir()) / "sshield-hosts"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def docker() -> str:
@@ -227,6 +236,18 @@ def stop_all() -> None:
 atexit.register(stop_all)
 
 
+def exit_on_signals() -> None:
+    """SIGTERM, SIGINT and SIGHUP stop the containers of this process and end it at once: a worker thread that
+    waits for a pane cannot be interrupted, and the end of the main thread would wait for it."""
+
+    def stop(signum: int, _frame: object) -> None:
+        stop_all()
+        os._exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+
+
 class Container:
     """A host: one container of the image of `spec`, no network, with `sshd` ready for `sshd -i`. `keys` is the
     directory of the client keys of this run (one per Container: it holds the host key too)."""
@@ -316,7 +337,7 @@ class Container:
         the `execve` calls of the whole `sshd` tree to. `delay`: the round trip in seconds that lab/latency.py adds."""
         sshd = f"{shlex.quote(SSHD)} -i -e -f {CONF_DIR}/sshd_config"
         if trace:
-            sshd = f"strace -f -qq -e trace=execve -s 200 -o {shlex.quote(trace)} {sshd}"
+            sshd = f"strace -f -qq -ttt -e trace=execve -s 200 -o {shlex.quote(trace)} {sshd}"
         line = f"{shlex.quote(docker())} exec -i {self.name} {sshd}"
         if delay:
             line = f"{shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'delay_proxy.py'))} {delay} -- {line}"

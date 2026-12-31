@@ -44,7 +44,7 @@ from hostlab import HOSTS, MODES, Container, Spec
 USERS = ("lab", "root")
 CONTROL_HOST = "debian13"
 DEFAULT_PARALLEL = 5
-WORK = Path("/Volumes/Huhn_Mobil2/claude-scratch/ultimate_ssh/t2-task6")
+WORK = hostlab.work_dir()
 CHECKS = ("locale", "prompt", "status", "history", "longline", "fullscreen", "env", "noexec", "exit7")
 BUILTINS = ("true", "false", ":", "pwd", "cd /", "cd", "echo x", "type cd", "printf y", "test -d /")
 
@@ -564,7 +564,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--users", default=",".join(USERS))
     ap.add_argument("--parallel", type=int, default=DEFAULT_PARALLEL)
     ap.add_argument("--no-controls", action="store_true")
+    ap.add_argument("--build-only", action="store_true", help="build the missing images, then stop")
     args = ap.parse_args(argv)
+    hostlab.exit_on_signals()
     names = [n for n in args.hosts.split(",") if n]
     unknown = [n for n in names if n not in HOSTS]
     if unknown:
@@ -572,10 +574,13 @@ def main(argv: list[str]) -> int:
         return 2
     users = tuple(u for u in args.users.split(",") if u)
     WORK.mkdir(parents=True, exist_ok=True)
-    if args.build:
+    if args.build or args.build_only:
         missing = [n for n in names if not hostlab.image_exists(HOSTS[n])]
         if build(missing):
             return 1
+        if args.build_only:
+            print(f"hosts.py: {len(names)} images are there")
+            return 0
     missing = [n for n in names if not hostlab.image_exists(HOSTS[n])]
     if missing:
         print(f"hosts.py: no image for {missing}; run with --build", file=sys.stderr)
