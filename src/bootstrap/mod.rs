@@ -21,6 +21,12 @@ const RC: &str = include_str!("rc.bash");
 /// part (and so its own length) does not change its length when the number is filled in.
 const LENGTH_WIDTH: usize = 8;
 
+/// How long the bash part of a second shell waits for each of the two answers of the tool (the word, the payload).
+const READ_SECONDS: u32 = 6;
+
+/// The variable that tells the rc of a shell that it is a second one (`shsu`). The rc takes it out of the environment.
+const SECOND_MARK: &str = "__shld_sub";
+
 /// The `PATH` of the clean environment of `--ir`.
 const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -44,6 +50,22 @@ impl Id {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The text of 32 characters that stands for the identifier in the bash part that the rc keeps for `shsu`: the
+    /// rc puts the identifier of the request in its place (see `rc.bash`).
+    pub(crate) fn placeholder() -> Id {
+        Id("B".repeat(32))
+    }
+
+    /// 32 characters that are an identifier: lower-case hex digits.
+    pub fn parse(text: &[u8]) -> Option<Id> {
+        let valid = text.len() == 32 && text.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if valid {
+            String::from_utf8(text.to_vec()).ok().map(Id)
+        } else {
+            None
+        }
     }
 }
 
@@ -128,8 +150,20 @@ fn assemble(
         })?),
         None => None,
     };
-    let text = payload_text(modes, tmux.as_deref(), theme, depth, &mark);
+    // The payload holds the bash part of `shsu`, and that holds the length of the payload (as Base64). The digits have a
+    // fixed width, so the length is the same for any number in them: made once with zeros, then with the length.
+    let probe = bash_part(&Id::placeholder(), 0, modes.ir, true)?;
+    let probe = payload_text(modes, tmux.as_deref(), theme, depth, &mark, &probe);
+    let length = probe.len().div_ceil(3) * 4;
+    let part = bash_part(&Id::placeholder(), length, modes.ir, true)?;
+    let text = payload_text(modes, tmux.as_deref(), theme, depth, &mark, &part);
     let payload = base64(text.as_bytes());
+    if payload.len() != length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the length of the payload changed",
+        ));
+    }
     // `p=$(…)` takes the line breaks off the end.
     let decoded_len = text.trim_end_matches('\n').len();
     let command = start_command(modes, &ready, session, payload.len())?;
@@ -150,6 +184,7 @@ fn payload_text(
     theme: &Theme,
     depth: Depth,
     mark: &Id,
+    part: &str,
 ) -> String {
     let flag = |on: bool| if on { "1" } else { "0" };
     let colour = |rgb: Rgb| ansi_c(foreground(depth, rgb).as_deref().unwrap_or(""));
@@ -176,6 +211,9 @@ fn payload_text(
         ("__shld_s_bottom_ascii", bottom_ascii),
         ("__shld_s_arrow", arrow),
         ("__shld_s_arrow_ascii", arrow_ascii),
+        // For `shsu`: the bash part of the second shell, and the text in it that the identifier of a request replaces.
+        ("__shld_part", format!("'{part}'")),
+        ("__shld_ph", Id::placeholder().as_str().to_string()),
     ] {
         // Writing to a `String` cannot fail.
         let _ = writeln!(text, "{name}={value}");
@@ -230,19 +268,49 @@ fn length_field(length: usize) -> Option<String> {
 /// reports what bash decoded, then the last shell starts with the payload as its rc: from bash 4 on as `ENV` of a
 /// shell in POSIX mode (the rc switches back at once), on bash 3 as `--rcfile`. With `ir`, bash 3 is refused before
 /// anything is read: `--rcfile` reads `/etc/bash.bashrc` on some systems, which `ir` must not run.
-pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool) -> io::Result<String> {
+///
+/// `second` is the part of the shell that `shsu` starts under `sudo`. A program on the host can fake `RDY` while the user
+/// types the password, and `sudo` takes a long payload badly there (measured: with `pwfeedback` it counts as wrong
+/// passwords, and the rest reaches the next prompt). So the tool answers `RDY` with a word of 32 characters first, this
+/// part sends it back as `OK:<word>`, and only then does the tool send the payload. Each read has a time limit: a tool
+/// that does not answer leaves the user at the old prompt, not in a shell that waits. The shell is told that it is a second
+/// one by a variable that its rc takes out of the environment at once. The session and the connection come as `$1` and
+/// `$2`, because `sudo` does not pass the environment.
+pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool, second: bool) -> io::Result<String> {
     let length = length_field(length)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the payload is too long"))?;
     let b = ready.as_str();
     let four = r#"[ "${BASH_VERSINFO[0]}" -ge 4 ]"#;
+    if !second {
+        let refuse = if ir {
+            format!(r#"{four} || {{ printf "\001SHD:{b}:NO:bash3\001"; exit 1; }}; "#)
+        } else {
+            String::new()
+        };
+        return Ok(format!(
+            r#"{refuse}s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; p=$(head -c {length} | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; if {four}; then ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; exec bash --rcfile <(printf %s "$p") -i"#
+        ));
+    }
+    let lead = r#"export SSHIELD_SESSION=$1; [ -z "$2" ] || export SSH_CONNECTION=$2; "#;
     let refuse = if ir {
-        format!(r#"{four} || {{ printf "\001SHD:{b}:NO:bash3\001"; exit 1; }}; "#)
+        format!(r#"{four} || {{ printf "shld: --ir needs bash 4 or newer\n" >&2; exit 1; }}; "#)
     } else {
         String::new()
     };
-    Ok(format!(
-        r#"{refuse}s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; p=$(head -c {length} | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; if {four}; then ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; exec bash --rcfile <(printf %s "$p") -i"#
-    ))
+    let give_up = r#"{ stty "$s"; exit 1; }"#;
+    let get = format!(
+        r#"s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; IFS= read -r -t {READ_SECONDS} -n 32 w || {give_up}; printf "\001SHD:{b}:OK:%s\001" "$w"; IFS= read -r -t {READ_SECONDS} -n {length} r || {give_up}; p=$(printf %s "$r" | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; "#
+    );
+    let start = if ir {
+        format!(
+            r#"exec env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" TERM="$TERM" LANG="$LANG" SSH_CONNECTION="$SSH_CONNECTION" SSHIELD_SESSION="$SSHIELD_SESSION" PATH={CLEAN_PATH} {SECOND_MARK}=1 ENV=/dev/fd/3 bash --posix -i 3< <(printf %s "$p")"#
+        )
+    } else {
+        format!(
+            r#"if {four}; then {SECOND_MARK}=1 ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; {SECOND_MARK}=1 exec bash --rcfile <(printf %s "$p") -i"#
+        )
+    };
+    Ok(format!("{lead}{refuse}{get}{start}"))
 }
 
 /// The text of `text` inside `"…"` of `sh`.
@@ -277,7 +345,7 @@ fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::
     } else {
         (String::new(), String::new())
     };
-    let part = in_double_quotes(&bash_part(ready, length, modes.ir)?);
+    let part = in_double_quotes(&bash_part(ready, length, modes.ir, false)?);
     let b = ready.as_str();
     let s = session.as_str();
     let after = if modes.ir || modes.no_history {
@@ -508,19 +576,19 @@ mod tests {
         assert_eq!(length_field(99_999_999).as_deref(), Some("99999999"));
         assert_eq!(length_field(100_000_000), None);
         for ir in [false, true] {
-            let short = bash_part(&ready, 7, ir).unwrap();
-            let long = bash_part(&ready, 99_999_999, ir).unwrap();
+            let short = bash_part(&ready, 7, ir, false).unwrap();
+            let long = bash_part(&ready, 99_999_999, ir, false).unwrap();
             assert_eq!(short.len(), long.len());
             assert!(short.contains("head -c 00000007 |"));
             assert!(long.contains("head -c 99999999 |"));
-            assert!(bash_part(&ready, 100_000_000, ir).is_err());
+            assert!(bash_part(&ready, 100_000_000, ir, false).is_err());
         }
     }
 
     #[test]
     fn the_bash_part_holds_no_single_quote_no_line_break_and_no_history_character() {
         for ir in [false, true] {
-            let part = bash_part(&id(0x44), 1234, ir).unwrap();
+            let part = bash_part(&id(0x44), 1234, ir, false).unwrap();
             assert!(part.is_ascii());
             assert!(!part.contains(['\'', '\n', '!']), "{part}");
             assert_eq!(part.contains("NO:bash3"), ir);
@@ -603,7 +671,7 @@ mod tests {
 
     #[test]
     fn the_bash_part_comes_out_of_double_quotes_of_sh_as_it_went_in() {
-        let part = bash_part(&id(0x55), 4321, true).unwrap();
+        let part = bash_part(&id(0x55), 4321, true, false).unwrap();
         let quoted = in_double_quotes(&part);
         let out = Command::new("sh")
             .arg("-c")
@@ -634,6 +702,101 @@ mod tests {
             let plain = text(&made(&m, Depth::None));
             assert!(plain.starts_with("exec sh -c 'SSHIELD_SESSION="), "{plain}");
             assert!(!plain.contains("PATH="));
+        }
+    }
+
+    #[test]
+    fn an_identifier_is_parsed_from_32_lower_case_hex_digits_only() {
+        let good = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            Id::parse(good.as_bytes()).as_ref().map(Id::as_str),
+            Some(good)
+        );
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcde\n",
+        ] {
+            assert_eq!(Id::parse(bad.as_bytes()), None, "{bad:?}");
+        }
+        assert_eq!(Id::parse(&[0xff; 32]), None);
+    }
+
+    #[test]
+    fn the_part_of_a_second_shell_holds_no_single_quote_no_line_break_and_no_history_character() {
+        for ir in [false, true] {
+            let part = bash_part(&id(0x44), 1234, ir, true).unwrap();
+            assert!(part.is_ascii());
+            assert!(!part.contains(['\'', '\n', '!']), "{part}");
+            // The word first, sent back as `OK`, and only then the payload is read.
+            let at = |needle: &str| {
+                part.find(needle)
+                    .unwrap_or_else(|| panic!("{needle}: {part}"))
+            };
+            assert!(at("RDY") < at("-n 32 w"));
+            assert!(at("-n 32 w") < at(":OK:%s"));
+            assert!(at(":OK:%s") < at("-n 00001234 r"));
+            assert!(at("-n 00001234 r") < at(":ACK:"));
+            assert!(at("stty raw") < at("RDY"));
+            // Every read has a time limit, and a failed read gives the terminal back and ends with status 1.
+            assert_eq!(part.matches("read -r -t 6 -n").count(), 2);
+            assert_eq!(part.matches(r#"|| { stty "$s"; exit 1; }"#).count(), 2);
+            assert!(part.contains("__shld_sub=1"));
+            assert_eq!(part.contains("env -i"), ir);
+            assert!(part.contains("export SSHIELD_SESSION=$1"));
+        }
+    }
+
+    #[test]
+    fn the_part_of_a_second_shell_keeps_its_length_and_the_part_of_the_first_login_has_none_of_it()
+    {
+        let ready = id(0x11);
+        for ir in [false, true] {
+            let short = bash_part(&ready, 7, ir, true).unwrap();
+            let long = bash_part(&ready, 99_999_999, ir, true).unwrap();
+            assert_eq!(short.len(), long.len());
+            assert!(bash_part(&ready, 100_000_000, ir, true).is_err());
+            // Null control: the first login asks for no word, has no time limit and sets no mark of a second shell.
+            let first = bash_part(&ready, 7, ir, false).unwrap();
+            for only_second in [":OK:", "read -r -t", "__shld_sub", "SSHIELD_SESSION=$1"] {
+                assert!(!first.contains(only_second), "{only_second}");
+                assert!(short.contains(only_second), "{only_second}");
+            }
+            assert!(first.contains("head -c 00000007 |"));
+        }
+    }
+
+    #[test]
+    fn the_payload_holds_the_part_for_shsu_with_the_length_of_the_payload_and_the_place_for_the_identifier()
+     {
+        for (m, depth) in [
+            (modes(false, false, None), Depth::TrueColor),
+            (modes(true, false, None), Depth::Ansi256),
+            (modes(false, true, Some("t_1")), Depth::None),
+        ] {
+            let b = made(&m, depth);
+            let decoded = String::from_utf8(decode(&b.payload)).unwrap();
+            let part = decoded
+                .lines()
+                .find_map(|l| l.strip_prefix("__shld_part='"))
+                .and_then(|l| l.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("{decoded}"));
+            let place = Id::placeholder();
+            assert!(decoded.contains(&format!("\n__shld_ph={}\n", place.as_str())));
+            assert_eq!(part.matches(place.as_str()).count(), 3);
+            assert_eq!(
+                part,
+                bash_part(&place, b.payload.len(), m.ir, true).unwrap()
+            );
+            assert!(part.contains(&format!("-n {:08} r", b.payload.len())));
+            // Null control: the length of another payload is another number.
+            assert_ne!(
+                part,
+                bash_part(&place, b.payload.len() + 4, m.ir, true).unwrap()
+            );
         }
     }
 }

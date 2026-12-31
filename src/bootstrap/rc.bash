@@ -2,6 +2,10 @@ set +o posix
 shopt -u inherit_errexit 2>/dev/null
 unset ENV
 exec 3<&-
+# A second shell (`shsu`) is told so by a variable that is gone before anything else runs; only the value 1 counts.
+__shld_2=0
+[[ ${__shld_sub-} == 1 ]] && __shld_2=1
+unset __shld_sub
 [ "$HISTFILE" = ~/.sh_history ] && HISTFILE=~/.bash_history
 # --no-history: bash cuts the history file at once when a start file sets HISTFILESIZE while HISTFILE is set, so HISTFILE
 # is gone before any start file runs (the file it named is read into memory later). --ir: the history of the host is kept
@@ -19,6 +23,42 @@ if [[ $__shld_ir == 1 ]]; then
         shopt -s histappend
     fi
 fi
+# The shell cannot keep a promise of the user. The first shell tells the tool, which ends the session; a second shell
+# (`shsu`) says it in one line and ends with status 1, so that the user is back at the first prompt.
+__shld_no() {
+    if [[ $__shld_2 == 1 ]]; then
+        builtin printf 'shld: --no-history cannot be kept in this shell: %s\n' "$2" >&2
+    else
+        builtin printf '\033]7711;%s;NO:%s\a' "$__shld_m" "$1"
+    fi
+    builtin exit 1
+}
+# `shsu` and `shsu -u NAME`: a shell as root, or as NAME, through `sudo`, with the prompt, the colours and the modes of this
+# one. The tool is told first (REQ, with a new identifier of readiness: not a secret, B2) and last (END, which closes the
+# request when `sudo` is gone, whatever the reason). The text for the shell comes from the tool (src/bootstrap), the
+# identifier is put into it here. `sudo -H` gives root its own HOME, so root writes no line into the history of this user.
+# Without a start file of the host in the way: a function read here, before any of them runs, and the programs by
+# their name through `builtin command`.
+shsu() {
+    local __shld_u= __shld_b __shld_p __shld_k
+    if (($# == 2)) && [[ $1 == -u && -n $2 && $2 != -* ]]; then
+        __shld_u=$2
+    elif (($# != 0)); then
+        builtin printf 'usage: shsu [-u NAME]\n' >&2
+        return 2
+    fi
+    builtin printf -v __shld_b '%04x%04x%04x%04x%04x%04x%04x%04x' $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM
+    __shld_p=${__shld_part//$__shld_ph/$__shld_b}
+    builtin printf '\033]7711;%s;REQ;%s\a' "$__shld_m" "$__shld_b"
+    if [[ -n $__shld_u ]]; then
+        "builtin" command sudo -H -u "$__shld_u" bash -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
+    else
+        "builtin" command sudo -H bash -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
+    fi
+    __shld_k=$?
+    builtin printf '\033]7711;%s;END\a' "$__shld_m"
+    return $__shld_k
+}
 # Prompt, colours and readline are a function that is read before any start file runs, so that no alias of the host
 # reaches it. Each builtin is called with `builtin`, so that a function of the host with its name does not either (the
 # text of `$(...)` is read again when it runs: there `"builtin"` is quoted against an alias). The options and the IFS of
@@ -35,16 +75,14 @@ __shld_main() {
         __shld_hf=${HISTFILE-$__shld_hf}
         builtin unset HISTFILE 2>/dev/null
         if [[ -n ${HISTFILE+set} ]]; then
-            builtin printf '\033]7711;%s;NO:histfile\a' "$__shld_m"
-            builtin exit 1
+            __shld_no histfile 'HISTFILE is read-only'
         fi
         if [[ -n ${PROMPT_COMMAND+set} ]]; then
             __shld_x=$("builtin" declare -p PROMPT_COMMAND 2>/dev/null)
             __shld_x=${__shld_x#declare -}
             __shld_x=${__shld_x%% *}
             if [[ $__shld_x == *r* ]]; then
-                builtin printf '\033]7711;%s;NO:promptcmd\a' "$__shld_m"
-                builtin exit 1
+                __shld_no promptcmd 'PROMPT_COMMAND is read-only'
             fi
             # An array runs entry by entry from bash 5.1 on; before that only the first entry runs, and it is the text
             # that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash) after the text of the host,
@@ -135,9 +173,11 @@ __shld_main() {
     if [[ $__shld_nh == 1 ]]; then
         builtin printf 'shld: shell history is NOT written on this host (--no-history); logins and audit logs still are\n'
     fi
-    builtin printf '\033]7711;%s;UP\a' "$__shld_m"
-    # --tmux comes after UP, as the first command of the session. The shell is back at its prompt when tmux is left.
-    if [[ -n $__shld_tmux ]]; then
+    # A second shell says nothing more to the tool: its first shell is up already.
+    if [[ $__shld_2 == 0 ]]; then builtin printf '\033]7711;%s;UP\a' "$__shld_m"; fi
+    # --tmux comes after UP, as the first command of the session. The shell is back at its prompt when tmux is left. A
+    # second shell does not start it.
+    if [[ -n $__shld_tmux && $__shld_2 == 0 ]]; then
         if [[ -n ${TMUX-} ]]; then
             builtin printf 'shld: already inside tmux: %s is not started\n' "$__shld_tmux"
         elif ! "builtin" type -P tmux >/dev/null 2>&1; then
@@ -148,11 +188,11 @@ __shld_main() {
             "builtin" command tmux new-session -A -s "$__shld_tmux" || builtin printf 'shld: tmux ended with status %s\n' "$?"
         fi
     fi
-    builtin unset __shld_hf __shld_x
-    builtin unset -f __shld_main
+    builtin unset __shld_hf __shld_x __shld_2
+    builtin unset -f __shld_main __shld_no
 }
 # Said when the login shell is another one.
-if [[ -n ${SHELL-} && ${SHELL##*/} != bash ]]; then
+if [[ -n ${SHELL-} && ${SHELL##*/} != bash && $__shld_2 == 0 ]]; then
     __shld_t=${SHELL##*/}
     case $__shld_t in '' | *[!A-Za-z0-9._+-]*) __shld_t='another shell' ;; esac
     printf 'shld: using bash instead of %s\n' "$__shld_t"
@@ -161,7 +201,7 @@ fi
 # What sshd shows a login shell, then the start files of a login shell. One command, so that no alias that a start file
 # makes can change how the rest of it is read.
 if [[ $__shld_ir == 0 ]]; then
-    if [[ ! -e ~/.hushlogin ]]; then
+    if [[ ! -e ~/.hushlogin && $__shld_2 == 0 ]]; then
         for __shld_t in /run/motd.dynamic /etc/motd; do
             if [[ -f $__shld_t && -r $__shld_t ]]; then
                 IFS= read -r -d '' __shld_d < "$__shld_t"

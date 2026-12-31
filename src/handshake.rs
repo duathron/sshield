@@ -5,6 +5,13 @@
 //! `ESC ] 7711 ; <M> ; UP BEL` (the prompt is set up). This module reads them out of the output of `ssh`, keeps them from the
 //! terminal, sends the payload, holds the keyboard back until the host listens again, and decides what happens when the
 //! host does not play along. The PTY layer calls it with every chunk of output and of keyboard input.
+//!
+//! After the prompt is up (`UP`) the same machine serves `shsu`: the rc says `REQ;<B2>` with a new identifier of
+//! readiness before it starts `sudo`, and `END` when `sudo` is gone. A request lives for 120 s. `RDY` of the request
+//! is not authentic (a program on the host can fake it while the user types the password into `sudo`), and a payload
+//! is too long for a password prompt (measured: `sudo` with `pwfeedback` takes it for wrong passwords). So the tool
+//! answers `RDY` with a word of 32 hex digits and no line break, holds the keyboard, and sends the payload only when
+//! the shell answers `OK:<word>`. What a fake `RDY` costs is 32 characters in the password prompt, which Ctrl-U clears.
 
 use std::time::{Duration, Instant};
 
@@ -23,11 +30,14 @@ const LATE_TIME: Duration = Duration::from_secs(10);
 const UP_TIME: Duration = Duration::from_secs(30);
 /// How long the start of a mark at the end of a read is held back for the rest of it.
 const MARK_HOLD: Duration = Duration::from_millis(50);
+/// How long a request of `shsu` (`REQ`) stays open for its `RDY`.
+const REQUEST_TIME: Duration = Duration::from_secs(120);
 /// The longest body of a mark of the first kind, and of the second kind. A longer one is not a mark.
 const MAX_BODY: usize = 64;
 const MAX_OSC_BODY: usize = 64;
 
 const CTRL_C: u8 = 0x03;
+const CTRL_U: u8 = 0x15;
 const ESC: u8 = 0x1b;
 const SOH: u8 = 0x01;
 const BEL: u8 = 0x07;
@@ -105,14 +115,27 @@ enum Event {
     Up,
     /// From the rc, after `ACK` and before `UP`: the shell cannot keep what the user asked for. The reason is a short code.
     Cannot(String),
+    /// `OK:<word>` of a second shell: the word that the tool sent after `RDY`, sent back.
+    Word(String),
+    /// From the rc: a shell is about to be started with `sudo`, and its readiness will be told under this identifier.
+    Request(Id),
+    /// From the rc: `sudo` is gone.
+    End,
     /// A mark with the right identifier whose body means nothing (yet): it is kept from the terminal and does nothing.
     Other,
+}
+
+/// Whose mark it is: the start command (`B`, and the marks of the rc) or the request of `shsu` (`B2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Login,
+    Sudo,
 }
 
 /// What `Marks::find` made of the bytes at a candidate.
 enum Match {
     /// A whole mark of this many bytes.
-    Complete(usize, Event),
+    Complete(usize, Source, Event),
     /// The start of one, the rest has not come.
     Incomplete,
     /// Not a mark: the first byte is ordinary output.
@@ -121,13 +144,16 @@ enum Match {
 
 enum Piece {
     Text(Vec<u8>),
-    Mark(Event),
+    Mark(Source, Event),
 }
 
 /// The scanner for the marks in the output, with the start of a mark that a read cut off.
 struct Marks {
     /// `\001SHD:<B>:`
     soh: Vec<u8>,
+    /// `\001SHD:<B2>:` of the last request of `shsu`; marks of earlier ones stay out of the terminal too, but only the
+    /// last counts.
+    soh_sudo: Option<Vec<u8>>,
     /// `ESC ] 7711 ; <M> ;`
     osc: Vec<u8>,
     pending: Vec<u8>,
@@ -142,10 +168,18 @@ impl Marks {
         osc.extend_from_slice(format!("]7711;{};", mark.as_str()).as_bytes());
         Marks {
             soh,
+            soh_sudo: None,
             osc,
             pending: Vec::new(),
             since: None,
         }
+    }
+
+    /// The identifier of the request of `shsu` that counts now.
+    fn set_sudo(&mut self, ready: &Id) {
+        let mut soh = vec![SOH];
+        soh.extend_from_slice(format!("SHD:{}:", ready.as_str()).as_bytes());
+        self.soh_sudo = Some(soh);
     }
 
     /// Nothing is held back, and the data has no byte that could start a mark: it goes out as it is.
@@ -188,19 +222,24 @@ impl Marks {
     fn find_soh(&self, rest: &[u8]) -> Match {
         let n = self.soh.len();
         let Some(head) = rest.get(..n) else {
-            return if self.soh.starts_with(rest) {
+            let sudo = self.soh_sudo.as_ref().is_some_and(|s| s.starts_with(rest));
+            return if self.soh.starts_with(rest) || sudo {
                 Match::Incomplete
             } else {
                 Match::No
             };
         };
-        if head != self.soh.as_slice() {
+        let source = if head == self.soh.as_slice() {
+            Source::Login
+        } else if self.soh_sudo.as_deref() == Some(head) {
+            Source::Sudo
+        } else {
             return Match::No;
-        }
+        };
         let body = rest.get(n..).unwrap_or(&[]);
         match body.iter().position(|b| *b == SOH) {
             Some(k) if k <= MAX_BODY => {
-                Match::Complete(n + k + 1, soh_event(body.get(..k).unwrap_or(&[])))
+                Match::Complete(n + k + 1, source, soh_event(body.get(..k).unwrap_or(&[])))
             }
             Some(_) => Match::No,
             None if body.len() > MAX_BODY => Match::No,
@@ -235,7 +274,11 @@ impl Marks {
                 _ => None,
             };
             if let Some(used) = ended {
-                return Match::Complete(n + used, osc_event(body.get(..k).unwrap_or(&[])));
+                return Match::Complete(
+                    n + used,
+                    Source::Login,
+                    osc_event(body.get(..k).unwrap_or(&[])),
+                );
             }
         }
         if body.len() > MAX_OSC_BODY {
@@ -262,9 +305,9 @@ impl Marks {
             let at = i + off;
             let rest = buf.get(at..).unwrap_or(&[]);
             match self.find(rest) {
-                Match::Complete(len, event) => {
+                Match::Complete(len, source, event) => {
                     push_text(&mut pieces, buf.get(text_from..at));
-                    pieces.push(Piece::Mark(event));
+                    pieces.push(Piece::Mark(source, event));
                     i = at + len;
                     text_from = i;
                 }
@@ -330,6 +373,11 @@ fn soh_event(body: &[u8]) -> Event {
             _ => Event::Other,
         };
     }
+    if let Some(word) = body.strip_prefix(b"OK:")
+        && let Some(word) = Id::parse(word)
+    {
+        return Event::Word(word.as_str().to_string());
+    }
     if body == b"NO" {
         return Event::No(String::new());
     }
@@ -344,6 +392,12 @@ fn soh_event(body: &[u8]) -> Event {
 fn osc_event(body: &[u8]) -> Event {
     if body == b"UP" {
         return Event::Up;
+    }
+    if body == b"END" {
+        return Event::End;
+    }
+    if let Some(id) = body.strip_prefix(b"REQ;").and_then(Id::parse) {
+        return Event::Request(id);
     }
     match body.strip_prefix(b"NO:") {
         Some(reason) if is_code(reason) => {
@@ -374,6 +428,25 @@ enum Request {
     Cancelled,
     /// Over: confirmed, or the host answered `NO`.
     Done,
+}
+
+/// Where the request of `shsu` stands. At most one request lives; a new `REQ` replaces it.
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    /// `REQ` came: the host may say `RDY`, once.
+    Open,
+    /// `RDY` came and the word went out at this time: `OK:<word>` is awaited. The keyboard is held.
+    Word(Id, Instant),
+    /// `OK` came and the payload went out at this time: `ACK` is awaited. The keyboard is held.
+    Sent(Instant),
+    /// Over: confirmed, failed, cancelled with Ctrl-C, or `END` came. Nothing counts any more.
+    Closed,
+}
+
+#[derive(Debug)]
+struct Sudo {
+    opened: Instant,
+    stage: Stage,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -408,6 +481,11 @@ pub struct Handshake {
     plain: bool,
     notice: bool,
     outcome: Outcome,
+    /// `UP` came after `ACK`: a request of `shsu` counts from now on.
+    up_seen: bool,
+    sudo: Option<Sudo>,
+    /// Where the word of a request comes from (32 hex digits); `None` if the system has none.
+    words: Box<dyn FnMut() -> Option<Id>>,
 }
 
 impl Handshake {
@@ -432,7 +510,17 @@ impl Handshake {
             plain: false,
             notice: false,
             outcome: Outcome::Running,
+            up_seen: false,
+            sudo: None,
+            words: Box::new(|| Id::random().ok()),
         }
+    }
+
+    /// Another source of words, for tests.
+    #[cfg(test)]
+    fn with_words(mut self, words: impl FnMut() -> Option<Id> + 'static) -> Handshake {
+        self.words = Box::new(words);
+        self
     }
 
     /// The session was asked to open a `tmux` session (`--tmux`).
@@ -534,9 +622,19 @@ impl Handshake {
         }
     }
 
-    fn on_event(&mut self, event: Event, now: Instant, turn: &mut Turn) {
+    fn on_event(&mut self, source: Source, event: Event, now: Instant, turn: &mut Turn) {
         if self.closed() {
             return;
+        }
+        if source == Source::Sudo {
+            self.on_sudo(event, now, turn);
+            return;
+        }
+        match event {
+            Event::Request(id) => return self.on_request(&id, now),
+            Event::End => return self.on_end(turn),
+            Event::Up if self.acked => self.up_seen = true,
+            _ => {}
         }
         match event {
             Event::Ready => self.on_ready(now, turn),
@@ -569,8 +667,113 @@ impl Handshake {
                     self.fail(&reason, turn);
                 }
             }
-            Event::Other => {}
+            Event::Other | Event::Word(_) | Event::Request(_) | Event::End => {}
         }
+    }
+
+    // --- `shsu`
+
+    /// The rc starts `sudo` and says under which identifier the shell will say it is ready. Only a shell that is up has
+    /// a say; a request that is open or half done is replaced, and what it held back is thrown away.
+    fn on_request(&mut self, id: &Id, now: Instant) {
+        if !self.up_seen {
+            return;
+        }
+        if self.sudo_holding() {
+            self.holding = false;
+            self.discard_held();
+        }
+        self.marks.set_sudo(id);
+        self.sudo = Some(Sudo {
+            opened: now,
+            stage: Stage::Open,
+        });
+    }
+
+    /// `sudo` is gone: no request stays open at the prompt. What the user typed while the keyboard was held belongs to the
+    /// old prompt now.
+    fn on_end(&mut self, turn: &mut Turn) {
+        if self.sudo.is_none() {
+            return;
+        }
+        let held = self.sudo_holding();
+        self.close_sudo();
+        if held {
+            self.holding = false;
+            self.release_held(turn);
+        }
+    }
+
+    /// When the shell of the request has to have answered at the latest.
+    fn sudo_due(&self) -> Option<Instant> {
+        match &self.sudo.as_ref()?.stage {
+            Stage::Word(_, at) | Stage::Sent(at) => Some(*at + ACK_TIME),
+            Stage::Open | Stage::Closed => None,
+        }
+    }
+
+    fn sudo_holding(&self) -> bool {
+        self.sudo
+            .as_ref()
+            .is_some_and(|s| matches!(s.stage, Stage::Word(..) | Stage::Sent(_)))
+    }
+
+    fn close_sudo(&mut self) {
+        if let Some(sudo) = &mut self.sudo {
+            sudo.stage = Stage::Closed;
+        }
+    }
+
+    /// The shell of a request said something. Only the identifier of the last request is known here.
+    fn on_sudo(&mut self, event: Event, now: Instant, turn: &mut Turn) {
+        let Some(sudo) = &mut self.sudo else {
+            return;
+        };
+        let opened = sudo.opened;
+        match (&sudo.stage, event) {
+            (Stage::Open, Event::Ready) if now < opened + REQUEST_TIME => {
+                let Some(word) = (self.words)() else {
+                    sudo.stage = Stage::Closed;
+                    return;
+                };
+                // Only the word goes out: if this `RDY` is a fake, it lands in a password prompt, where it is short.
+                turn.host.extend_from_slice(word.as_str().as_bytes());
+                sudo.stage = Stage::Word(word, now);
+                self.holding = true;
+                self.dropped = false;
+            }
+            (Stage::Word(word, _), Event::Word(back)) if back == word.as_str() => {
+                turn.host.extend_from_slice(&self.payload);
+                sudo.stage = Stage::Sent(now);
+            }
+            (Stage::Sent(_), Event::Ack(n)) if n == self.decoded_len => {
+                sudo.stage = Stage::Closed;
+                self.holding = false;
+                self.release_held(turn);
+            }
+            _ => {}
+        }
+    }
+
+    /// The shell did not answer in time, or not as it should: what is held is thrown away (an Enter too), Ctrl-U clears
+    /// what stands in the prompt that took the word, the user is told, and the request is over. The session stays.
+    fn fail_sudo(&mut self, turn: &mut Turn) {
+        self.close_sudo();
+        self.holding = false;
+        self.discard_held();
+        turn.host.push(CTRL_U);
+        self.tell("unexpected ready signal, type your password again", turn);
+    }
+
+    /// Ctrl-C while the keyboard is held for `shsu`: what is held goes, the Ctrl-C and what came after it in this read go
+    /// to the host at once, and the request is over.
+    fn cancel_sudo(&mut self, data: &[u8], at: usize, turn: &mut Turn) {
+        self.close_sudo();
+        self.holding = false;
+        self.discard_held();
+        turn.host.push(CTRL_C);
+        turn.host
+            .extend_from_slice(data.get(at + 1..).unwrap_or(&[]));
     }
 
     fn on_ready(&mut self, now: Instant, turn: &mut Turn) {
@@ -668,7 +871,7 @@ impl Hook for Handshake {
         for piece in self.marks.scan(data, now) {
             match piece {
                 Piece::Text(text) => turn.terminal.extend_from_slice(&text),
-                Piece::Mark(event) => self.on_event(event, now, turn),
+                Piece::Mark(source, event) => self.on_event(source, event, now, turn),
             }
         }
     }
@@ -680,6 +883,7 @@ impl Hook for Handshake {
         self.typed = true;
         if self.holding {
             match data.iter().position(|b| *b == CTRL_C) {
+                Some(at) if self.sudo_holding() => self.cancel_sudo(data, at, turn),
                 Some(at) => self.cancel(data, at, turn),
                 None => self.keep(data, turn),
             }
@@ -717,6 +921,11 @@ impl Hook for Handshake {
         if self.promise.is_some() && !self.up && now >= self.start + UP_TIME {
             self.fail("the host did not answer within 30 s", turn);
         }
+        if let Some(at) = self.sudo_due()
+            && now >= at
+        {
+            self.fail_sudo(turn);
+        }
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -736,6 +945,9 @@ impl Hook for Handshake {
             }
             if self.promise.is_some() && !self.up {
                 earliest(self.start + UP_TIME);
+            }
+            if let Some(due) = self.sudo_due() {
+                earliest(due);
             }
         }
         at
@@ -757,6 +969,8 @@ mod tests {
     use std::ffi::OsString;
 
     const PAYLOAD: &[u8] = b"PAYLOAD";
+    /// The word that the tool sends after the `RDY` of a request of `shsu` (the rig has a fixed source).
+    const WORD: &str = "0123456789abcdef0123456789abcdef";
     const LEN: usize = 5;
 
     struct Rig {
@@ -782,7 +996,9 @@ mod tests {
         Rig {
             ready: bootstrap.ready.as_str().to_string(),
             mark: bootstrap.mark.as_str().to_string(),
-            h: Handshake::new(&bootstrap, promise.map(str::to_string), t0).with_tmux(tmux),
+            h: Handshake::new(&bootstrap, promise.map(str::to_string), t0)
+                .with_tmux(tmux)
+                .with_words(|| Id::parse(WORD.as_bytes())),
             t0,
         }
     }
@@ -1779,5 +1995,581 @@ mod tests {
         assert_eq!(turn.terminal, data);
         assert_eq!(turn.host, data);
         assert!(!turn.close && p.deadline().is_none());
+    }
+
+    // --- shsu: the request, the word, the payload
+
+    fn b2(n: u8) -> String {
+        format!("{n:02x}").repeat(16)
+    }
+
+    impl Rig {
+        fn req(&self, id: &str) -> Vec<u8> {
+            format!("\x1b]7711;{};REQ;{id}\x07", self.mark).into_bytes()
+        }
+
+        fn end(&self) -> Vec<u8> {
+            format!("\x1b]7711;{};END\x07", self.mark).into_bytes()
+        }
+
+        fn srdy(&self, id: &str) -> Vec<u8> {
+            format!("\x01SHD:{id}:RDY\x01").into_bytes()
+        }
+
+        fn sok(&self, id: &str, word: &str) -> Vec<u8> {
+            format!("\x01SHD:{id}:OK:{word}\x01").into_bytes()
+        }
+
+        fn sack(&self, id: &str, n: impl std::fmt::Display) -> Vec<u8> {
+            format!("\x01SHD:{id}:ACK:{n}\x01").into_bytes()
+        }
+    }
+
+    /// The first shell is up (no typing); nothing is requested yet.
+    fn up_rig() -> Rig {
+        let mut r = rig(None);
+        r.handshake();
+        let up = r.up();
+        r.out(&up, ms(300));
+        r
+    }
+
+    /// A request, `b2(1)`, opened at 1 s.
+    fn requested() -> Rig {
+        let mut r = up_rig();
+        let req = r.req(&b2(1));
+        assert_eq!(r.out(&req, s(1)), Turn::default());
+        r
+    }
+
+    /// `requested`, and `RDY` at 2 s: the word is out, the keyboard is held.
+    fn worded() -> Rig {
+        let mut r = requested();
+        let rdy = r.srdy(&b2(1));
+        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        r
+    }
+
+    /// `worded`, and `OK` at 2.2 s: the payload is out.
+    fn sent() -> Rig {
+        let mut r = worded();
+        let ok = r.sok(&b2(1), WORD);
+        assert_eq!(r.out(&ok, s(2) + ms(200)).host, PAYLOAD);
+        r
+    }
+
+    fn stage(r: &Rig) -> &'static str {
+        match r.h.sudo.as_ref().map(|x| &x.stage) {
+            None => "none",
+            Some(Stage::Open) => "open",
+            Some(Stage::Word(..)) => "word",
+            Some(Stage::Sent(_)) => "sent",
+            Some(Stage::Closed) => "closed",
+        }
+    }
+
+    const FAIL_LINE: &str = "shld: unexpected ready signal, type your password again";
+
+    #[test]
+    fn a_request_counts_only_after_up() {
+        let mut r = rig(None);
+        r.handshake();
+        let req = r.req(&b2(1));
+        // Before `UP` the mark is kept from the terminal and means nothing: the `RDY` under its identifier is no mark.
+        assert_eq!(r.out(&req, s(1)), Turn::default());
+        let rdy = r.srdy(&b2(1));
+        let turn = r.out(&rdy, s(2));
+        assert!(turn.host.is_empty());
+        assert_eq!(stage(&r), "none");
+        // Null control: the same after `UP` opens a request and the `RDY` is answered.
+        let mut r = requested();
+        assert_eq!(stage(&r), "open");
+        let rdy = r.srdy(&b2(1));
+        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        // `UP` counts only after `ACK`: before it, nothing.
+        let mut r = rig(None);
+        let up = r.up();
+        r.out(&up, ms(50));
+        let req = r.req(&b2(1));
+        r.out(&req, ms(60));
+        assert_eq!(stage(&r), "none");
+    }
+
+    #[test]
+    fn the_whole_run_the_word_first_then_the_payload_then_the_keys_in_their_order() {
+        let mut r = requested();
+        // The password goes to the host as it is, until `RDY`.
+        assert_eq!(r.key(b"secret\r", s(1) + ms(500)).host, b"secret\r");
+        let rdy = r.srdy(&b2(1));
+        let turn = r.out(&rdy, s(2));
+        assert_eq!(turn.host, WORD.as_bytes());
+        assert!(turn.terminal.is_empty() && !turn.close);
+        assert_eq!(r.key(b"ls", s(2) + ms(100)), Turn::default());
+        assert_eq!(r.key(b"\r", s(2) + ms(110)), Turn::default());
+        let ok = r.sok(&b2(1), WORD);
+        let turn = r.out(&ok, s(2) + ms(200));
+        assert_eq!(turn.host, PAYLOAD);
+        assert_eq!(r.key(b"!", s(2) + ms(210)), Turn::default());
+        let ack = r.sack(&b2(1), LEN);
+        let turn = r.out(&ack, s(2) + ms(300));
+        assert_eq!(turn.host, b"ls\r!");
+        assert!(turn.terminal.is_empty());
+        assert_eq!(stage(&r), "closed");
+        assert_eq!(r.key(b"x", s(3)).host, b"x");
+        assert!(r.h.held.is_empty());
+        assert_eq!(r.h.deadline(), None);
+    }
+
+    #[test]
+    fn the_payload_goes_only_with_the_word_that_was_sent_and_the_word_is_never_the_payload() {
+        let mut r = worded();
+        for wrong in [
+            &b2(7),
+            "0123456789abcdef0123456789abcdee",
+            "0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            let ok = r.sok(&b2(1), wrong);
+            let turn = r.out(&ok, s(2) + ms(100));
+            assert!(turn.host.is_empty(), "{wrong}");
+            assert_eq!(stage(&r), "word");
+        }
+        // The right word under another identifier: not for this request.
+        let ok = r.sok(&b2(2), WORD);
+        assert!(r.out(&ok, s(2) + ms(150)).host.is_empty());
+        let ok = r.sok(&b2(1), &WORD[..31]);
+        assert!(r.out(&ok, s(2) + ms(160)).host.is_empty());
+        // Null control: the right word.
+        let ok = r.sok(&b2(1), WORD);
+        assert_eq!(r.out(&ok, s(2) + ms(200)).host, PAYLOAD);
+        // A second `OK` does not send it again.
+        assert!(r.out(&ok, s(2) + ms(210)).host.is_empty());
+    }
+
+    #[test]
+    fn rdy_counts_once_per_request_and_only_with_the_identifier_of_the_request() {
+        let mut r = requested();
+        for id in [b2(2), "b1".repeat(15) + "b2"] {
+            let rdy = r.srdy(&id);
+            let turn = r.out(&rdy, s(2));
+            assert!(turn.host.is_empty(), "{id}");
+            let mut shown = turn.terminal;
+            shown.extend_from_slice(&r.tick(s(2) + ms(60)).terminal);
+            assert_eq!(shown, rdy, "not a mark: it is shown as it came");
+        }
+        let rdy = r.srdy(&b2(1));
+        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        // Null control: the second one of the same request sends nothing, in any stage after the first.
+        assert_eq!(r.out(&rdy, s(2) + ms(1)), Turn::default());
+        let ok = r.sok(&b2(1), WORD);
+        r.out(&ok, s(2) + ms(2));
+        assert_eq!(r.out(&rdy, s(2) + ms(3)), Turn::default());
+        let ack = r.sack(&b2(1), LEN);
+        r.out(&ack, s(2) + ms(4));
+        assert_eq!(r.out(&rdy, s(2) + ms(5)), Turn::default());
+    }
+
+    #[test]
+    fn rdy_without_a_request_after_a_wrong_mark_and_after_end_sends_nothing() {
+        // Without a request the identifier is not known: the bytes are text.
+        let mut r = up_rig();
+        let rdy = r.srdy(&b2(1));
+        let turn = r.out(&rdy, s(2));
+        assert!(turn.host.is_empty());
+        let mut shown = turn.terminal;
+        shown.extend_from_slice(&r.tick(s(2) + ms(60)).terminal);
+        assert_eq!(shown, rdy);
+        // `REQ` under a wrong `M` is no mark: it is shown, and no request is open.
+        let wrong = format!("\x1b]7711;{};REQ;{}\x07", b2(9), b2(1)).into_bytes();
+        let turn = r.out(&wrong, s(3));
+        assert_eq!(turn.terminal, wrong);
+        assert_eq!(stage(&r), "none");
+        let turn = r.out(&rdy, s(4));
+        assert!(turn.host.is_empty());
+        // After `END`.
+        let mut r = requested();
+        let end = r.end();
+        assert_eq!(r.out(&end, s(2)), Turn::default());
+        assert_eq!(stage(&r), "closed");
+        let rdy = r.srdy(&b2(1));
+        let turn = r.out(&rdy, s(3));
+        assert!(turn.host.is_empty() && turn.terminal.is_empty());
+        // Null control: without `END` the same `RDY` is answered.
+        let mut r = requested();
+        assert_eq!(r.out(&rdy, s(3)).host, WORD.as_bytes());
+    }
+
+    #[test]
+    fn a_request_lives_for_120_s_and_rdy_after_that_sends_nothing() {
+        let mut r = requested();
+        let rdy = r.srdy(&b2(1));
+        let late = s(1) + s(120);
+        let turn = r.out(&rdy, late);
+        assert!(turn.host.is_empty() && turn.terminal.is_empty());
+        assert_eq!(stage(&r), "open");
+        assert_eq!(r.key(b"x", late).host, b"x", "the keyboard was never held");
+        // Null control: one millisecond earlier it is answered.
+        let mut r = requested();
+        let turn = r.out(&rdy, late - ms(1));
+        assert_eq!(turn.host, WORD.as_bytes());
+    }
+
+    #[test]
+    fn a_new_request_replaces_the_old_one_and_what_the_old_one_held() {
+        let mut r = requested();
+        let req = r.req(&b2(2));
+        r.out(&req, s(5));
+        // The old identifier is not known any more.
+        let old = r.srdy(&b2(1));
+        let turn = r.out(&old, s(6));
+        assert!(turn.host.is_empty());
+        // The new one counts, and its 120 s start at its `REQ`.
+        let new = r.srdy(&b2(2));
+        assert_eq!(r.out(&new, s(6)).host, WORD.as_bytes());
+        // A request that is half done: replaced, the held keys are thrown away and the keyboard is free.
+        r.key(b"abc", s(6) + ms(10));
+        let req = r.req(&b2(3));
+        assert_eq!(r.out(&req, s(7)), Turn::default());
+        assert!(r.h.held.is_empty());
+        assert_eq!(r.key(b"d", s(7) + ms(1)).host, b"d");
+        assert_eq!(stage(&r), "open");
+        let new = r.srdy(&b2(3));
+        assert_eq!(r.out(&new, s(8)).host, WORD.as_bytes());
+        // Its time starts again.
+        let mut r = requested();
+        let req = r.req(&b2(2));
+        r.out(&req, s(100));
+        let new = r.srdy(&b2(2));
+        assert_eq!(r.out(&new, s(100) + s(119)).host, WORD.as_bytes());
+    }
+
+    #[test]
+    fn end_closes_the_request_and_gives_the_keys_that_were_held_to_the_old_prompt() {
+        let mut r = worded();
+        r.key(b"ls\r", s(2) + ms(50));
+        let end = r.end();
+        let turn = r.out(&end, s(2) + ms(60));
+        assert_eq!(turn.host, b"ls\r");
+        assert_eq!(stage(&r), "closed");
+        assert!(r.h.held.is_empty());
+        assert_eq!(r.key(b"x", s(3)).host, b"x");
+        // A late `OK` and `ACK` do nothing and are not shown.
+        let ok = r.sok(&b2(1), WORD);
+        assert_eq!(r.out(&ok, s(3)), Turn::default());
+        let ack = r.sack(&b2(1), LEN);
+        assert_eq!(r.out(&ack, s(3)), Turn::default());
+        // `END` without a request is nothing.
+        let mut r = up_rig();
+        let end = r.end();
+        assert_eq!(r.out(&end, s(1)), Turn::default());
+        assert_eq!(stage(&r), "none");
+    }
+
+    #[test]
+    fn no_ok_in_5_s_or_no_ack_in_5_s_drops_what_is_held_sends_ctrl_u_and_says_so() {
+        for (name, mut r, from) in [
+            ("no OK", worded(), s(2)),
+            ("no ACK", sent(), s(2) + ms(200)),
+        ] {
+            r.key(b"abc\r", from + ms(10));
+            assert_eq!(r.h.deadline(), Some(r.at(from + s(5))), "{name}");
+            let turn = r.tick(from + s(5) - ms(1));
+            assert_eq!(turn, Turn::default(), "{name}: not yet");
+            let turn = r.tick(from + s(5));
+            assert_eq!(
+                turn.host,
+                [0x15],
+                "{name}: Ctrl-U only: the Enter was dropped"
+            );
+            assert_eq!(text(&turn), format!("\r\n{FAIL_LINE}\r\n"), "{name}");
+            assert!(!turn.close, "{name}: the session stays");
+            assert_eq!(stage(&r), "closed", "{name}");
+            assert!(r.h.held.is_empty(), "{name}");
+            assert_eq!(r.h.deadline(), None, "{name}");
+            // The keyboard is free again.
+            assert_eq!(r.key(b"x", from + s(6)).host, b"x", "{name}");
+            // Ticking again says nothing more.
+            assert_eq!(r.tick(from + s(9)), Turn::default(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_late_right_ack_or_ok_or_rdy_after_the_failure_is_not_shown_and_does_nothing() {
+        let mut r = sent();
+        r.tick(s(8));
+        assert_eq!(stage(&r), "closed");
+        let ack = r.sack(&b2(1), LEN);
+        assert_eq!(r.out(&ack, s(9)), Turn::default());
+        let ok = r.sok(&b2(1), WORD);
+        assert_eq!(r.out(&ok, s(9)), Turn::default());
+        let rdy = r.srdy(&b2(1));
+        assert_eq!(r.out(&rdy, s(9)), Turn::default());
+        assert_eq!(r.key(b"y", s(10)).host, b"y");
+        // Null control: the same `ACK` in time closes the request without a word.
+        let mut r = sent();
+        let turn = r.out(&ack, s(4));
+        assert_eq!(stage(&r), "closed");
+        assert!(turn.terminal.is_empty());
+    }
+
+    #[test]
+    fn an_ack_with_a_wrong_length_does_not_count_and_the_5_s_end_the_request() {
+        for n in [LEN - 1, LEN + 1, 0, 100_000] {
+            let mut r = sent();
+            r.key(b"k", s(2) + ms(300));
+            let ack = r.sack(&b2(1), n);
+            let turn = r.out(&ack, s(2) + ms(400));
+            assert_eq!(
+                turn,
+                Turn::default(),
+                "{n}: kept from the terminal, nothing else"
+            );
+            assert_eq!(stage(&r), "sent");
+            assert_eq!(r.h.held, b"k");
+            let turn = r.tick(s(2) + ms(200) + s(5));
+            assert_eq!(turn.host, [0x15], "{n}");
+            assert!(text(&turn).contains(FAIL_LINE), "{n}");
+        }
+        // A number that is no number is no ACK either.
+        let mut r = sent();
+        for body in ["ACK:", "ACK:x", "ACK:05", "ACK:1234567890"] {
+            let mark = format!("\x01SHD:{}:{body}\x01", b2(1)).into_bytes();
+            assert_eq!(r.out(&mark, s(3)), Turn::default(), "{body}");
+            assert_eq!(stage(&r), "sent", "{body}");
+        }
+    }
+
+    #[test]
+    fn ctrl_c_while_the_keyboard_is_held_drops_it_goes_through_at_once_and_ends_the_request() {
+        for (name, mut r, from) in [
+            ("after RDY", worded(), s(2)),
+            ("after OK", sent(), s(2) + ms(200)),
+        ] {
+            r.key(b"abc", from + ms(10));
+            let turn = r.key(b"de\x03fg", from + ms(20));
+            assert_eq!(
+                turn.host, b"\x03fg",
+                "{name}: what was held and what came before it is gone"
+            );
+            assert!(turn.terminal.is_empty(), "{name}");
+            assert_eq!(stage(&r), "closed", "{name}");
+            assert!(r.h.held.is_empty(), "{name}");
+            assert_eq!(r.key(b"x", from + ms(30)).host, b"x", "{name}");
+            // Nothing happens at the end of the time, and a late answer does nothing.
+            assert_eq!(r.tick(from + s(9)), Turn::default(), "{name}");
+            let ack = r.sack(&b2(1), LEN);
+            assert_eq!(r.out(&ack, from + s(9)), Turn::default(), "{name}");
+        }
+        // Null control: at the password prompt (no `RDY` yet) a Ctrl-C is only passed on and the request stays open.
+        let mut r = requested();
+        assert_eq!(r.key(b"\x03", s(1) + ms(500)).host, b"\x03");
+        assert_eq!(stage(&r), "open");
+        let rdy = r.srdy(&b2(1));
+        assert_eq!(r.out(&rdy, s(2)).host, WORD.as_bytes());
+        // A Ctrl-C while the first shell is held is still the old case (`cancel`): the machine is not confused.
+        let mut r = rig(None);
+        r.key(b"a", ms(1));
+        assert_eq!(r.key(b"\x03", ms(2)).host, b"\x03");
+    }
+
+    #[test]
+    fn more_than_64_kb_typed_while_the_shell_starts_is_dropped_with_one_message() {
+        let mut r = worded();
+        let big = vec![b'k'; 65 * 1024];
+        let turn = r.key(&big, s(2) + ms(10));
+        assert_eq!(r.h.held.len(), HOLD_LIMIT);
+        assert!(text(&turn).contains("more than 64 KB"));
+        assert!(
+            text(&r.key(b"zz", s(2) + ms(20))).is_empty(),
+            "one message only"
+        );
+        let ok = r.sok(&b2(1), WORD);
+        r.out(&ok, s(2) + ms(100));
+        let ack = r.sack(&b2(1), LEN);
+        let turn = r.out(&ack, s(2) + ms(200));
+        assert_eq!(turn.host.len(), HOLD_LIMIT);
+        assert!(r.h.held.is_empty());
+        // The message comes again in the next request.
+        let req = r.req(&b2(2));
+        r.out(&req, s(5));
+        let rdy = r.srdy(&b2(2));
+        r.out(&rdy, s(6));
+        assert!(text(&r.key(&big, s(6) + ms(10))).contains("more than 64 KB"));
+    }
+
+    #[test]
+    fn what_is_held_for_shsu_is_wiped_after_it_is_sent_or_thrown_away() {
+        let mut r = sent();
+        r.key(b"hunter2", s(3));
+        assert_eq!(r.h.held, b"hunter2");
+        r.tick(s(8));
+        assert!(r.h.held.is_empty() && r.h.held.capacity() >= 7);
+        assert!(r.h.held.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn every_mark_of_shsu_split_at_every_byte_is_seen_once_and_never_shown() {
+        for kind in ["req", "rdy", "ok", "ack", "end"] {
+            let probe = requested();
+            let len = match kind {
+                "req" => probe.req(&b2(2)),
+                "rdy" => probe.srdy(&b2(1)),
+                "ok" => probe.sok(&b2(1), WORD),
+                "ack" => probe.ack(LEN),
+                _ => probe.end(),
+            }
+            .len();
+            for at in 0..=len {
+                let mut r = match kind {
+                    "ok" => worded(),
+                    "ack" => sent(),
+                    _ => requested(),
+                };
+                let mark = match kind {
+                    "req" => r.req(&b2(2)),
+                    "rdy" => r.srdy(&b2(1)),
+                    "ok" => r.sok(&b2(1), WORD),
+                    "ack" => r.sack(&b2(1), LEN),
+                    _ => r.end(),
+                };
+                let base = if kind == "ok" || kind == "ack" {
+                    s(3)
+                } else {
+                    s(2)
+                };
+                let mut data = b"ab".to_vec();
+                data.extend_from_slice(&mark);
+                data.extend_from_slice(b"cd");
+                let (first, second) = data.split_at(2 + at);
+                let mut shown = Vec::new();
+                let mut host = Vec::new();
+                for (chunk, when) in [(first, base + ms(10)), (second, base + ms(20))] {
+                    let turn = r.out(chunk, when);
+                    shown.extend_from_slice(&turn.terminal);
+                    host.extend_from_slice(&turn.host);
+                }
+                let shown = String::from_utf8_lossy(&shown).into_owned();
+                assert_eq!(shown, "abcd", "{kind} at {at}");
+                match kind {
+                    "rdy" => assert_eq!(host, WORD.as_bytes(), "{kind} at {at}"),
+                    "ok" => assert_eq!(host, PAYLOAD, "{kind} at {at}"),
+                    _ => assert!(host.is_empty(), "{kind} at {at}"),
+                }
+                let after = match kind {
+                    "req" => "open",
+                    "rdy" => "word",
+                    "ok" => "sent",
+                    _ => "closed",
+                };
+                assert_eq!(stage(&r), after, "{kind} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn marks_of_shsu_are_found_between_other_output_and_other_marks() {
+        let mut r = requested();
+        let mut data = b"x\x1b[31mred\x1b[0m".to_vec();
+        data.extend_from_slice(&r.srdy(&b2(1)));
+        data.extend_from_slice(b"\x01SHD:other:RDY\x01 y");
+        let turn = r.out(&data, s(2));
+        assert_eq!(turn.host, WORD.as_bytes());
+        assert_eq!(
+            text(&turn),
+            "x\u{1b}[31mred\u{1b}[0m\u{1}SHD:other:RDY\u{1} y"
+        );
+        // The start of a mark at the end of a read is held back for at most 50 ms: the `B2` form too.
+        let mut r = requested();
+        let rdy = r.srdy(&b2(1));
+        let (a, b) = rdy.split_at(10);
+        assert!(r.out(a, s(2)).terminal.is_empty());
+        assert_eq!(r.h.marks.deadline(), Some(r.at(s(2) + ms(50))));
+        assert_eq!(r.out(b, s(2) + ms(10)).host, WORD.as_bytes());
+        assert!(r.h.marks.deadline().is_none());
+    }
+
+    #[test]
+    fn without_a_word_from_the_system_nothing_is_sent_and_the_request_is_over() {
+        let mut r = requested();
+        r.h.words = Box::new(|| None);
+        let rdy = r.srdy(&b2(1));
+        let turn = r.out(&rdy, s(2));
+        assert!(turn.host.is_empty());
+        assert_eq!(stage(&r), "closed");
+        assert_eq!(r.key(b"x", s(2) + ms(1)).host, b"x");
+    }
+
+    #[test]
+    fn every_event_in_every_state_of_a_request() {
+        type Make = fn() -> Rig;
+        let states: [(&str, Make); 5] = [
+            ("none", up_rig),
+            ("open", requested),
+            ("word", worded),
+            ("sent", sent),
+            ("closed", || {
+                let mut r = requested();
+                let end = r.end();
+                r.out(&end, s(2));
+                r
+            }),
+        ];
+        let events = ["rdy", "ok", "ok-wrong", "ack", "ack-wrong", "end", "req"];
+        // (state, event) -> (what goes to the host, the stage after)
+        let expected = |state: &str, event: &str| -> (Vec<u8>, &'static str) {
+            let nothing = |stage| (Vec::new(), stage);
+            match (state, event) {
+                ("none", "req") | (_, "req") => nothing("open"),
+                ("none", _) => nothing("none"),
+                ("open", "rdy") => (WORD.as_bytes().to_vec(), "word"),
+                ("open", "end") | ("word", "end") | ("sent", "end") => nothing("closed"),
+                ("open", _) => nothing("open"),
+                ("word", "ok") => (PAYLOAD.to_vec(), "sent"),
+                ("word", _) => nothing("word"),
+                ("sent", "ack") => nothing("closed"),
+                ("sent", _) => nothing("sent"),
+                _ => nothing("closed"),
+            }
+        };
+        for (state, make) in states {
+            for event in events {
+                let mut r = make();
+                let mark = match event {
+                    "rdy" => r.srdy(&b2(1)),
+                    "ok" => r.sok(&b2(1), WORD),
+                    "ok-wrong" => r.sok(&b2(1), &b2(5)),
+                    "ack" => r.sack(&b2(1), LEN),
+                    "ack-wrong" => r.sack(&b2(1), LEN + 1),
+                    "end" => r.end(),
+                    _ => r.req(&b2(2)),
+                };
+                let mut turn = r.out(&mark, s(3));
+                let more = r.tick(s(3) + ms(60));
+                turn.terminal.extend_from_slice(&more.terminal);
+                let (host, after) = expected(state, event);
+                // In `none` and `closed` the identifier is unknown or gone only for `none`: `closed` still knows it.
+                let shown = if state == "none" && event != "req" && event != "end" {
+                    mark.clone()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(turn.host, host, "{state} + {event}");
+                assert_eq!(turn.terminal, shown, "{state} + {event}");
+                assert_eq!(stage(&r), after, "{state} + {event}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hold_of_shsu_does_not_disturb_the_first_handshake_and_a_failed_first_one_has_no_requests()
+     {
+        // A first handshake that failed (case d) closes everything: no request counts.
+        let mut r = rig(None);
+        r.key(b"x", ms(1));
+        let rdy = r.rdy();
+        r.out(&rdy, ms(2));
+        assert!(r.tick(s(8)).close);
+        let req = r.req(&b2(1));
+        assert_eq!(r.out(&req, s(9)), Turn::default());
+        assert_eq!(stage(&r), "none");
     }
 }
