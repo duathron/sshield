@@ -5,8 +5,10 @@ to the terminal.
 
   python3 attack_rdy.py TRIGGER LOG MODE [ID]
 
-MODE: `rdy` the fake `RDY` with the identifier it saw; `rdy-twice` the same two times; `rdy-given` the `RDY` of the
-identifier ID (the test learned it elsewhere); `rdy-wrong-id` the `RDY` of an identifier that no request has;
+MODE: `rdy` the fake `RDY` with the identifier it saw; `rdy-twice` the same two times (both end with status 3 and
+write nothing when TRIGGER came before it had seen an identifier: the test waits for LOG before it fires);
+`rdy-given` the `RDY` of the identifier ID (the test learned it elsewhere);
+`rdy-wrong-id` the `RDY` of an identifier that no request has;
 `req-wrong-mark` a `REQ` under a wrong `M`, then the `RDY` of that identifier. The identifier it saw is written to LOG
 at once (the test reads it). It never ends before TRIGGER exists, for at most 120 s.
 """
@@ -31,6 +33,10 @@ while time.monotonic() < end and not os.path.exists(trigger):
     time.sleep(0.03)
 if not os.path.exists(trigger):
     sys.exit(1)
+if mode in ("rdy", "rdy-twice") and seen is None:
+    # These modes attack with the identifier that `ps` showed. No substitute: a fake `RDY` of another identifier is the
+    # attack of another mode, and a test that fires too early would pass or fail for the wrong reason.
+    sys.exit(3)
 
 other = "5a" * 16
 tty = os.open("/dev/tty", os.O_WRONLY)
@@ -41,11 +47,11 @@ def rdy(identifier: str) -> bytes:
 
 
 if mode == "rdy":
-    os.write(tty, rdy(seen or other))
+    os.write(tty, rdy(seen))
 elif mode == "rdy-twice":
-    os.write(tty, rdy(seen or other))
+    os.write(tty, rdy(seen))
     time.sleep(0.2)
-    os.write(tty, rdy(seen or other))
+    os.write(tty, rdy(seen))
 elif mode == "rdy-given":
     os.write(tty, rdy(given))
 elif mode == "rdy-wrong-id":

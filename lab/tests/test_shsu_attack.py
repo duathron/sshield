@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,11 @@ from pty_host import clean
 from test_shsu import FAIL_LINE, HERE, LAB, PASSWORD, Run, lab_only, session, words_in
 
 # --- the attack (S2): a fake `RDY` while the user types the password ---------------------------------------------
+
+# How long the attacker may take to see the identifier in `ps` once the prompt for the password is there. It polls
+# every 30 ms, so the limit only has to cover a `ps` that is slow on a loaded runner. A test that does not see it in
+# time fails with a message of its own and does not fire.
+SEEN_LIMIT = 10.0
 
 
 @dataclass
@@ -27,6 +33,15 @@ class Attack:
 
     def identifier(self) -> str:
         return self.log.read_text() if self.log.exists() else ""
+
+    def wait_for_identifier(self, limit: float = SEEN_LIMIT) -> str:
+        """Wait until the attacker has read the identifier from `ps` (it writes it to the log at once); fire only then.
+        The modes that attack with the seen identifier do nothing without it."""
+        end = time.monotonic() + limit
+        while not (seen := self.identifier()) and time.monotonic() < end:
+            time.sleep(0.05)
+        assert seen, f"the attacker did not see the identifier of the request in `ps` within {limit:g} s"
+        return seen
 
 
 def start_attack(r: Run, mode: str, name: str = "a", given: str = "") -> Attack:
@@ -63,6 +78,7 @@ def test_a_fake_rdy_at_the_password_prompt_costs_nothing_and_the_first_right_pas
         if when == "in the middle of the password":
             r.type(PASSWORD[:6])
             r.idle(0.3)
+        attack.wait_for_identifier()
         attack.fire()
         r.idle(0.5)
         if when == "with an Enter before ACK":
@@ -91,6 +107,7 @@ def test_a_fake_rdy_and_a_sudo_that_ends_by_its_time_limit_leave_the_held_passwo
         attack = start_attack(r, "rdy")
         r.type("shsu\r")
         assert r.wait(b"password for", 15)
+        attack.wait_for_identifier()
         attack.fire()
         r.idle(0.5)
         r.type(PASSWORD + "\r")
@@ -122,6 +139,7 @@ def test_a_second_rdy_a_wrong_identifier_and_a_request_under_a_wrong_mark_send_n
         if mode == "rdy-twice":
             r.type("shsu\r")
             assert r.wait(b"password for", 15)
+            attack.wait_for_identifier()
             attack.fire()
             assert r.wait(FAIL_LINE.encode(), 15)
             r.type(PASSWORD + "\r")
