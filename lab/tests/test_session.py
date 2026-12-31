@@ -612,7 +612,7 @@ def test_null_control_the_scan_finds_a_file_that_does_hold_the_text(tmp_path):
 
 
 def test_messages_are_english_start_with_shld_and_go_to_stderr(tmp_path):
-    env = {"PATH": _path_with_stub(tmp_path)}
+    env = {"PATH": _path_with_stub(tmp_path), "STUB_DIR": str(tmp_path)}  # the stand-in writes its calls there
     refused = subprocess.run(  # noqa: S603
         [shld(), "--case", "x", "lab"],
         stdin=subprocess.DEVNULL,
