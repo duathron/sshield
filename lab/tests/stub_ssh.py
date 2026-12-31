@@ -12,6 +12,7 @@ Modes:
   stop       print UP, stop itself (SIGSTOP) when it reads `s`, print `CONT rows cols` when it is continued, end on `q`
   echo       print UP, write every byte it reads as hex to typed.hex, end on `q`, end by SIGUSR1 on `k`
   flood      print UP, write lines without end, write `got-ctrl-c` and end when it reads 0x03
+  late       print UP, print a line after 1 s, end with status 0 after STUB_ARG more seconds (never reads its input)
   deaf       print UP, never read the input, end after STUB_ARG seconds (default 30)
   burst      write STUB_ARG bytes (see `burst_data`), end at once
 
@@ -203,6 +204,12 @@ def main() -> int:
         report(directory)
     if mode == "flood":
         return flood(directory)
+    if mode == "late":
+        write_all(1, b"UP")
+        time.sleep(1)
+        write_all(1, b"late output\n")
+        time.sleep(float(arg or 2))
+        return 0
     if mode == "deaf":  # never reads its input: the PTY fills up
         write_all(1, b"UP")
         time.sleep(float(arg or 30))

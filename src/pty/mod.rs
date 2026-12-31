@@ -127,6 +127,7 @@ pub fn run(
         master_open: true,
         events_open: true,
         stdin_open: true,
+        terminal_gone: false,
         out_q: Queue::new(),
         in_q: Queue::new(),
         escape: Escape::new(escape),
@@ -576,6 +577,10 @@ struct State<'a> {
     master_open: bool,
     events_open: bool,
     stdin_open: bool,
+    /// A write to the terminal failed for good: its output is not read, so that the host is held up as it is with plain
+    /// `ssh` (and the tool does not spin). It is read again, and thrown away, once the tool is ending (see
+    /// `reading_output`).
+    terminal_gone: bool,
     out_q: Queue,
     in_q: Queue,
     escape: Escape,
@@ -618,6 +623,13 @@ impl State<'_> {
         self.ended.is_some() && ((!self.master_open && self.out_q.is_empty()) || self.abandon)
     }
 
+    /// Whether the output of `ssh` is read. Not while the terminal is gone and the session goes on. Once `ssh` has
+    /// ended, or a signal asks the tool to end, it is read to the end: `ssh` cannot finish exiting (macOS) while
+    /// output for its terminal sits unread, and the end of the PTY is what tells that it has.
+    fn reading_output(&self) -> bool {
+        !self.terminal_gone || self.ended.is_some() || self.killed != 0
+    }
+
     fn pollfds(&self) -> [libc::pollfd; 5] {
         let none = libc::pollfd {
             fd: -1,
@@ -639,7 +651,7 @@ impl State<'_> {
         let writing = !self.out_q.is_empty();
         set(I_OUT, self.out.fd, if writing { libc::POLLOUT } else { 0 });
         let mut master = 0;
-        if self.master_open && self.out_q.len() < OUT_LIMIT {
+        if self.master_open && self.reading_output() && self.out_q.len() < OUT_LIMIT {
             master |= libc::POLLIN;
         }
         if self.master_open && self.ended.is_none() && !self.in_q.is_empty() {
@@ -862,7 +874,11 @@ impl State<'_> {
         match sys::write(self.out.fd, self.out_q.front().get(..piece).unwrap_or(&[])) {
             Ok(n) => self.out_q.consume(n),
             Err(e) if is_retry(&e) => {}
-            Err(_) => self.out_q.clear(), // the terminal is gone: the rest of the output has nowhere to go
+            Err(_) => {
+                // The terminal is gone: the rest of the output has nowhere to go, and no more of it is read.
+                self.out_q.clear();
+                self.terminal_gone = true;
+            }
         }
     }
 
