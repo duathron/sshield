@@ -40,18 +40,11 @@ impl RuntimeDir {
     fn create_in(base: &Path, ssh: Option<&Path>) -> io::Result<RuntimeDir> {
         let uid = sys::geteuid();
         remove_leftovers(base, uid, ssh);
-        let mut random = File::open("/dev/urandom")?;
-        let mut tries = 0;
-        let path = loop {
-            let mut bytes = [0u8; 4];
-            random.read_exact(&mut bytes)?;
-            let path = base.join(format!("sshield-{uid}-{:08x}", u32::from_ne_bytes(bytes)));
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => break path,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
-                Err(e) => return Err(e),
-            }
-        };
+        let mut bytes = [0u8; 4];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        // A name that is taken (one chance in 2^32) is an error like any other: the start fails and the user starts again.
+        let path = base.join(format!("sshield-{uid}-{:08x}", u32::from_ne_bytes(bytes)));
+        DirBuilder::new().mode(0o700).create(&path)?;
         match lock_new_directory(&path) {
             Ok((dir, lock)) => Ok(RuntimeDir {
                 socket: path.join("s"),
@@ -113,17 +106,13 @@ fn is_temporary_socket_name(name: &str) -> bool {
         .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// Delete the directory and the files the tool makes in it (the two names, and a temporary socket of `ssh`). Anything
-/// else inside means that all of it stays.
-fn remove(path: &Path, dir: &File) {
-    let Ok(entries) = fs::read_dir(path) else {
-        return;
-    };
+/// The one decision about what belongs to the tool in its directory: the two names it makes, and temporary sockets of
+/// `ssh` (those are returned, the two names are not). `None` when the directory cannot be read or holds anything else:
+/// then all of it stays.
+fn own_contents(path: &Path) -> Option<Vec<CString>> {
     let mut temporary = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return;
-        };
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
         let name = entry.file_name();
         if [LOCK, SOCKET]
             .iter()
@@ -136,9 +125,17 @@ fn remove(path: &Path, dir: &File) {
             (Some(text), Ok(name)) if is_socket && is_temporary_socket_name(text) => {
                 temporary.push(name);
             }
-            _ => return,
+            _ => return None,
         }
     }
+    Some(temporary)
+}
+
+/// Delete the directory and the files the tool makes in it (see `own_contents`).
+fn remove(path: &Path, dir: &File) {
+    let Some(temporary) = own_contents(path) else {
+        return;
+    };
     // The lock last: what cannot be removed now is still recognised as a leftover by a later start.
     for name in temporary
         .iter()
@@ -170,17 +167,16 @@ fn remove_leftovers(base: &Path, uid: u32, ssh: Option<&Path>) {
     }
 }
 
+/// Only a directory that is older than `LEFTOVER_AGE` can be a leftover.
+fn is_old_enough(age: Duration) -> bool {
+    age > LEFTOVER_AGE
+}
+
 fn remove_leftover(path: &Path, uid: u32, ssh: Option<&Path>) -> io::Result<()> {
-    let found = fs::symlink_metadata(path)?;
-    if !found.is_dir() || found.uid() != uid {
-        return Ok(());
-    }
+    // Refuses a link and anything that is not a directory; the owner is read from the open directory, not from the name.
     let dir = open_directory(path)?;
     let opened = dir.metadata()?;
-    let old = opened
-        .modified()?
-        .elapsed()
-        .is_ok_and(|age| age > LEFTOVER_AGE);
+    let old = opened.modified()?.elapsed().is_ok_and(is_old_enough);
     if opened.uid() != uid || !old {
         return Ok(());
     }
@@ -190,13 +186,7 @@ fn remove_leftover(path: &Path, uid: u32, ssh: Option<&Path>) -> io::Result<()> 
     }
     let socket = path.join("s");
     let is_socket = fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket());
-    let only_known = fs::read_dir(path)?.all(|e| {
-        e.is_ok_and(|e| {
-            let name = e.file_name();
-            name == "lock" || name == "s" || name.to_str().is_some_and(is_temporary_socket_name)
-        })
-    });
-    if let (true, true, Some(ssh)) = (is_socket, only_known, ssh) {
+    if let (true, Some(_), Some(ssh)) = (is_socket, own_contents(path), ssh) {
         ssh::control(ssh, &socket, "exit", EXIT_LIMIT, ssh::Wait::ToTheEnd);
     }
     remove(path, &dir);
@@ -370,6 +360,80 @@ mod tests {
         }
         assert!(no_lock.exists());
         assert!(link.symlink_metadata().is_ok());
+    }
+
+    /// A program that stands in for `ssh` and writes its arguments to a file of the base directory.
+    fn recording_ssh(base: &Base) -> (PathBuf, PathBuf) {
+        let log = base.0.join("ssh-calls");
+        let program = base.0.join("ssh");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+        (program, log)
+    }
+
+    #[test]
+    fn the_connection_of_a_leftover_is_ended_only_when_everything_in_it_is_the_tools_own() {
+        let base = Base::new();
+        let (program, log) = recording_ssh(&base);
+        // Ended: the socket and a temporary socket of a killed ssh.
+        let plain = base.leftover(&name("00000021"));
+        let with_temporary = base.leftover(&name("00000022"));
+        drop(UnixListener::bind(with_temporary.join("s.aZ09aZ09aZ09aZ09")).unwrap());
+        age(&with_temporary, 700);
+        // Not ended: an unknown file, `s` that is no socket, no `s`.
+        let unknown = base.leftover(&name("00000023"));
+        File::create(unknown.join("notes")).unwrap();
+        age(&unknown, 700);
+        let no_socket = base.dir(&name("00000024"));
+        File::create(no_socket.join("lock")).unwrap();
+        File::create(no_socket.join("s")).unwrap();
+        age(&no_socket, 700);
+        let none = base.dir(&name("00000025"));
+        File::create(none.join("lock")).unwrap();
+        age(&none, 700);
+        let _made = RuntimeDir::create_in(&base.0, Some(&program)).unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        let sockets: Vec<String> = calls
+            .lines()
+            .map(|l| l.split(' ').nth(3).unwrap().to_string())
+            .collect();
+        let mut wanted = vec![
+            plain.join("s").display().to_string(),
+            with_temporary.join("s").display().to_string(),
+        ];
+        wanted.sort();
+        let mut got = sockets.clone();
+        got.sort();
+        assert_eq!(got, wanted, "{calls}");
+        assert!(calls.lines().all(|l| l.contains("-O exit")), "{calls}");
+        assert!(!plain.exists() && !with_temporary.exists());
+        assert!(unknown.join("notes").exists());
+    }
+
+    #[test]
+    fn a_leftover_is_old_enough_only_after_ten_minutes() {
+        assert!(!is_old_enough(Duration::ZERO));
+        assert!(!is_old_enough(LEFTOVER_AGE - Duration::from_nanos(1)));
+        assert!(!is_old_enough(LEFTOVER_AGE));
+        assert!(is_old_enough(LEFTOVER_AGE + Duration::from_nanos(1)));
+        assert_eq!(LEFTOVER_AGE, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn a_directory_is_opened_but_a_link_and_a_file_are_refused() {
+        let base = Base::new();
+        let dir = base.dir("d");
+        assert!(open_directory(&dir).is_ok());
+        let link = base.0.join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(open_directory(&link).is_err(), "a link to a directory");
+        let file = base.0.join("file");
+        File::create(&file).unwrap();
+        assert!(open_directory(&file).is_err(), "a file");
     }
 
     #[test]
