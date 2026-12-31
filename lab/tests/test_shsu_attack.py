@@ -168,7 +168,7 @@ def test_after_the_end_of_sudo_no_request_is_left_and_a_late_rdy_sends_nothing(t
                 r.password("wrong")
         elif how == "ctrl-c":
             assert r.wait(b"password for", 15)
-            r.type(b"\x03")
+            r.interrupt_sudo()
         elif how == "not allowed":
             r.password()
         assert r.prompt(30)

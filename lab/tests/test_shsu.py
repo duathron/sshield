@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from helpers import below, process_table
 from pty_host import clean
 from test_handshake_lab import PROMPT, WAIT_REAL
 from test_rc import open_up
@@ -133,6 +134,25 @@ class Run:
     def password(self, text: str = PASSWORD) -> None:
         assert self.wait(b"password for", 15), self.s.received[self.s.mark :]
         self.type(text + "\r")
+
+    def interrupt_sudo(self, timeout: float = 10.0) -> None:
+        """Ctrl-C for the `sudo` that has asked for the password. `sudo` writes its prompt as soon as it runs, and the
+        shell gives it the terminal a moment later: a Ctrl-C in between goes to the shell and is lost (seen in the lab
+        container under load, 3 of 35 runs: `sudo` was the foreground job 15 s later, and a second Ctrl-C ended it, so
+        the tool was not at fault). A user cannot be that quick; the test waits until `sudo` has the terminal."""
+        end = time.monotonic() + timeout
+        while not self._sudo_is_foreground():
+            assert time.monotonic() < end, f"sudo did not get the terminal within {timeout:g} s"
+            time.sleep(0.02)
+        self.type(b"\x03")
+
+    def _sudo_is_foreground(self) -> bool:
+        table = process_table()
+        for pid in below(self.s.pid):
+            _ppid, stat, command = table.get(pid, (0, "", ""))
+            if "+" in stat and any(os.path.basename(word) == "sudo" for word in command.split()[:2]):
+                return True
+        return False
 
     def into(self, line: str = "shsu", password: str | None = PASSWORD) -> None:
         """Start the shell and arrive at its prompt (`password=None`: none is asked for)."""
@@ -325,12 +345,22 @@ def test_ctrl_c_at_the_password_prompt_ends_shsu_and_the_session_goes_on(tmp_pat
     with session(tmp_path) as r:
         r.type("shsu\r")
         assert r.wait(b"password for", 15)
-        r.type(b"\x03")
-        assert r.prompt(15)
+        r.interrupt_sudo()
+        assert r.prompt(15), clean(r.s.received[r.s.mark :])
         assert r.say("echo alive").count("alive") >= 1
         # Null control: the next `shsu` works as before.
         r.into()
         r.out_of()
+
+
+def test_null_control_interrupt_sudo_does_not_send_the_key_while_no_sudo_has_the_terminal(tmp_path: Path):
+    with session(tmp_path) as r:
+        before = len(r.seen())
+        with pytest.raises(AssertionError, match="did not get the terminal"):
+            r.interrupt_sudo(timeout=0.5)
+        r.idle(0.3)
+        assert b"^C" not in r.seen()[before:]
+        assert r.say("echo alive").count("alive") >= 1
 
 
 def test_sudo_missing_gives_a_message_and_status_127_without_ending_anything(tmp_path: Path):
