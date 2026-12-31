@@ -9,7 +9,8 @@
 `write` records the tree hash it is given (`full.sh` takes it before the first step) and, per step, the exit code and
 the SHA-256 of its log. Nothing else goes into the file: no user name, host name or path. `check` exits 1 unless the
 file matches the current tree, holds exactly the steps of `STEPS` once each in order, every log digest is 64 lowercase
-hex digits and every step exited 0. `tree` prints the tree hash, `steps` the step names, one per line.
+hex digits and every step exited 0 (the step list of an earlier run, `LEGACY_STEPS`, stays valid for `check`, not for
+`check-changed`). `tree` prints the tree hash, `steps` the step names, one per line.
 `check-changed` (used by scripts/check.sh) checks each result file that differs from the merge base with REF;
 a result already on the base branch never blocks a later change. Python 3.12+, standard library only.
 """
@@ -26,7 +27,24 @@ from pathlib import Path
 
 RESULTS = "lab/results"
 # The one place for the step names of `full.sh`: `check` accepts exactly this list, in this order, each once.
-STEPS = ("mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix")
+STEPS = (
+    "mac-build",  # cargo build --locked
+    "mac-run",  # run.py --target ssh
+    "mac-matrix",
+    "mac-shld-run",  # run.py --target shld
+    "mac-shld-repeat",  # J2: run.py --target shld --repeat 50
+    "mac-screens",  # screens.py --target shld
+    "linux-build",  # the image
+    "linux-shld-build",  # the Linux binary of shld (lab/build-linux.sh)
+    "linux-run",
+    "linux-matrix",
+    "linux-shld-run",
+    "linux-shld-repeat",
+    "linux-screens",
+)
+# Lists of earlier runs. A result file of one of them stays valid for `check PART`; a result file that a change adds or
+# edits (`check-changed`) must hold the current list.
+LEGACY_STEPS = (("mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix"),)
 PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -51,8 +69,9 @@ def _bad(msg: str) -> int:
     return 1
 
 
-def check(repo: Path, part: str, results_dir: Path | None = None) -> int:
-    """0 if the result file of `part` matches the tree and every step is green, else 1."""
+def check(repo: Path, part: str, results_dir: Path | None = None, legacy: bool = True) -> int:
+    """0 if the result file of `part` matches the tree and every step is green, else 1. `legacy`: the step list of an
+    earlier run is accepted too."""
     f = (results_dir or repo / RESULTS) / f"{part}.json"
     try:
         data = json.loads(f.read_text(encoding="utf-8"))
@@ -64,7 +83,7 @@ def check(repo: Path, part: str, results_dir: Path | None = None) -> int:
     if not isinstance(rows, list) or not rows:
         return _bad(f"{part}: no rows")
     names = [r.get("step") if isinstance(r, dict) else None for r in rows]
-    if names != list(STEPS):
+    if names != list(STEPS) and not (legacy and names in [list(old) for old in LEGACY_STEPS]):
         return _bad(f"{part}: steps are {names}, want exactly {list(STEPS)} once each, in this order")
     if any(not isinstance(r.get("log_sha256"), str) or not HEX64.fullmatch(r["log_sha256"]) for r in rows):
         return _bad(f"{part}: a log digest is not 64 lowercase hex digits")
@@ -97,7 +116,7 @@ def check_changed(repo: Path, ref: str) -> int:
         if not PART.match(part):
             code = max(code, _bad(f"{path}: not a valid part name"))
             continue
-        code = max(code, check(repo, part))
+        code = max(code, check(repo, part, legacy=False))
     return code
 
 

@@ -2,10 +2,13 @@
 # Full local lab run, the last step of a part before the merge.
 #
 #   sh lab/full.sh PART              run everything and write lab/results/PART.json
-#   sh lab/full.sh --preflight PART  only the checks before the start (clean tree, free space, CPU wait)
+#   sh lab/full.sh --preflight PART  only the checks before the start (clean tree, tmux/vim/less, free space, CPU wait)
 #
-# Order: macOS first (run.py, matrix.py with --server loopback), then the container (docker build, run.py and
-# matrix.py with --server inetd, --network none, source mounted read-only). Never both at the same time.
+# Order: macOS first (cargo build, then run.py with --target ssh and --target shld, J2 with 50 runs, matrix.py and
+# screens.py with --server loopback), then the container (docker build, the Linux binary by lab/build-linux.sh, the
+# same runs with --server inetd, --network none, source mounted read-only). Never both at the same time. The names of
+# the steps and their order are in lab/result.py (STEPS). The screens step on the Mac needs tmux, vim and less: the
+# preflight refuses without them and names the tool.
 # Refuses to start with uncommitted changes (modified, staged or untracked files; ignored files do not count)
 # and with less than 50 GiB free. It takes the tree hash before the first step; if the tree is not clean and the
 # same after the last step, it writes no result and exits 1. If the CPU wait script exists it runs first; it is looked up at
@@ -46,6 +49,13 @@ py=${SHIELD_PYTHON:-python3}
 if [ -n "$(git -c core.fsmonitor=false status --porcelain)" ]; then
     die "uncommitted changes (modified, staged or untracked files); commit or ignore them first"
 fi
+
+# The macOS binary is target/debug/shld, built by the first step; a SHLD_BIN of the caller must not point elsewhere.
+unset SHLD_BIN
+
+for tool in tmux vim less; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed (the screen comparison on this machine needs tmux, vim and less)"
+done
 
 mkdir -p "$logdir"
 if [ -n "${SHIELD_FREE_GIB:-}" ]; then
@@ -109,14 +119,23 @@ $name
 }
 
 docker_run() {
-    docker run --rm --network none -v "$repo":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab "$@"
+    docker run --rm --network none -v "$repo":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 \
+        -e SHLD_BIN=/work/target/linux/shld sshield-lab "$@"
 }
 
+run_step mac-build cargo build --locked
 run_step mac-run "$py" lab/run.py --server loopback --target ssh
 run_step mac-matrix "$py" lab/matrix.py --server loopback
+run_step mac-shld-run "$py" lab/run.py --server loopback --target shld
+run_step mac-shld-repeat "$py" lab/run.py --server loopback --target shld --repeat 50
+run_step mac-screens "$py" lab/screens.py --server loopback --target shld
 run_step linux-build docker build -t sshield-lab -f lab/Dockerfile lab
+run_step linux-shld-build sh lab/build-linux.sh
 run_step linux-run docker_run python3 lab/run.py --server inetd --target ssh
 run_step linux-matrix docker_run python3 lab/matrix.py --server inetd
+run_step linux-shld-run docker_run python3 lab/run.py --server inetd --target shld
+run_step linux-shld-repeat docker_run python3 lab/run.py --server inetd --target shld --repeat 50
+run_step linux-screens docker_run python3 lab/screens.py --server inetd --target shld
 
 # The steps ran for minutes: a commit, `git add` or edit in that time means the result would describe a tree that no
 # step tested.
