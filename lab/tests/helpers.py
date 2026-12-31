@@ -49,7 +49,9 @@ def session_words(argv: list[str]) -> list[str]:
     assert argv[0] == "-S" and argv[1].startswith("/tmp/sshield-") and argv[1].endswith("/s"), argv  # noqa: S108
     own = ["ControlMaster=no", "ProxyCommand=false", "ClearAllForwardings=yes", "PermitLocalCommand=no"]
     assert argv[2:10] == [word for option in own for word in ("-o", option)], argv
-    return argv[10:]
+    words = argv[10:]
+    # The start command of the tool comes last, after the host.
+    return words[:-1] if words and words[-1].startswith("exec sh -c '") else words
 
 
 _SOCKET = re.compile(r"(/tmp/sshield-[0-9]+-[0-9a-f]{8})/s")

@@ -47,6 +47,7 @@ impl Id {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
     /// Incident response: a clean environment, no start files of the host, the history of the host kept whole.
     pub ir: bool,
@@ -67,6 +68,33 @@ pub struct Bootstrap {
     pub ready: Id,
     /// `M`: only in the payload. Marks the lines of the shell that the tool may trust.
     pub mark: Id,
+}
+
+impl Modes {
+    /// The options of the user that have no fallback: `--ir` and `--no-history`, as the user typed them.
+    pub fn promise(&self) -> Option<String> {
+        match (self.ir, self.no_history) {
+            (true, true) => Some("--ir and --no-history".to_string()),
+            (true, false) => Some("--ir".to_string()),
+            (false, true) => Some("--no-history".to_string()),
+            (false, false) => None,
+        }
+    }
+
+    /// All own options that are set, as the user typed them, joined by `and`; empty for none.
+    pub fn names(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        if self.ir {
+            names.push("--ir");
+        }
+        if self.no_history {
+            names.push("--no-history");
+        }
+        if self.tmux.is_some() {
+            names.push("--tmux");
+        }
+        names.join(" and ")
+    }
 }
 
 /// The name of a `tmux` session: `[A-Za-z0-9_-]+`, nothing else (it goes into the payload as it is).
@@ -131,20 +159,20 @@ fn payload_text(
     let off = if depth == Depth::None { "" } else { "\x1b[0m" };
     let mut text = String::new();
     for (name, value) in [
-        ("__m", mark.as_str().to_string()),
-        ("__ir", flag(modes.ir).to_string()),
-        ("__nh", flag(modes.no_history).to_string()),
-        ("__tmux", tmux.unwrap_or("").to_string()),
-        ("__c_user", colour(theme.user)),
-        ("__c_host", colour(theme.host)),
-        ("__c_path", colour(theme.path)),
-        ("__c_frame", colour(theme.frame)),
-        ("__c_alarm", colour(theme.alarm)),
-        ("__c_off", ansi_c(off)),
-        ("__s_top", top),
-        ("__s_top_ascii", top_ascii),
-        ("__s_bottom", bottom),
-        ("__s_bottom_ascii", bottom_ascii),
+        ("__shld_m", mark.as_str().to_string()),
+        ("__shld_ir", flag(modes.ir).to_string()),
+        ("__shld_nh", flag(modes.no_history).to_string()),
+        ("__shld_tmux", tmux.unwrap_or("").to_string()),
+        ("__shld_c_user", colour(theme.user)),
+        ("__shld_c_host", colour(theme.host)),
+        ("__shld_c_path", colour(theme.path)),
+        ("__shld_c_frame", colour(theme.frame)),
+        ("__shld_c_alarm", colour(theme.alarm)),
+        ("__shld_c_off", ansi_c(off)),
+        ("__shld_s_top", top),
+        ("__shld_s_top_ascii", top_ascii),
+        ("__shld_s_bottom", bottom),
+        ("__shld_s_bottom_ascii", bottom_ascii),
     ] {
         // Writing to a `String` cannot fail.
         let _ = writeln!(text, "{name}={value}");
@@ -240,10 +268,11 @@ fn clean_environment(session: &Id) -> String {
 /// the user runs; with `ir` or `no_history` nothing runs, because their promise cannot be kept without this bash.
 /// `SSHIELD_SESSION` is exported to every shell that this command starts.
 fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::Result<String> {
-    let pre = if modes.ir {
-        clean_environment(session)
+    let (pre, path) = if modes.ir {
+        // The clean `PATH` comes first, so that `env` itself is not taken from the `PATH` of the host user.
+        (clean_environment(session), format!("PATH={CLEAN_PATH}; "))
     } else {
-        String::new()
+        (String::new(), String::new())
     };
     let part = in_double_quotes(&bash_part(ready, length, modes.ir)?);
     let b = ready.as_str();
@@ -254,7 +283,7 @@ fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::
         r#"exec "${SHELL:-/bin/sh}" -l"#
     };
     Ok(format!(
-        r#"exec sh -c 'SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
+        r#"exec sh -c '{path}SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
     ))
 }
 
@@ -370,12 +399,12 @@ mod tests {
         }
         let ok = made(&modes(false, false, Some("work-1")), Depth::None);
         let decoded = String::from_utf8(decode(&ok.payload)).unwrap();
-        assert!(decoded.contains("\n__tmux=work-1\n"));
+        assert!(decoded.contains("\n__shld_tmux=work-1\n"));
         let none = made(&modes(false, false, None), Depth::None);
         assert!(
             String::from_utf8(decode(&none.payload))
                 .unwrap()
-                .contains("\n__tmux=\n")
+                .contains("\n__shld_tmux=\n")
         );
     }
 
@@ -412,7 +441,7 @@ mod tests {
             assert!(decoded.is_ascii());
             let decoded = String::from_utf8(decoded).unwrap();
             assert!(decoded.ends_with(RC));
-            assert!(decoded.starts_with(&format!("__m={}\n", b.mark.as_str())));
+            assert!(decoded.starts_with(&format!("__shld_m={}\n", b.mark.as_str())));
             assert!(RC.ends_with('\n') && !RC.ends_with("\n\n"));
             // What `$(…)` gives: the line break at the end is gone.
             assert_eq!(b.decoded_len, decoded.len() - 1);
@@ -427,35 +456,35 @@ mod tests {
         ))
         .unwrap();
         let head: Vec<&str> = all.lines().take(14).collect();
-        assert_eq!(head[1], "__ir=1");
-        assert_eq!(head[2], "__nh=0");
-        assert_eq!(head[3], "__tmux=");
+        assert_eq!(head[1], "__shld_ir=1");
+        assert_eq!(head[2], "__shld_nh=0");
+        assert_eq!(head[3], "__shld_tmux=");
         // Mauve as 24 bit: ESC [ 3 8 ; 2 ; 203 ; 166 ; 247 m
         assert_eq!(
             head[4],
-            r"__c_user=$'\033\13338\0732\073203\073166\073247m'"
+            r"__shld_c_user=$'\033\13338\0732\073203\073166\073247m'"
         );
-        assert_eq!(head[9], r"__c_off=$'\033\1330m'");
-        assert_eq!(head[10], r"__s_top=$'\342\225\255\342\224\200'");
-        assert_eq!(head[11], r"__s_top_ascii=$'\053\055'");
+        assert_eq!(head[9], r"__shld_c_off=$'\033\1330m'");
+        assert_eq!(head[10], r"__shld_s_top=$'\342\225\255\342\224\200'");
+        assert_eq!(head[11], r"__shld_s_top_ascii=$'\053\055'");
         assert_eq!(
             head[12],
-            r"__s_bottom=$'\342\225\260\342\224\200\342\235\257'"
+            r"__shld_s_bottom=$'\342\225\260\342\224\200\342\235\257'"
         );
-        assert_eq!(head[13], r"__s_bottom_ascii=$'\053\055\076'");
+        assert_eq!(head[13], r"__shld_s_bottom_ascii=$'\053\055\076'");
         let nh = String::from_utf8(decode(
             &made(&modes(false, true, None), Depth::None).payload,
         ))
         .unwrap();
-        assert!(nh.contains("\n__ir=0\n__nh=1\n"));
+        assert!(nh.contains("\n__shld_ir=0\n__shld_nh=1\n"));
         // No colours at all: the values are empty and so is the reset.
         for name in [
-            "__c_user",
-            "__c_host",
-            "__c_path",
-            "__c_frame",
-            "__c_alarm",
-            "__c_off",
+            "__shld_c_user",
+            "__shld_c_host",
+            "__shld_c_path",
+            "__shld_c_frame",
+            "__shld_c_alarm",
+            "__shld_c_off",
         ] {
             assert!(nh.contains(&format!("\n{name}=$''\n")), "{name}");
         }
@@ -591,35 +620,18 @@ mod tests {
         assert_eq!(in_double_quotes("plain ${x}"), "plain \\${x}");
     }
 
-    /// Writes the commands and payloads of four modes to `target/bootstrap-dump/`, where the lab tests with real shells
-    /// (`lab/tests/test_bootstrap_command.py`) read them; the container of the lab cannot run `cargo`.
     #[test]
-    fn the_lab_gets_a_command_and_a_payload_for_each_mode() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bootstrap-dump");
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, m, depth) in [
-            ("plain", modes(false, false, None), Depth::TrueColor),
-            ("ir", modes(true, false, None), Depth::Ansi256),
-            ("no-history", modes(false, true, None), Depth::None),
-            (
-                "tmux",
-                modes(false, false, Some("work-1")),
-                Depth::TrueColor,
-            ),
-        ] {
-            let b = build(&m, &CATPPUCCIN, depth).unwrap();
-            std::fs::write(dir.join(format!("{name}.command")), b.command.into_vec()).unwrap();
-            std::fs::write(dir.join(format!("{name}.payload")), &b.payload).unwrap();
-            let part = bash_part(&b.ready, b.payload.len(), m.ir).unwrap();
-            std::fs::write(dir.join(format!("{name}.part")), part).unwrap();
-            let meta = format!(
-                "{}\n{}\n{}\n",
-                b.ready.as_str(),
-                b.mark.as_str(),
-                b.decoded_len
-            );
-            // Last: a reader that finds this file finds the other two complete.
-            std::fs::write(dir.join(format!("{name}.meta")), meta).unwrap();
+    fn with_ir_the_clean_path_is_the_very_first_statement_so_env_is_not_taken_from_the_host_path() {
+        let ir = text(&made(&modes(true, false, None), Depth::None));
+        assert!(
+            ir.starts_with("exec sh -c 'PATH=/usr/sbin:/usr/bin:/sbin:/bin; SSHIELD_SESSION="),
+            "{ir}"
+        );
+        // Null control: without `ir` the `PATH` of the host user stays what it is.
+        for m in [modes(false, false, None), modes(false, true, Some("t"))] {
+            let plain = text(&made(&m, Depth::None));
+            assert!(plain.starts_with("exec sh -c 'SSHIELD_SESSION="), "{plain}");
+            assert!(!plain.contains("PATH="));
         }
     }
 }

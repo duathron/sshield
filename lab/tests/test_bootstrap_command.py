@@ -1,9 +1,11 @@
 """The start command and the payload of the session, run by real shells in a PTY. The stand-in for the host is only the
 login shell (`<shell> -c <command>`, as `sshd` starts it); no `sshd` is needed.
 
-The command, the payload and the identifiers come from `cargo test`, which writes them to `target/bootstrap-dump/`
-(the container of the lab has no `cargo`, it reads the same directory from the mounted tree). A dump that is older than
-the sources is refused, so a test never runs against a stale command.
+The command and the payload come from the product: `shld` runs against the stand-in for `ssh` (stub_ssh.py), which
+writes
+down the command it was given and plays the host for the payload (it answers `RDY`, reads what the tool sends, records
+it). Nothing is written by `cargo test`, so the tests run where `cargo` is not there (the container, the test jobs of
+CI).
 
 Null controls: each negative result has a run that is the same but for the one thing under test and shows the
 opposite (a mark that does run, a start that does read a file, a command that does change the terminal).
@@ -16,17 +18,21 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import cases
 import pytest
+from stub_ssh import write_all  # noqa: F401  (the stand-in is run as a program; this keeps its path importable)
 
-ROOT = Path(__file__).resolve().parents[2]
-DUMP = ROOT / "target" / "bootstrap-dump"
+HERE = Path(__file__).resolve().parent
+STUB = HERE / "stub_ssh.py"
 IN_CONTAINER = Path("/.dockerenv").exists()
 CLEAN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 LOGIN_SHELLS = ["sh", "dash", "bash", "zsh", "csh", "tcsh", "ksh", "fish"]
@@ -59,22 +65,67 @@ class Case:
         return f"\x1b]7711;{self.mark};UP\x07".encode()
 
 
-def load(name: str) -> Case:
-    meta = DUMP / f"{name}.meta"
-    if not meta.exists():
-        pytest.fail(f"{meta} is missing: run `cargo test` first (it writes the command and the payload)")
-    newest = max(p.stat().st_mtime for p in (ROOT / "src").rglob("*") if p.is_file())
-    if meta.stat().st_mtime < newest:
-        pytest.fail(f"{meta} is older than the sources: run `cargo test` again")
-    ready, mark, length = meta.read_text().split()
+# What each name of a case asks of the tool.
+OPTIONS = {"plain": [], "ir": ["--ir"], "no-history": ["--no-history"], "tmux": ["--tmux", "work-1"]}
+CAPTURES: dict[str, Case] = {}
+WORK: list[Path] = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _capture_directory(tmp_path_factory: pytest.TempPathFactory) -> None:
+    WORK[:] = [tmp_path_factory.mktemp("boot")]
+    CAPTURES.clear()
+
+
+def capture(name: str) -> Case:
+    """Run the product with the stand-in for `ssh`; the command and the payload are what the stand-in saw."""
+    directory = WORK[0] / name
+    directory.mkdir()
+    bin_dir = directory / "bin"
+    bin_dir.mkdir()
+    ssh = bin_dir / "ssh"
+    ssh.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n')
+    ssh.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}/usr/bin:/bin",
+        "STUB_MODE": "exit",
+        "STUB_ARG": "0",
+        "STUB_DIR": str(directory),
+        "HOME": str(directory),
+        "TMPDIR": str(directory),
+        "TERM": "xterm",
+        "COLORTERM": "truecolor",
+    }
+    argv = [str(cases.shld_binary()), "-F", str(directory / "config"), *OPTIONS[name], "lab"]
+    with Host(argv[:1] + argv[1:], env, directory) as host:
+        host.finish(timeout=30)
+        assert host.status == 0, host.output()
+    return read_capture(directory)
+
+
+def read_capture(directory: Path) -> Case:
+    command = (directory / "session-command").read_text()
+    payload = (directory / "session-payload").read_bytes()
+    text = base64.b64decode(payload).decode("ascii")
+    ready = re.search(r"SHD:([0-9a-f]{32}):RDY", command)
+    mark = re.search(r"^__shld_m=([0-9a-f]{32})$", text, re.MULTILINE)
+    quoted = re.search(r'bash -c "(.*)"; fi; fi; fi;', command)
+    assert ready and mark and quoted, command
     return Case(
-        command=(DUMP / f"{name}.command").read_text(),
-        payload=(DUMP / f"{name}.payload").read_bytes(),
-        part=(DUMP / f"{name}.part").read_text(),
-        ready=ready,
-        mark=mark,
-        decoded_len=int(length),
+        command=command,
+        payload=payload,
+        # What `sh` makes of the double quotes: the part as bash gets it.
+        part=re.sub(r'\\([\\"$`])', r"\1", quoted.group(1)),
+        ready=ready.group(1),
+        mark=mark.group(1),
+        decoded_len=len(text.rstrip("\n")),
     )
+
+
+def load(name: str) -> Case:
+    if name not in CAPTURES:
+        CAPTURES[name] = capture(name)
+    return CAPTURES[name]
 
 
 class Host:
@@ -260,10 +311,10 @@ def test_the_command_and_the_payload_start_bash_from_each_login_shell(shell: str
         assert start(host, case) == case.decoded_len
         assert value(host, "${BASH_VERSION%%.*}").isdigit()
         assert value(host, "$SSHIELD_SESSION") == case.session
-        # The shell is the bash of the payload, with the rc: `__m` is set and not exported.
-        assert value(host, "${#__m}") == "32"
-        assert value(host, "${__m:0:4}") == case.mark[:4]
-        assert "__m=" not in ask(host, "env")
+        # The shell is the bash of the payload, with the rc: `__shld_m` is set and not exported.
+        assert value(host, "${#__shld_m}") == "32"
+        assert value(host, "${__shld_m:0:4}") == case.mark[:4]
+        assert "__shld_m=" not in ask(host, "env")
         assert value(host, "$HISTFILE") == f"{tmp_path / 'home'}/.bash_history"
         assert value(host, "${ENV-unset}") == "unset"
         # The terminal is as it was before the command ran.
@@ -295,8 +346,8 @@ def test_the_other_modes_start_too_and_export_the_session_name(name: str, tmp_pa
     with Host([sh, "-c", case.command], host_env(tmp_path, sh), tmp_path) as host:
         assert start(host, case) == case.decoded_len
         assert value(host, "$SSHIELD_SESSION") == case.session
-        assert value(host, "${__nh}") == ("1" if name == "no-history" else "0")
-        assert value(host, "${__tmux}") == ("work-1" if name == "tmux" else "")
+        assert value(host, "${__shld_nh}") == ("1" if name == "no-history" else "0")
+        assert value(host, "${__shld_tmux}") == ("work-1" if name == "tmux" else "")
         leave(host)
 
 
@@ -385,7 +436,7 @@ def test_no_file_is_made_and_ps_shows_neither_the_payload_nor_the_mark(tmp_path:
     for at in range(0, len(case.payload) - 24, 24):
         assert case.payload[at : at + 24].decode() not in processes
     text = base64.b64decode(case.payload).decode("ascii")
-    assert "UP" in text and "__m=" in text and "__m=" not in processes
+    assert "UP" in text and "__shld_m=" in text and "__shld_m=" not in processes
 
 
 # --- a shell that cannot start ------------------------------------------------------------------------------------

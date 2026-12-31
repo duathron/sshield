@@ -23,7 +23,9 @@ use std::os::raw::c_int;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::time::Instant;
 
+use crate::handshake::{Hook, Turn};
 use escape::{Action, Escape};
 pub use job::run_job;
 
@@ -36,15 +38,15 @@ pub enum Ending {
 
 /// Run `argv` (`argv[0]` is the program, used as it stands) in a PTY of its own and give it the user's terminal.
 ///
-/// `sink` gets every chunk of output of the program before it goes to the terminal. `escape` is the escape character
-/// (`None`: none). Returns when the program has ended and all its output is on the terminal; the terminal is back in
+/// `hook` sees every chunk of output of the program before it goes to the terminal, and every key before it goes to the
+/// program (see `handshake`). `escape` is the escape character (`None`: none). Returns when the program has ended and all its output is on the terminal; the terminal is back in
 /// the mode it was in before. If the tool was asked to end by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that
 /// signal, whatever `ssh` did.
 pub fn run(
     argv: &[CString],
     term_name: &str,
     escape: Option<u8>,
-    sink: &mut dyn FnMut(&[u8]),
+    hook: &mut dyn Hook,
 ) -> io::Result<Ending> {
     let mut env = environment();
     env.retain(|entry| !entry.as_bytes().starts_with(b"TERM="));
@@ -134,7 +136,8 @@ pub fn run(
         out_q: Queue::new(),
         in_q: Queue::new(),
         escape: Escape::new(escape),
-        sink,
+        hook: Box::new(Borrowed(hook)),
+        turn: Turn::default(),
         event_bytes: Vec::new(),
     };
     state.copy_size();
@@ -595,8 +598,35 @@ struct State<'a> {
     out_q: Queue,
     in_q: Queue,
     escape: Escape,
-    sink: &'a mut dyn FnMut(&[u8]),
+    hook: Box<dyn Hook + 'a>,
+    /// What the hook asked for, reused for every call.
+    turn: Turn,
     event_bytes: Vec<u8>,
+}
+
+/// The hook that `run` was given, as a value that `State` owns.
+struct Borrowed<'a>(&'a mut dyn Hook);
+
+impl Hook for Borrowed<'_> {
+    fn output(&mut self, data: &[u8], now: Instant, turn: &mut Turn) {
+        self.0.output(data, now, turn);
+    }
+
+    fn input(&mut self, data: &[u8], now: Instant, turn: &mut Turn) {
+        self.0.input(data, now, turn);
+    }
+
+    fn tick(&mut self, now: Instant, turn: &mut Turn) {
+        self.0.tick(now, turn);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.0.deadline()
+    }
+
+    fn end(&mut self, turn: &mut Turn) {
+        self.0.end(turn);
+    }
 }
 
 impl State<'_> {
@@ -611,9 +641,47 @@ impl State<'_> {
                 return Err(io::Error::other("the session monitor ended unexpectedly"));
             }
             let mut fds = self.pollfds();
-            sys::poll(&mut fds)?;
+            sys::poll(&mut fds, self.timeout())?;
             self.dispatch(&fds, &mut buf)?;
+            self.tick();
         }
+    }
+
+    /// How long `poll` may wait: until the hook wants to be called, rounded up to the next millisecond.
+    fn timeout(&self) -> i32 {
+        let Some(at) = self.hook.deadline() else {
+            return -1;
+        };
+        let wait = at.saturating_duration_since(Instant::now());
+        i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+    }
+
+    /// Time has passed: the hook may have something due.
+    fn tick(&mut self) {
+        if self.hook.deadline().is_some_and(|at| at <= Instant::now()) {
+            let mut turn = std::mem::take(&mut self.turn);
+            self.hook.tick(Instant::now(), &mut turn);
+            self.apply(&mut turn);
+            self.turn = turn;
+        }
+    }
+
+    /// What the hook asked for: output for the terminal, input for `ssh`, and perhaps the end of this session. The end
+    /// is `SIGKILL` for `ssh` (it may have had a signal ignored when the tool started, and it holds nothing that
+    /// is worth saving): its channel closes, and the shared connection stays. The tool does not count as asked to end.
+    fn apply(&mut self, turn: &mut Turn) {
+        if !turn.terminal.is_empty() {
+            self.out_q.push(&turn.terminal);
+        }
+        if !turn.host.is_empty() && self.ended.is_none() {
+            self.in_q.push(&turn.host);
+        }
+        if turn.close
+            && let Some(pid) = self.ssh
+        {
+            let _ = sys::kill(pid, sys::SIGKILL);
+        }
+        turn.clear();
     }
 
     /// Done when `ssh` has ended and everything it wrote is on the terminal: the PTY then reads end-of-file (the monitor
@@ -795,15 +863,26 @@ impl State<'_> {
     /// One read of the output of `ssh`.
     fn read_master(&mut self, buf: &mut [u8]) {
         match sys::read_once(self.master.as_raw_fd(), buf) {
-            Ok(Some(0)) => self.master_open = false,
+            Ok(Some(0)) => self.master_gone(),
             Ok(Some(n)) => {
                 let data = buf.get(..n).unwrap_or(&[]);
-                (self.sink)(data);
-                self.out_q.push(data);
+                let mut turn = std::mem::take(&mut self.turn);
+                self.hook.output(data, Instant::now(), &mut turn);
+                self.apply(&mut turn);
+                self.turn = turn;
             }
             Ok(None) => {}
-            Err(_) => self.master_open = false, // EIO: nobody holds the other end any more
+            Err(_) => self.master_gone(), // EIO: nobody holds the other end any more
         }
+    }
+
+    /// The output of `ssh` is over: what the hook held back goes to the terminal.
+    fn master_gone(&mut self) {
+        self.master_open = false;
+        let mut turn = std::mem::take(&mut self.turn);
+        self.hook.end(&mut turn);
+        self.apply(&mut turn);
+        self.turn = turn;
     }
 
     fn read_keyboard(&mut self, buf: &mut [u8]) -> io::Result<()> {
@@ -822,7 +901,12 @@ impl State<'_> {
         let typed = buf.get(..n).unwrap_or(&[]);
         for action in self.escape.feed(typed) {
             match action {
-                Action::Send(bytes) => self.in_q.push(&bytes),
+                Action::Send(bytes) => {
+                    let mut turn = std::mem::take(&mut self.turn);
+                    self.hook.input(&bytes, Instant::now(), &mut turn);
+                    self.apply(&mut turn);
+                    self.turn = turn;
+                }
                 // With SIGTSTP ignored at the start, plain `ssh` does not stop for `~^Z` either.
                 Action::Suspend if self.tstp_ignored() => {}
                 Action::Suspend => {
@@ -940,6 +1024,7 @@ pub fn replace_process(path: &CString, argv: &[CString]) -> io::Error {
 mod tests {
     use super::support::{idle_child, in_child, ok_child, own_descriptors};
     use super::*;
+    use crate::handshake::Passthrough;
 
     fn size() -> sys::Winsize {
         sys::Winsize::unknown()
@@ -1125,8 +1210,7 @@ mod tests {
             }
             KILLED.store(sys::SIGTERM, Ordering::SeqCst);
             let argv = [CString::new("/bin/true").unwrap_or_default()];
-            let mut sink = ignore;
-            let ended = run(&argv, "xterm", None, &mut sink);
+            let ended = run(&argv, "xterm", None, &mut Passthrough);
             let back = |sig| sys::disposition(sig).is_ok_and(|d| d.is_default());
             matches!(ended, Ok(Ending::Signal(sys::SIGTERM)))
                 && WAKE_FD.load(Ordering::SeqCst) == -1
@@ -1184,7 +1268,8 @@ mod tests {
             out_q: Queue::new(),
             in_q: Queue::new(),
             escape: Escape::new(None),
-            sink,
+            hook: Box::new(Tap(sink)),
+            turn: Turn::default(),
             event_bytes: Vec::new(),
         };
         (
@@ -1198,6 +1283,26 @@ mod tests {
     }
 
     fn ignore(_: &[u8]) {}
+
+    /// A hook that passes everything and lets a closure see the output first.
+    struct Tap<'a>(&'a mut dyn FnMut(&[u8]));
+
+    impl Hook for Tap<'_> {
+        fn output(&mut self, data: &[u8], _now: Instant, turn: &mut Turn) {
+            (self.0)(data);
+            turn.terminal.extend_from_slice(data);
+        }
+
+        fn input(&mut self, data: &[u8], _now: Instant, turn: &mut Turn) {
+            turn.host.extend_from_slice(data);
+        }
+
+        fn tick(&mut self, _now: Instant, _turn: &mut Turn) {}
+
+        fn deadline(&self) -> Option<Instant> {
+            None
+        }
+    }
 
     /// For each of the five entries: whether it is polled, and for what.
     fn polled(s: &State) -> [(bool, i16); 5] {
@@ -1741,8 +1846,7 @@ mod tests {
                 return false;
             }
             let argv = [CString::new("/bin/true").unwrap_or_default()];
-            let mut sink = ignore;
-            run(&argv, "xterm", None, &mut sink)
+            run(&argv, "xterm", None, &mut Passthrough)
                 .err()
                 .is_some_and(|e| e.to_string() == "standard input is not a terminal")
         }));
@@ -1787,6 +1891,51 @@ mod tests {
             "returned before the other side was closed"
         );
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn a_payload_of_32_kb_is_queued_in_one_go_and_reaches_ssh_whole_in_order() {
+        use crate::bootstrap::{Bootstrap, Id};
+        use crate::handshake::Handshake;
+        let _own = own_descriptors();
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let payload: Vec<u8> = (0..32 * 1024)
+            .map(|i: usize| alphabet[(i * 7 + i / 64) % 64])
+            .collect();
+        let bootstrap = Bootstrap {
+            command: std::ffi::OsString::new(),
+            payload: payload.clone(),
+            decoded_len: 1,
+            ready: Id::random().unwrap(),
+            mark: Id::random().unwrap(),
+        };
+        let mut sink = ignore;
+        let (mut s, rig) = rig(&mut sink);
+        s.hook = Box::new(Handshake::new(&bootstrap, None, Instant::now()));
+        let slave = rig.slave.as_raw_fd();
+        sys::tcsetattr(slave, &sys::tcgetattr(slave).unwrap().raw()).unwrap();
+        let rdy = format!("\x01SHD:{}:RDY\x01", bootstrap.ready.as_str());
+        sys::write(slave, rdy.as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+        s.dispatch(&fds_with(I_MASTER, libc::POLLIN), &mut buf)
+            .unwrap();
+        assert!(s.out_q.is_empty(), "the mark is not shown");
+        assert_eq!(s.in_q.len(), payload.len(), "one go");
+        let mut got = Vec::new();
+        let mut chunk = vec![0u8; 4096];
+        for _ in 0..10_000 {
+            if got.len() == payload.len() {
+                break;
+            }
+            s.dispatch(&fds_with(I_MASTER, libc::POLLOUT), &mut buf)
+                .unwrap();
+            if let Ok(Some(n)) = sys::read_once(slave, &mut chunk) {
+                got.extend_from_slice(&chunk[..n]);
+            }
+        }
+        assert_eq!(got.len(), payload.len());
+        assert!(got == payload, "every byte, in order");
+        assert!(s.in_q.is_empty());
     }
 
     #[test]

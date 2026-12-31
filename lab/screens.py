@@ -1,7 +1,7 @@
 """Screen comparison (spec row J3): a session through the target must look like one through plain `ssh`.
 Python 3.12+, standard library only.
 
-    python3 lab/screens.py --server inetd|loopback --target ssh|ssh-forced|shld|fault:NAME [--only NAME ...]
+    python3 lab/screens.py --server inetd|loopback --target ssh|ssh-forced|shld|shld-forced|fault:NAME [--only NAME ...]
 
 Each scenario runs the same steps twice, with `ssh-forced` (the reference) and with the target, each against a lab of
 its own with the same remote shell. The client runs in a pane of a private tmux server (100x30), which is the
@@ -485,7 +485,9 @@ def target_for(name: str) -> tuple[Target, str | None]:
         return Target(name, command, PROMPT, 255, REMOTE_COMMAND), REMOTE_COMMAND
     if name.startswith("fault:"):
         raise ValueError(f"unknown fault in {name!r}; known: {', '.join(FAULTS)}")
-    target = lookup_target(name)
+    # The screens are compared with the reference, which has the test shell: `shld` is run against the same shell
+    # (`shld-forced`, where nobody answers the start command), not against the bash of the tool.
+    target = lookup_target("shld-forced" if name == "shld" else name)
     return target, target.force_command
 
 

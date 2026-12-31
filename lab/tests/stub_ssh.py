@@ -17,22 +17,34 @@ Modes:
   deaf       print UP, never read the input, end after STUB_ARG seconds (default 30)
   burst      write STUB_ARG bytes (see `burst_data`), end at once
 
+The session call carries the start command of the tool (`exec sh -c '...'`), and the stand-in plays the host that runs
+it
+before the mode starts: STUB_HOST says how. `play` (default): `RDY`, reads the payload, `ACK`, the `UP` mark of the
+rc; the
+command is written to `session-command` and the payload to `session-payload` in STUB_DIR. `silent`: says nothing about
+it
+(a host that never answers). `no:REASON`: says `NO:REASON`. `noack`: `RDY`, reads the payload, no `ACK`. `late:SECONDS`:
+waits, then plays. `exit255`: ends with 255 before `RDY`, as a host that refuses the command does.
+
 A call with `-G` (the tool asks for the configuration before it opens a session) is answered first, in every mode: the
 call is appended to `g-calls` in STUB_DIR, STUB_G_STDERR goes to stderr, the text of the file STUB_G_OUTPUT to stdout,
 and the status is STUB_G_STATUS (default 0).
 
 The other calls around a session are answered too, in every mode: the login (`-fN`) is appended to `login-calls` and
 does what STUB_LOGIN says (see `login`; by default it ends with status 0), `-O check` ends with STUB_CHECK (default 0),
-`-O exit` with status 0. Both write `check-called` / `exit-called` first; STUB_CHECK_HANG and STUB_EXIT_HANG (seconds)
+`-O exit` with status 0 (`-O check` ends with STUB_CHECK_AFTER_SESSION instead, once a session call was made, if that
+is set). Both write `check-called` / `exit-called` first; STUB_CHECK_HANG and STUB_EXIT_HANG (seconds)
 hold the answer back, and `exit-done` is written only when `-O exit` was allowed to finish. The modes are what the
 session call does. With STUB_SOCKET the login leaves a socket at the control path: the tool has a connection to end.
 """
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
+import re
 import select
 import signal
 import struct
@@ -158,7 +170,63 @@ def control(directory: Path, request: str) -> int:
     if request == "exit":
         (directory / "exit-done").write_text("1")
         return 0
+    if (directory / "session-calls").exists() and "STUB_CHECK_AFTER_SESSION" in os.environ:
+        return int(os.environ["STUB_CHECK_AFTER_SESSION"])  # the connection is gone once the session was started
     return int(os.environ.get("STUB_CHECK", "0"))
+
+
+def start_command() -> str | None:
+    """The start command of the tool, if this is the session call (`-t -- host exec sh -c '...'`)."""
+    last = sys.argv[-1] if len(sys.argv) > 1 else ""
+    return last if last.startswith("exec sh -c '") and "-t" in sys.argv[1:] else None
+
+
+def raw() -> None:
+    """Raw mode, without throwing away what is already typed: `tty.setraw` would (TCSAFLUSH), and the keys that the
+    tool held back come right behind the answer to the handshake."""
+    tty.setraw(0, termios.TCSANOW)
+
+
+def read_exactly(n: int) -> bytes:
+    data = b""
+    while len(data) < n:
+        got = os.read(0, n - len(data))
+        if not got:
+            break
+        data += got
+    return data
+
+
+def play_host(directory: Path, command: str) -> int | None:
+    """What the host does with the start command. An exit status, if the host ends the call."""
+    how, _, arg = os.environ.get("STUB_HOST", "play").partition(":")
+    (directory / "session-command").write_text(command)
+    if how == "silent":
+        return None
+    if how == "exit255":
+        return 255
+    found = re.search(r"SHD:([0-9a-f]{32}):", command)
+    length = re.search(r"head -c ([0-9]+)", command)
+    if not found or not length:
+        return None
+    ready = found.group(1)
+    raw()
+    if how == "no":
+        write_all(1, f"\x01SHD:{ready}:NO:{arg}\x01".encode())
+        return None
+    if how == "late":
+        time.sleep(float(arg))
+    write_all(1, f"\x01SHD:{ready}:RDY\x01".encode())
+    payload = read_exactly(int(length.group(1)))
+    (directory / "session-payload").write_bytes(payload)
+    if how == "noack":
+        return None
+    text = base64.b64decode(payload).decode("ascii").rstrip("\n")
+    write_all(1, f"\x01SHD:{ready}:ACK:{len(text)}\x01".encode())
+    mark = re.search(r"^__shld_m=([0-9a-f]{32})$", text, re.MULTILINE)
+    if mark:
+        write_all(1, f"\x1b]7711;{mark.group(1)};UP\x07".encode())
+    return None
 
 
 def main() -> int:
@@ -175,6 +243,11 @@ def main() -> int:
         return login(directory)
     for number in filter(None, os.environ.get("STUB_IGNORE", "").split(",")):
         signal.signal(int(number), signal.SIG_IGN)  # what `nohup` or a shell would have left
+    with (directory / "session-calls").open("a") as calls:  # every call that is a session, with or without the command
+        calls.write(json.dumps(sys.argv[1:]) + "\n")
+    command = start_command()
+    if command is not None and (ended := play_host(directory, command)) is not None:
+        return ended
     if mode == "exit":
         return int(arg)
     if mode == "die":
@@ -184,11 +257,11 @@ def main() -> int:
         time.sleep(5)
         return 99
     if mode == "burst":
-        tty.setraw(0)
+        raw()
         write_all(1, burst_data(int(arg)))
         return 0
 
-    tty.setraw(0)
+    raw()
     if mode in ("signals", "quit-default"):
         done = False
 

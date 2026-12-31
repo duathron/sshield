@@ -149,11 +149,11 @@ fn move_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(owned(moved))
 }
 
-/// Wait without a time limit until one of the descriptors is ready. A signal ends the wait too (0 ready: the caller looks
-/// at its signals and polls again).
-pub fn poll(fds: &mut [libc::pollfd]) -> io::Result<usize> {
+/// Wait until one of the descriptors is ready, at most `timeout_ms` (-1: no limit). A signal ends the wait too (0 ready:
+/// the caller looks at its signals and polls again).
+pub fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<usize> {
     // SAFETY: pointer and length come from one live slice of pollfd.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
     match check(n) {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
         other => other.map(|n| n as usize),
@@ -561,6 +561,7 @@ pub const SIGQUIT: c_int = libc::SIGQUIT;
 pub const SIGTERM: c_int = libc::SIGTERM;
 pub const SIGTSTP: c_int = libc::SIGTSTP;
 pub const SIGCONT: c_int = libc::SIGCONT;
+pub const SIGKILL: c_int = libc::SIGKILL;
 pub const SIGWINCH: c_int = libc::SIGWINCH;
 pub const SIGTTOU: c_int = libc::SIGTTOU;
 pub const SIGPIPE: c_int = libc::SIGPIPE;
@@ -1245,7 +1246,7 @@ mod tests {
         });
         let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
         assert_eq!(
-            poll(&mut fds).unwrap(),
+            poll(&mut fds, -1).unwrap(),
             1,
             "poll came back before anything was ready"
         );
@@ -1259,7 +1260,7 @@ mod tests {
         let (r, _w) = pipe_cloexec().unwrap();
         let signal = interrupt_me_in(100);
         let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
-        assert_eq!(poll(&mut fds).unwrap(), 0);
+        assert_eq!(poll(&mut fds, -1).unwrap(), 0);
         signal.join().unwrap();
     }
 
@@ -1279,7 +1280,8 @@ mod tests {
                 // SAFETY: `limit` is a valid `rlimit`; the call only reads it.
                 unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
                 let mut fds = [interest(0, libc::POLLIN); 5];
-                let invalid = poll(&mut fds).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
+                let invalid =
+                    poll(&mut fds, -1).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
                 i32::from(!invalid)
             },
         );

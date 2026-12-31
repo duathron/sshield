@@ -44,6 +44,11 @@ pub fn open(ssh: &Path, request: &Request, dir: &RuntimeDir) -> Result<Ending, L
     Ok(ending)
 }
 
+/// Whether the shared connection is still there.
+pub fn connected(ssh: &Path, dir: &RuntimeDir) -> bool {
+    control(ssh, dir.socket(), "check", CHECK_LIMIT, Wait::UntilSignal)
+}
+
 /// End the shared connection, if there is one.
 pub fn close(ssh: &Path, dir: &RuntimeDir) {
     if dir.socket().exists() {

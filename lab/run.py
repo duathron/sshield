@@ -1,13 +1,16 @@
 """Run the terminal cases against a target.
 
-    python3 lab/run.py --server inetd|loopback --target ssh|ssh-forced|shld|fault:NAME [--group G ...] [--json FILE]
+    python3 lab/run.py --server inetd|loopback --target ssh|ssh-forced|shld|shld-forced|fault:NAME [--group G ...]
+    [--json FILE]
                        [--group-timeout SECONDS]
     python3 lab/run.py --server inetd|loopback --target NAME --repeat N
 
 `--repeat N` runs no table case but N times "Ctrl-Z at the passphrase prompt, `fg`, passphrase" (J2), in one worker.
 
-The target `shld` runs the binary of `SHLD_BIN` (default `target/debug/shld`); `ssh-forced` and `shld` use a lab sshd
-with `ForceCommand` (see `cases.TARGETS`).
+The targets `shld` and `shld-forced` run the binary of `SHLD_BIN` (default `target/debug/shld`). `shld` logs in on a
+lab sshd without `ForceCommand`: the remote shell is the bash that the tool starts itself. `ssh-forced` and `shld-
+forced` use
+a lab sshd with `ForceCommand` (see `cases.TARGETS`).
 
 Each group runs in a worker subprocess (a process group of its own, with its own lab), all four at once.
 Exit 0: every expected case came exactly once and is ok. 1: a case is red. 2: driver error, time limit,
@@ -106,7 +109,7 @@ def _worker(group: str, kind: str, target_name: str, runs: int) -> int:
 
     try:
         target = lookup_target(target_name)
-        with lab(kind, force_command=target.force_command) as lb:
+        with lab(kind, force_command=target.force_command, sshd_options=target.sshd_options) as lb:
             secrets = ((lb.passphrase, "PASSPHRASE"), (str(lb.dir), "LAB"))
             if group == REPEAT:
                 run_repeat(runs, target, lb, on_result=emit)

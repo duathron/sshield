@@ -98,7 +98,7 @@ def test_session_through_entry_point(tmp_path: Path) -> None:
     assert [kind(c) for c in calls] == ["config", "master", "control", "session", "control"], calls
     assert calls[0] == "-G -- web01"
     assert " -O check -- shld" in calls[2] and " -O exit -- shld" in calls[4]
-    assert calls[3].startswith("-S ") and calls[3].endswith(" -t -- web01") and "-o ControlMaster=no" in calls[3]
+    assert calls[3].startswith("-S ") and " -t -- web01 exec sh -c '" in calls[3] and "-o ControlMaster=no" in calls[3]
     socket = Path(calls[1].split(" -S ")[1].split()[0])
     assert not socket.exists() and not socket.parent.exists(), "the shared connection and its directory are gone"
 

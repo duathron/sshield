@@ -7,6 +7,8 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
+use crate::bootstrap::{Modes, tmux_name};
+
 /// What to do with a command line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -26,6 +28,8 @@ pub struct Request {
     /// The options for `ssh` in the order the user gave them, also those after the host; without the host, without `--`.
     pub ssh_args: Vec<OsString>,
     pub host: OsString,
+    /// The own options `--ir`, `--no-history` and `--tmux`.
+    pub modes: Modes,
 }
 
 /// What the output of `ssh -G` says about a session.
@@ -45,19 +49,19 @@ pub const WITHOUT_VALUE: &str = "46AaCfGgKkMNnqsTtVvXxYy";
 
 /// Options that make `ssh` run as it is: no session of our own can follow them.
 const PASS_THROUGH_OPTIONS: &str = "fGMNnOQSsTVW";
-/// Own options and subcommands that are not built yet.
-const NOT_YET_OPTIONS: [&str; 8] = [
+/// Own options that are not built yet.
+const NOT_YET_OPTIONS: [&str; 5] = [
     "--case",
-    "--ir",
     "--no-record",
     "--facts",
     "--no-facts",
-    "--no-history",
     "--no-filter",
-    "--tmux",
 ];
 /// The own options of the list above that take a value.
-const OWN_WITH_VALUE: [&str; 2] = ["--case", "--tmux"];
+const OWN_WITH_VALUE: [&str; 1] = ["--case"];
+/// What these own options ask of the host: a session that stays with the user, which `ssh` run as it is cannot give.
+const NEEDS_SESSION: &str =
+    "needs an interactive session on a terminal, and this command line runs plain ssh";
 const SUBCOMMANDS: [&str; 10] = [
     "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
 ];
@@ -79,6 +83,11 @@ struct Scan {
     not_yet: Option<&'static str>,
     /// Places of the own `--plain` in the arguments.
     plain_at: Vec<usize>,
+    ir: bool,
+    no_history: bool,
+    /// The word after `--tmux`; `None` when there was none (`tmux_given` says that the option was there).
+    tmux: Option<OsString>,
+    tmux_given: bool,
 }
 
 fn scan(args: &[OsString]) -> Scan {
@@ -100,7 +109,7 @@ fn scan(args: &[OsString]) -> Scan {
             ended = true;
         } else if !ended && bytes.len() > 1 && bytes[0] == b'-' {
             if bytes.starts_with(b"--") {
-                i += long_option(&mut s, i - 1, bytes);
+                i += long_option(&mut s, i - 1, bytes, args.get(i));
             } else {
                 let value_next = short_options(&mut s, bytes);
                 s.ssh_args.push(arg.clone());
@@ -122,8 +131,8 @@ fn scan(args: &[OsString]) -> Scan {
     s
 }
 
-/// A `--name` at `at`. Returns how many words after it belong to it.
-fn long_option(s: &mut Scan, at: usize, bytes: &[u8]) -> usize {
+/// A `--name` at `at`; `next` is the word after it, if any. Returns how many words after it belong to it.
+fn long_option(s: &mut Scan, at: usize, bytes: &[u8], next: Option<&OsString>) -> usize {
     if s.host.is_some() {
         s.unknown = true; // after the host nothing is ours
         return 0;
@@ -132,6 +141,14 @@ fn long_option(s: &mut Scan, at: usize, bytes: &[u8]) -> usize {
         s.plain_at.push(at);
     } else if bytes == b"--version" {
         s.version = true;
+    } else if bytes == b"--ir" {
+        s.ir = true;
+    } else if bytes == b"--no-history" {
+        s.no_history = true;
+    } else if bytes == b"--tmux" {
+        s.tmux_given = true;
+        s.tmux = next.cloned();
+        return usize::from(next.is_some());
     } else if let Some(name) = NOT_YET_OPTIONS.iter().find(|n| n.as_bytes() == bytes) {
         s.not_yet.get_or_insert(name);
         return usize::from(OWN_WITH_VALUE.contains(name));
@@ -171,11 +188,15 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
         return Plan::Version;
     }
     let no_terminal = tty.contains(&false) || term.is_none_or(|t| t.is_empty() || t == "dumb");
+    let modes = match read_modes(&s) {
+        Ok(modes) => modes,
+        Err(message) => return Plan::Usage(message),
+    };
     let Some(host) = s.host else {
-        return Plan::PassThrough;
+        return refuse_or(&modes, Plan::PassThrough);
     };
     if !s.plain_at.is_empty() || s.unknown || s.command || s.group_1 || no_terminal {
-        return Plan::PassThrough;
+        return refuse_or(&modes, Plan::PassThrough);
     }
     if !valid_host(host.as_bytes()) {
         return Plan::Usage(HOST_MESSAGE.to_string());
@@ -183,7 +204,44 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
     Plan::Session(Request {
         ssh_args: s.ssh_args,
         host,
+        modes,
     })
+}
+
+/// The own options `--ir`, `--no-history` and `--tmux` of the arguments, or the message that refuses them.
+fn read_modes(s: &Scan) -> Result<Modes, String> {
+    let tmux = match (&s.tmux, s.tmux_given) {
+        (Some(name), _) => Some(tmux_name(name).ok_or_else(|| {
+            "shld: --tmux needs a session name of letters, digits, - and _".to_string()
+        })?),
+        (None, true) => return Err("shld: --tmux needs a session name".to_string()),
+        (None, false) => None,
+    };
+    if s.ir && tmux.is_some() {
+        return Err(
+            "shld: --tmux cannot be combined with --ir: the session would stay on the host"
+                .to_string(),
+        );
+    }
+    Ok(Modes {
+        ir: s.ir,
+        no_history: s.no_history,
+        tmux,
+    })
+}
+
+/// The message for own options that no session carries (`None` when there are none).
+pub fn refusal(modes: &Modes) -> Option<String> {
+    let names = modes.names();
+    (!names.is_empty()).then(|| format!("shld: {names} {NEEDS_SESSION}"))
+}
+
+/// Own options that no session carries are refused: passing the command line on would break what they promise.
+fn refuse_or(modes: &Modes, plan: Plan) -> Plan {
+    match refusal(modes) {
+        Some(message) => Plan::Usage(message),
+        None => plan,
+    }
 }
 
 /// The arguments for `ssh` when the plan is `PassThrough`: the user's, without the own `--plain`.
@@ -300,6 +358,7 @@ mod tests {
         Plan::Session(Request {
             ssh_args: os(ssh_args),
             host: OsString::from(host),
+            modes: Modes::default(),
         })
     }
 
@@ -589,14 +648,7 @@ mod tests {
 
     #[test]
     fn an_option_that_is_not_built_yet_ends_with_a_message_before_anything_is_started() {
-        for name in [
-            "--ir",
-            "--no-record",
-            "--facts",
-            "--no-facts",
-            "--no-history",
-            "--no-filter",
-        ] {
+        for name in ["--no-record", "--facts", "--no-facts", "--no-filter"] {
             let message = format!("shld: {name} is not available yet");
             assert_eq!(plan(&[name, "web01"]), usage(&message), "{name}");
             assert_eq!(
@@ -609,7 +661,8 @@ mod tests {
             assert_eq!(plan(&["-N", name, "web01"]), usage(&message), "{name}");
             assert_eq!(plan(&["--version", name]), usage(&message), "{name}");
         }
-        for name in ["--case", "--tmux"] {
+        {
+            let name = "--case";
             let message = format!("shld: {name} is not available yet");
             assert_eq!(plan(&[name, "acme", "web01"]), usage(&message), "{name}");
             assert_eq!(plan(&[name]), usage(&message), "{name}");
@@ -664,8 +717,8 @@ mod tests {
         assert_eq!(plan(&["--help"]), Plan::PassThrough);
         // Own options are checked first, wherever the unknown one is.
         assert_eq!(
-            plan(&["--frobnicate", "--ir"]),
-            usage("shld: --ir is not available yet")
+            plan(&["--frobnicate", "--case", "x"]),
+            usage("shld: --case is not available yet")
         );
     }
 
@@ -831,12 +884,127 @@ mod tests {
 
     #[test]
     fn own_options_win_over_the_terminal_check() {
-        let words = os(&["--ir", "web01"]);
+        let words = os(&["--case", "x", "web01"]);
         assert_eq!(
             parse(&words, [false; 3], None),
-            usage("shld: --ir is not available yet")
+            usage("shld: --case is not available yet")
         );
         assert_eq!(parse(&os(&["--version"]), [false; 3], None), Plan::Version);
+    }
+
+    fn with_modes(words: &[&str], ir: bool, no_history: bool, tmux: Option<&str>) -> Plan {
+        let mut kept = vec![];
+        let mut rest = words.to_vec();
+        if let Some(at) = rest.iter().position(|w| *w == "web01") {
+            kept.extend(rest.drain(..at));
+        }
+        Plan::Session(Request {
+            ssh_args: os(&kept),
+            host: OsString::from("web01"),
+            modes: Modes {
+                ir,
+                no_history,
+                tmux: tmux.map(str::to_string),
+            },
+        })
+    }
+
+    #[test]
+    fn ir_no_history_and_tmux_are_read_before_the_host() {
+        assert_eq!(
+            plan(&["--ir", "web01"]),
+            with_modes(&["web01"], true, false, None)
+        );
+        assert_eq!(
+            plan(&["--no-history", "web01"]),
+            with_modes(&["web01"], false, true, None)
+        );
+        assert_eq!(
+            plan(&["--tmux", "work-1", "web01"]),
+            with_modes(&["web01"], false, false, Some("work-1"))
+        );
+        assert_eq!(
+            plan(&["-p", "22", "--ir", "--no-history", "web01"]),
+            Plan::Session(Request {
+                ssh_args: os(&["-p", "22"]),
+                host: OsString::from("web01"),
+                modes: Modes {
+                    ir: true,
+                    no_history: true,
+                    tmux: None
+                },
+            })
+        );
+        // Null control: without them the modes are all off.
+        assert_eq!(plan(&["web01"]), session(&[], "web01"));
+    }
+
+    #[test]
+    fn tmux_needs_a_valid_name_and_does_not_go_with_ir() {
+        let name = "shld: --tmux needs a session name of letters, digits, - and _";
+        for bad in ["a;b", "$(id)", "", "a b", "a\nb", "x/y"] {
+            assert_eq!(plan(&["--tmux", bad, "web01"]), usage(name), "{bad:?}");
+        }
+        assert_eq!(
+            plan(&["--tmux"]),
+            usage("shld: --tmux needs a session name")
+        );
+        assert_eq!(
+            plan(&["web01", "--tmux"]),
+            Plan::PassThrough,
+            "after the host it is not ours"
+        );
+        let both =
+            usage("shld: --tmux cannot be combined with --ir: the session would stay on the host");
+        assert_eq!(plan(&["--ir", "--tmux", "a", "web01"]), both);
+        assert_eq!(plan(&["--tmux", "a", "--ir", "web01"]), both);
+        // Null control: the same name without `--ir` is fine, and with `--no-history` too.
+        assert_eq!(
+            plan(&["--no-history", "--tmux", "a", "web01"]),
+            with_modes(&["web01"], false, true, Some("a"))
+        );
+    }
+
+    #[test]
+    fn own_options_that_promise_something_refuse_a_command_line_that_runs_plain_ssh() {
+        let ir = "shld: --ir needs an interactive session on a terminal, and this command line runs plain ssh";
+        let both = "shld: --ir and --no-history needs an interactive session on a terminal, and this command line runs plain ssh";
+        let tmux = "shld: --tmux needs an interactive session on a terminal, and this command line runs plain ssh";
+        // a command, a pass-through option, an unknown option, --plain, no host, no terminal
+        for words in [
+            vec!["--ir", "web01", "ls"],
+            vec!["--ir", "-N", "web01"],
+            vec!["--ir", "--frobnicate", "web01"],
+            vec!["--ir", "--plain", "web01"],
+            vec!["--ir"],
+        ] {
+            assert_eq!(plan(&words), usage(ir), "{words:?}");
+        }
+        assert_eq!(
+            parse(
+                &os(&["--ir", "web01"]),
+                [true, false, true],
+                Some(OsStr::new("xterm"))
+            ),
+            usage(ir)
+        );
+        assert_eq!(
+            parse(&os(&["--ir", "web01"]), TTY, Some(OsStr::new("dumb"))),
+            usage(ir)
+        );
+        assert_eq!(plan(&["--ir", "--no-history", "web01", "ls"]), usage(both));
+        assert_eq!(plan(&["--tmux", "a", "web01", "ls"]), usage(tmux));
+        // Null control: without own options the same lines run `ssh` as they are.
+        assert_eq!(plan(&["web01", "ls"]), Plan::PassThrough);
+        assert_eq!(plan(&["-N", "web01"]), Plan::PassThrough);
+        assert_eq!(plan(&["--plain", "web01"]), Plan::PassThrough);
+        // `ssh -G` can say it too: the caller asks `refusal`.
+        let modes = |ir| Modes {
+            ir,
+            ..Modes::default()
+        };
+        assert_eq!(refusal(&modes(true)).as_deref(), Some(ir));
+        assert_eq!(refusal(&modes(false)), None);
     }
 
     // --- rule 3: the output of `ssh -G`

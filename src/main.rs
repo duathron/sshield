@@ -1,14 +1,12 @@
 mod args;
-// The session code does not use the start command and the colour table yet; the next change connects them.
-#[allow(dead_code)]
 mod bootstrap;
+mod handshake;
 mod login;
 mod pty;
 mod runtime_dir;
 mod ssh;
 #[cfg(test)]
 mod testdir;
-#[allow(dead_code)]
 mod theme;
 
 use std::ffi::{CString, OsStr, OsString};
@@ -16,8 +14,10 @@ use std::io::IsTerminal;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use args::{Outcome, Plan, Request};
+use handshake::{Handshake, Hook, Next, Passthrough};
 use login::LoginError;
 use pty::Ending;
 use runtime_dir::RuntimeDir;
@@ -79,20 +79,37 @@ fn session(args: &[OsString], request: &Request) -> ExitCode {
     let outcome = ssh::configuration(&ssh, &request.ssh_args, &request.host)
         .map_or(Outcome::PassThrough, |output| args::read_config(&output));
     match outcome {
-        Outcome::PassThrough => pass_through(args),
+        // Own options that promise something on the host cannot be kept by `ssh` run as it is.
+        Outcome::PassThrough => match args::refusal(&request.modes) {
+            Some(message) => refused(&message),
+            None => pass_through(args),
+        },
         Outcome::Session { escape } => run_session(&ssh, request, escape),
     }
+}
+
+fn refused(message: &str) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::from(REFUSED)
 }
 
 /// Log in on the user's terminal, then run the session over that connection, and leave nothing behind.
 fn run_session(ssh: &Path, request: &Request, escape: Option<u8>) -> ExitCode {
     match shared_session(ssh, request, escape) {
-        Ok(ending) => pty::end_like(ending),
+        Ok(Finished::Ending(ending)) => pty::end_like(ending),
+        Ok(Finished::Refused(message)) => refused(&message),
         Err(message) => fail(&message),
     }
 }
 
-fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<Ending, String> {
+/// How the session part of the run ended.
+enum Finished {
+    Ending(Ending),
+    /// A promise of the user (`--ir`, `--no-history`) could not be kept, and no session was opened.
+    Refused(String),
+}
+
+fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<Finished, String> {
     let own = |e: std::io::Error| format!("shld: {e}");
     // The memory of the tool and of every program it starts for the session holds text of it: no core file, whatever a
     // signal does by default. The children inherit the limit; the hard limit stays. First of all.
@@ -102,19 +119,23 @@ fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<E
     let dir = RuntimeDir::create()
         .map_err(|e| format!("shld: cannot create a directory in /tmp: {e}"))?;
     if let Some(sig) = pty::killed() {
-        return Ok(Ending::Signal(sig));
+        return Ok(Finished::Ending(Ending::Signal(sig)));
     }
     let result = match login::open(ssh, request, &dir) {
         // Asked to end during the login: `run` starts nothing then, and returns that signal.
         Ok(Ending::Exit(0)) => session_over(ssh, request, &dir, escape).map_err(own),
-        Ok(ending) => Ok(ending),
+        Ok(ending) => Ok(Finished::Ending(ending)),
         Err(LoginError::Run(e)) => Err(format!("shld: cannot run ssh: {e}")),
         Err(LoginError::Gone) => {
             Err("shld: the connection closed before the session started".to_string())
         }
     };
     login::close(ssh, &dir);
-    ended_by(pty::killed(), result)
+    match result {
+        Ok(Finished::Refused(message)) => Ok(Finished::Refused(message)),
+        Ok(Finished::Ending(ending)) => ended_by(pty::killed(), Ok(ending)).map(Finished::Ending),
+        Err(message) => ended_by(pty::killed(), Err(message)).map(Finished::Ending),
+    }
 }
 
 /// A failed login ends the way `ssh` ended, also after Ctrl-C; the rest is decided in `pty::ending_after`. SIGTERM and
@@ -134,6 +155,44 @@ fn session_over(
     request: &Request,
     dir: &RuntimeDir,
     escape: Option<u8>,
+) -> std::io::Result<Finished> {
+    let depth = theme::depth(
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
+    let bootstrap = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth)?;
+    let mut handshake = Handshake::new(&bootstrap, request.modes.promise(), Instant::now());
+    let first = session_run(
+        ssh,
+        request,
+        dir,
+        escape,
+        Some(&bootstrap.command),
+        &mut handshake,
+    )?;
+    // Asked to end: the signal decides, whatever the handshake wanted.
+    if pty::killed().is_some() {
+        return Ok(Finished::Ending(first));
+    }
+    match handshake.next(&first, || login::connected(ssh, dir)) {
+        Next::Done => Ok(Finished::Ending(first)),
+        Next::Refused(message) => Ok(Finished::Refused(message)),
+        Next::PlainSession(line) => {
+            eprintln!("{line}");
+            let second = session_run(ssh, request, dir, escape, None, &mut Passthrough)?;
+            Ok(Finished::Ending(second))
+        }
+    }
+}
+
+/// One session over the shared connection: with `command` it is the start command, without it the shell of the user.
+fn session_run(
+    ssh: &Path,
+    request: &Request,
+    dir: &RuntimeDir,
+    escape: Option<u8>,
+    command: Option<&OsString>,
+    hook: &mut dyn Hook,
 ) -> std::io::Result<Ending> {
     let mut words: Vec<&OsStr> = vec![ssh.as_os_str(), OsStr::new("-S"), dir.socket().as_os_str()];
     // The own options come first: `ssh` keeps the first value it gets. If the shared connection is gone, `ProxyCommand`
@@ -149,8 +208,9 @@ fn session_over(
     let users = args::session_args(&request.ssh_args);
     words.extend(users.iter().map(|a| a.as_os_str()));
     words.extend([OsStr::new("-t"), OsStr::new("--"), request.host.as_os_str()]);
+    words.extend(command.map(|c| c.as_os_str()));
     let term = args::session_term(std::env::var_os("TERM").as_deref());
-    pty::run(&login::c_strings(&words)?, term, escape, &mut |_output| {})
+    pty::run(&login::c_strings(&words)?, term, escape, hook)
 }
 
 fn fail(message: &str) -> ExitCode {

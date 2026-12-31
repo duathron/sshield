@@ -21,13 +21,23 @@ and get none of their own.
   session is also handed to `ssh` unchanged: a remote command, options such as `-N`, `-T` or `-W`, no terminal on stdin,
   stdout or stderr, or a configuration with `RemoteCommand` or `RequestTTY no`.
 
+- On a host with bash and `base64`, the session ends at a bash that `shld` starts (prompt `P> `), with a start file
+  that the tool sends over the same channel; nothing is written on the host. Keys typed while the host starts are held
+  (at most 5 s, 64 KB) and arrive in order afterwards; Ctrl-C is not held. Where that does not work, you get a normal
+  session and one line that says why (`shld: bash cannot be started on this host: plain session without prompt and
+  colours`). A host that does not answer within 5 s keeps its normal session. With `--ir` or `--no-history` there is no
+  fallback: if the host cannot keep the promise, `shld` ends with status 2 and says so.
+- `--ir`, `--no-history` and `--tmux NAME` need an interactive session; a command line that passes through to plain
+  `ssh` ends with status 2 and `shld: NAMES needs an interactive session on a terminal, and this command line runs
+  plain ssh`.
+
 ## What is still missing
 
 When the host leaves mouse, focus, paste or keyboard modes, or the second screen, switched on, `shld` does not switch
 them off yet, the same as plain `ssh`.
 
-Comfort, record, receipt and file transfer are planned. The options and subcommands that belong to them (`--ir`,
-`--case`, `--tmux`, `--no-record`, `--facts`, `--no-facts`, `--no-history`, `--no-filter`, `get`, `put`, `facts`,
+Record, receipt and file transfer are planned. The options and subcommands that belong to them (`--case`,
+`--no-record`, `--facts`, `--no-facts`, `--no-filter`, `get`, `put`, `facts`,
 `diff`, `note`, `out`, `ls`, `play`, `report`, `verify`) end with `shld: NAME is not available yet` and status 2, before
 anything is started.
 
@@ -69,6 +79,8 @@ All of these are measured in the lab (`lab/`) or follow from the code.
 - `ssh` is taken from the absolute directories in `PATH` only; relative and empty entries are skipped, and so is a program
   that is `shld` itself.
 - Large input is slower than with `ssh` on macOS (10 MB: 15.7 s against 4.2 s in the lab). Nothing is lost.
+- After the start file has been sent, `ssh` is not at the start of a line: `~.` as the very first keys works only after
+  Enter.
 - Inside a session a host name with a character outside `[A-Za-z0-9._:@%[]-]` (or one that starts with `-`) is refused
   with status 2. Use `--plain` for such a name.
 

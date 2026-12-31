@@ -131,6 +131,7 @@ class Target:
     sigterm_status: int  # status of the local client after SIGTERM: ssh 255, our own wrapper 143
     force_command: str | None = None  # `ForceCommand` of the lab sshd; None: the command line carries the remote shell
     escapes: Escapes = OWN_CONNECTION
+    sshd_options: tuple[str, ...] = ()  # lines of the `sshd_config` of the lab
 
 
 @dataclass(frozen=True)
@@ -168,13 +169,25 @@ def _shld(config: Path) -> str:
     return f"{shlex.quote(str(shld_binary()))} -F {shlex.quote(str(config))} {HOST}"
 
 
+# The bash that the tool starts on the host: its prompt is `P> `, and `HISTFILE=/dev/null` comes from the lab `sshd`,
+# so that
+# the bash of the real user (loopback server) writes no history file.
+SHLD_PROMPT = r"P> $"
+NO_HISTORY_FILE = ("SetEnv HISTFILE=/dev/null",)
+
+
 TARGETS = {
     "ssh": Target("ssh", _plain_ssh, PROMPT, 255),
     # Same sshd and same remote shell as `shld`, only the client is plain ssh: all green here proves that ForceCommand
     # changes nothing in what the cases measure.
     "ssh-forced": Target("ssh-forced", _forced_ssh, PROMPT, 255, REMOTE_COMMAND),
-    # our wrapper dies of SIGTERM: 128 + 15
-    "shld": Target("shld", _shld, PROMPT, 143, REMOTE_COMMAND, SHARED_CONNECTION),
+    # our wrapper dies of SIGTERM: 128 + 15. The remote shell is the bash that the tool itself starts on the host (no
+    # `ForceCommand`): the cases run against what a user gets.
+    "shld": Target("shld", _shld, SHLD_PROMPT, 143, None, SHARED_CONNECTION, NO_HISTORY_FILE),
+    # The same client against a `ForceCommand` that gives the test shell and ignores the start command of the tool:
+    # nobody
+    # answers it, so this target shows the fallback that keeps the channel as the session (5 s, the keyboard held).
+    "shld-forced": Target("shld-forced", _shld, PROMPT, 143, REMOTE_COMMAND, SHARED_CONNECTION),
 }
 
 
@@ -195,8 +208,8 @@ def _early_stop(config: Path) -> str:
 
 def lookup_target(name: str) -> Target:
     """The one place that turns `--target` into a Target. Raises ValueError for a name we do not know."""
-    if name == "shld" and not shld_binary().is_file():
-        raise ValueError(f"target 'shld': {shld_binary()} is not a file (build it, or set SHLD_BIN)")
+    if name in ("shld", "shld-forced") and not shld_binary().is_file():
+        raise ValueError(f"target {name!r}: {shld_binary()} is not a file (build it, or set SHLD_BIN)")
     if name in TARGETS:
         return TARGETS[name]
     if name == "early-stop":  # the null control of `run.py --repeat`
@@ -206,7 +219,7 @@ def lookup_target(name: str) -> Target:
         if fault in FAULT_NAMES:
             return _fault_target(fault)
         raise ValueError(f"target {name!r}: unknown fault {fault!r}; known: {', '.join(FAULT_NAMES)}")
-    raise ValueError(f"unknown target {name!r} (known: ssh, ssh-forced, shld, early-stop, fault:<name>)")
+    raise ValueError(f"unknown target {name!r} (known: ssh, ssh-forced, shld, shld-forced, early-stop, fault:<name>)")
 
 
 Check = Callable[[], tuple[bool, str]]

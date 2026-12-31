@@ -418,6 +418,36 @@ def test_a_failed_ssh_dash_G_passes_through_and_its_message_is_not_shown(tmp_pat
     assert json.loads((tmp_path / "report.json").read_text())["argv"] == ["web01"]
 
 
+@pytest.mark.parametrize("option", [["--ir"], ["--no-history"], ["--tmux", "w1"]])
+@pytest.mark.parametrize(
+    "env_extra",
+    [{"text": "remotecommand ls -l\n"}, {"text": "requesttty no\n"}, {"status": "255"}],
+    ids=["remotecommand", "requesttty", "ssh-G-fails"],
+)
+def test_own_options_that_promise_something_end_with_exit_2_when_only_ssh_dash_G_makes_it_pass_through(
+    tmp_path, option, env_extra
+):
+    env = (
+        config_file(tmp_path, "host web01\n" + env_extra["text"])
+        if "text" in env_extra
+        else {"STUB_G_STATUS": env_extra["status"]}
+    )
+    with run_tool(tmp_path, [*option, "web01"], mode="report", env_extra=env) as s:
+        assert s.end() == ("exited", 2), s.received
+        assert b"shld: " + option[0].encode() + b" needs an interactive session on a terminal" in s.received
+    assert len(g_calls(tmp_path)) == 1
+    assert not (tmp_path / "report.json").exists(), "no ssh was started for the user"
+    # null control: the same configuration without the option passes through, and ssh runs
+    other = tmp_path / "without"
+    other.mkdir()
+    env2 = config_file(other, "host web01\n" + env_extra.get("text", "remotecommand ls\n"))
+    with run_tool(other, ["web01"], mode="report", env_extra=env2) as s:
+        assert s.expect(b"UP"), s.received
+        s.type(b"q")
+        assert s.end() == ("exited", 0)
+    assert (other / "report.json").exists()
+
+
 def test_the_escape_character_comes_from_ssh_dash_G(tmp_path):
     # Null control first: the default `~` takes `~^Z` and stops the tool.
     with run_tool(tmp_path, ["web01"], mode="echo") as s:
@@ -462,7 +492,7 @@ def test_no_arguments_is_usage_and_exit_2(tmp_path, stub_dir):
     assert calls(tmp_path) == []
 
 
-NOT_YET = ["--case", "--ir", "--no-record", "--facts", "--no-facts", "--no-history", "--no-filter", "--tmux"]
+NOT_YET = ["--case", "--no-record", "--facts", "--no-facts", "--no-filter"]
 SUBCOMMANDS = ["get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify"]
 
 
