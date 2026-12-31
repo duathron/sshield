@@ -23,7 +23,7 @@ def sshd_pids() -> set[int]:
     found = set()
     for ln in out.stdout.splitlines():
         parts = ln.split(None, 2)
-        if len(parts) == 3 and not parts[1].startswith("Z") and "sshd" in parts[2].split(" ")[0]:
+        if len(parts) == 3 and parts[0].isdigit() and not parts[1].startswith("Z") and "sshd" in parts[2].split(" ")[0]:
             found.add(int(parts[0]))
     return found
 
@@ -80,16 +80,26 @@ def discard_runtime_dirs(made: set[Path]) -> None:
             continue
 
 
+_PS_LINE = re.compile(r"\s*([0-9]+)\s+([0-9]+)\s+(\S+)\s+(.*)")
+
+
+def parse_process_table(out: str) -> dict[int, tuple[int, str, str]]:
+    """The lines of `ps -axo pid=,ppid=,stat=,command=`. A command that holds a line break (another program of the
+    machine, a shell started with a script as its argument) makes more lines than processes: a line that does not
+    start with two numbers and a state belongs to the one before it, and is left out."""
+    table = {}
+    for line in out.splitlines():
+        found = _PS_LINE.fullmatch(line)
+        if found:
+            table[int(found.group(1))] = (int(found.group(2)), found.group(3), found.group(4))
+    return table
+
+
 def process_table() -> dict[int, tuple[int, str, str]]:
     out = subprocess.run(
         ["ps", "-axo", "pid=,ppid=,stat=,command="], capture_output=True, text=True, timeout=10, check=True
     ).stdout
-    table = {}
-    for line in out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4:
-            table[int(parts[0])] = (int(parts[1]), parts[2], parts[3])
-    return table
+    return parse_process_table(out)
 
 
 def below(pid: int) -> list[int]:
