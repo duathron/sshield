@@ -358,10 +358,12 @@ def shld_binary() -> Path:
     return Path(given) if given else REPO / "target" / "debug" / "shld"
 
 
-def client_line(config: Path, tool: str, lang: str, options: tuple[str, ...] = ()) -> str:
+def client_line(config: Path, tool: str, lang: str, options: tuple[str, ...] = (), binary: Path | None = None) -> str:
     """The shell line that starts the client: `tool` is `ssh` or `shld`. LANG and COLORTERM are those of a terminal on
     a good day: the host then gets the locale of its system and the tool the 24-bit colours."""
     env = f"env TERM=xterm-256color COLORTERM=truecolor LANG={lang or 'C'}"
     if tool == "shld":
-        return f"{env} {shlex.quote(str(shld_binary()))} -F {shlex.quote(str(config))} {' '.join(options)} lab"
+        return (
+            f"{env} {shlex.quote(str(binary or shld_binary()))} -F {shlex.quote(str(config))} {' '.join(options)} lab"
+        )
     return f"{env} ssh -F {shlex.quote(str(config))} lab"
