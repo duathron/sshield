@@ -251,6 +251,26 @@ def test_shsu_returns_the_status_of_the_shell_and_ctrl_d_gives_that_of_the_last_
         assert r.wait(b"st=0", 15)
 
 
+def test_an_ifs_of_digits_changes_neither_the_identifier_nor_the_status_of_shsu(tmp_path: Path):
+    with session(tmp_path, sudo="nopasswd") as r:
+        r.say("IFS=0123456789")
+        r.type('set -x; shsu; echo "st=$?"\r')
+        assert r.prompt(30)
+        r.type("exit 7\r")
+        assert r.wait(b"st=7", 15), clean(r.seen()[-400:])
+        assert r.prompt(15)
+        found = re.search(r"REQ;%s\\a' [0-9a-f]{32} ([0-9a-f]{32})", clean(r.seen()))
+        assert found, clean(r.seen())[-600:]
+        # With split words `printf` got no number: the identifier was the same string of zeros each time.
+        assert len(set(found.group(1))) > 4, found.group(1)
+        # Null control: the same without the IFS gives the same answers.
+        r.say("set +x; unset IFS")
+        r.type('shsu; echo "st=$?"\r')
+        assert r.prompt(30)
+        r.type("exit 5\r")
+        assert r.wait(b"st=5", 15)
+
+
 def test_a_wrong_password_once_then_the_right_one(tmp_path: Path):
     with session(tmp_path) as r:
         r.type("shsu\r")

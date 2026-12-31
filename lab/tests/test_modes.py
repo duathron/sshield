@@ -319,6 +319,20 @@ def test_with_no_history_a_prompt_command_of_the_host_cannot_bring_histfile_back
     assert snapshot(s.home / ".bash_history") == before
 
 
+@pytest.mark.parametrize("name", ["alias", "function"])
+@pytest.mark.parametrize("form", ["no ending", "array"])
+def test_with_no_history_an_alias_or_a_function_unset_of_the_host_does_not_break_the_promise(name: str, form: str):
+    own = {"alias": "alias unset=true\n", "function": "unset() { return 0; }\n"}[name]
+    files = {".bash_history": HISTORY, ".bash_profile": own + PC_ENDINGS[form] + "\n"}
+    with session(case_for("--no-history"), files=files, env=NO_HISTFILE, aged=OLD_TIME) as s:
+        before = snapshot(s.home / ".bash_history")
+        ask(s.host, "true")
+        assert rc.value(s.host, "${HISTFILE-unset}") == "unset"
+        type_lines(s.host, ["echo new-1"])
+        leave(s.host)
+    assert snapshot(s.home / ".bash_history") == before
+
+
 # A text that ends in a backslash does not even run by itself in bash (it waits for a next line that is not there).
 @pytest.mark.parametrize("form", ["no ending", "semicolon", "comment"])
 def test_null_control_without_the_option_the_same_prompt_commands_do_set_histfile(form: str):

@@ -47,7 +47,7 @@ shsu() {
         builtin printf 'usage: shsu [-u NAME]\n' >&2
         return 2
     fi
-    builtin printf -v __shld_b '%04x%04x%04x%04x%04x%04x%04x%04x' $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM
+    builtin printf -v __shld_b '%04x%04x%04x%04x%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
     __shld_p=${__shld_part//$__shld_ph/$__shld_b}
     builtin printf '\033]7711;%s;REQ;%s\a' "$__shld_m" "$__shld_b"
     if [[ -n $__shld_u ]]; then
@@ -57,7 +57,7 @@ shsu() {
     fi
     __shld_k=$?
     builtin printf '\033]7711;%s;END\a' "$__shld_m"
-    return $__shld_k
+    return "$__shld_k"
 }
 # Prompt, colours and readline are a function that is read before any start file runs, so that no alias of the host
 # reaches it. Each builtin is called with `builtin`, so that a function of the host with its name does not either (the
@@ -69,8 +69,9 @@ __shld_main() {
     builtin set +eux
     IFS=$' \t\n'
     # --no-history: the history file of the host (the default, or the one a start file named) is read into memory, so
-    # that arrow up finds it, and HISTFILE goes again; a PROMPT_COMMAND of the host gets `unset HISTFILE` as its last
-    # entry. If either is read-only the promise cannot be kept: say so (the tool ends the session) and stop here.
+    # that arrow up finds it, and HISTFILE goes again; a PROMPT_COMMAND of the host gets `"builtin" unset HISTFILE` as
+    # its last entry (quoted and with `builtin`, so that an alias or a function `unset` of the host does not reach it). If
+    # either is read-only the promise cannot be kept: say so (the tool ends the session) and stop here.
     if [[ $__shld_nh == 1 ]]; then
         __shld_hf=${HISTFILE-$__shld_hf}
         builtin unset HISTFILE 2>/dev/null
@@ -88,9 +89,9 @@ __shld_main() {
             # that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash) after the text of the host,
             # which may end in `;` or a comment.
             if [[ $__shld_x == *a* ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
-                PROMPT_COMMAND+=('unset HISTFILE')
+                PROMPT_COMMAND+=('"builtin" unset HISTFILE')
             else
-                PROMPT_COMMAND=$PROMPT_COMMAND$'\n\nunset HISTFILE'
+                PROMPT_COMMAND=$PROMPT_COMMAND$'\n\n"builtin" unset HISTFILE'
             fi
         fi
         if [[ -n $__shld_hf && -r $__shld_hf ]]; then builtin history -r "$__shld_hf"; fi
