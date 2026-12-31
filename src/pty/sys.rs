@@ -751,25 +751,30 @@ pub fn continued_within(pid: Pid, ms: u64) -> bool {
     false
 }
 
-/// A child process that waits until a signal ends it. For the tests.
+/// Wait until a signal comes. For the tests.
 #[cfg(test)]
-pub fn idle_child() -> Pid {
-    let pid = fork().unwrap();
-    if pid == 0 {
-        for sig in [SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGCONT] {
-            let _ = set_default(sig);
-        }
-        alarm_after(60);
-        loop {
-            // SAFETY: `pause` has no precondition; it returns after a handler ran.
-            unsafe { libc::pause() };
+pub fn wait_for_a_signal() {
+    // SAFETY: `pause` has no precondition; it returns after a handler ran.
+    unsafe { libc::pause() };
+}
+
+/// Close every descriptor but 0, 1, 2 and `keep`. A forked child of a test calls it first: it got a copy of what the
+/// other test threads hold. For the tests.
+#[cfg(test)]
+pub fn close_all_but(keep: Fd) {
+    // SAFETY: `sysconf` has no precondition.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = c_int::try_from(limit).unwrap_or(1024).min(65_536);
+    for fd in 3..limit {
+        if fd != keep {
+            close(fd);
         }
     }
-    pid
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::support::{child_ending_with, own_descriptors, test_child};
     use super::*;
     use std::os::fd::AsRawFd;
 
@@ -818,10 +823,7 @@ mod tests {
 
     #[test]
     fn an_ended_child_stays_a_zombie_until_it_is_reaped() {
-        let pid = fork().unwrap();
-        if pid == 0 {
-            exit_now(7);
-        }
+        let pid = child_ending_with(7);
         match peek_child(pid).unwrap() {
             Peek::Ended(status) => assert_eq!(decode(status), Ended::Exit(7)),
             Peek::Stopped => panic!("the child was only expected to end"),
@@ -839,11 +841,13 @@ mod tests {
 
     #[test]
     fn a_child_that_ends_by_a_signal_is_decoded_as_a_signal() {
-        let pid = fork().unwrap();
-        if pid == 0 {
-            let _ = raise(libc::SIGUSR1);
-            exit_now(0);
-        }
+        let pid = test_child(
+            || {},
+            || {
+                let _ = raise(libc::SIGUSR1);
+                0
+            },
+        );
         match peek_child(pid).unwrap() {
             Peek::Ended(status) => assert_eq!(decode(status), Ended::Signal(libc::SIGUSR1)),
             Peek::Stopped => panic!("the child was only expected to end"),
@@ -853,11 +857,13 @@ mod tests {
 
     #[test]
     fn a_stopped_child_is_reported_once_after_consume_stop() {
-        let pid = fork().unwrap();
-        if pid == 0 {
-            let _ = raise(libc::SIGSTOP);
-            exit_now(0);
-        }
+        let pid = test_child(
+            || {},
+            || {
+                let _ = raise(libc::SIGSTOP);
+                0
+            },
+        );
         assert!(matches!(peek_child(pid).unwrap(), Peek::Stopped));
         assert!(consume_stop(pid).unwrap(), "the stop is taken off");
         assert!(!consume_stop(pid).unwrap(), "and there is no second one");
@@ -868,6 +874,7 @@ mod tests {
 
     #[test]
     fn both_pipe_ends_are_close_on_exec() {
+        let _own = own_descriptors();
         let (r, w) = pipe_cloexec().unwrap();
         for fd in [r.as_raw_fd(), w.as_raw_fd()] {
             // SAFETY: F_GETFD takes no pointer.
@@ -878,6 +885,7 @@ mod tests {
 
     #[test]
     fn a_pty_has_both_ends_above_stdio_and_close_on_exec() {
+        let _own = own_descriptors();
         let ws = Winsize(libc::winsize {
             ws_row: 7,
             ws_col: 33,
@@ -897,6 +905,7 @@ mod tests {
 
     #[test]
     fn tcsetattr_sets_and_tcgetattr_reads_back() {
+        let _own = own_descriptors();
         let ws = Winsize(libc::winsize {
             ws_row: 24,
             ws_col: 80,
@@ -919,6 +928,7 @@ mod tests {
 
     #[test]
     fn wake_keeps_errno() {
+        let _own = own_descriptors();
         let (r, w) = pipe_cloexec().unwrap();
         // SAFETY: sets this thread's errno to a known value.
         unsafe { *errno_location() = libc::ENOENT };
@@ -946,13 +956,14 @@ mod tests {
 
     /// A child that ends with status `code` after `ms` milliseconds.
     fn child_ending_in(ms: u32, code: i32) -> Pid {
-        let pid = fork().unwrap();
-        if pid == 0 {
-            // SAFETY: `usleep` has no precondition.
-            unsafe { libc::usleep(ms * 1000) };
-            exit_now(code);
-        }
-        pid
+        test_child(
+            || {},
+            || {
+                // SAFETY: `usleep` has no precondition.
+                unsafe { libc::usleep(ms * 1000) };
+                code
+            },
+        )
     }
 
     fn nonblocking_pipe() -> (OwnedFd, OwnedFd) {
@@ -1003,6 +1014,7 @@ mod tests {
     #[test]
     fn read_once_gives_nothing_for_an_empty_pipe_the_bytes_when_there_are_some_and_an_error_for_a_bad_descriptor()
      {
+        let _own = own_descriptors();
         let (r, w) = nonblocking_pipe();
         let mut b = [0u8; 8];
         assert_eq!(read_once(r.as_raw_fd(), &mut b).unwrap(), None);
@@ -1015,6 +1027,7 @@ mod tests {
 
     #[test]
     fn write_once_gives_nothing_for_a_full_pipe_and_an_error_for_a_bad_descriptor() {
+        let _own = own_descriptors();
         let (_r, w) = nonblocking_pipe();
         let chunk = [7u8; 4096];
         assert!(write_once(w.as_raw_fd(), &chunk).unwrap().is_some());
@@ -1031,6 +1044,7 @@ mod tests {
 
     #[test]
     fn drain_empties_a_pipe_and_returns_at_its_end() {
+        let _own = own_descriptors();
         let (r, w) = nonblocking_pipe();
         write(w.as_raw_fd(), &[1u8; 200]).unwrap();
         drain(r.as_raw_fd());
@@ -1048,6 +1062,7 @@ mod tests {
 
     #[test]
     fn a_read_goes_on_after_a_signal() {
+        let _own = own_descriptors();
         let (r, w) = pipe_cloexec().unwrap();
         let signal = interrupt_me_in(100);
         let writer = std::thread::spawn(move || {
@@ -1081,6 +1096,7 @@ mod tests {
 
     #[test]
     fn poll_waits_without_a_limit_for_a_descriptor_to_be_ready() {
+        let _own = own_descriptors();
         let (r, w) = pipe_cloexec().unwrap();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1098,6 +1114,7 @@ mod tests {
 
     #[test]
     fn poll_comes_back_with_nothing_ready_when_a_signal_comes() {
+        let _own = own_descriptors();
         let (r, _w) = pipe_cloexec().unwrap();
         let signal = interrupt_me_in(100);
         let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
@@ -1108,21 +1125,23 @@ mod tests {
     #[test]
     fn poll_reports_an_error_that_is_no_signal() {
         // More entries than the limit of open descriptors allows: EINVAL. In a child, so that the limit stays.
-        let pid = fork().unwrap();
-        if pid == 0 {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `limit` is a valid `rlimit` that the call fills in.
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-            limit.rlim_cur = 1;
-            // SAFETY: `limit` is a valid `rlimit`; the call only reads it.
-            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
-            let mut fds = [interest(0, libc::POLLIN); 5];
-            let invalid = poll(&mut fds).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
-            exit_now(if invalid { 0 } else { 1 });
-        }
+        let pid = test_child(
+            || {},
+            || {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: `limit` is a valid `rlimit` that the call fills in.
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+                limit.rlim_cur = 1;
+                // SAFETY: `limit` is a valid `rlimit`; the call only reads it.
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+                let mut fds = [interest(0, libc::POLLIN); 5];
+                let invalid = poll(&mut fds).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
+                i32::from(!invalid)
+            },
+        );
         match peek_child(pid).unwrap() {
             Peek::Ended(status) => assert_eq!(decode(status), Ended::Exit(0)),
             Peek::Stopped => panic!("the child was only expected to end"),
@@ -1181,16 +1200,18 @@ mod tests {
     #[test]
     fn the_effective_user_is_what_seteuid_made_it() {
         // Only root can become another user; the test then runs in a child, so that this process stays as it is.
-        let pid = fork().unwrap();
-        if pid == 0 {
-            // SAFETY: `seteuid` has no pointer argument.
-            let changed = unsafe { libc::seteuid(12345) } == 0;
-            exit_now(match (changed, geteuid()) {
-                (true, 12345) => 0,
-                (true, _) => 1,
-                (false, _) => 2, // not root: nothing to look at here
-            });
-        }
+        let pid = test_child(
+            || {},
+            || {
+                // SAFETY: `seteuid` has no pointer argument.
+                let changed = unsafe { libc::seteuid(12345) } == 0;
+                match (changed, geteuid()) {
+                    (true, 12345) => 0,
+                    (true, _) => 1,
+                    (false, _) => 2, // not root: nothing to look at here
+                }
+            },
+        );
         match peek_child(pid).unwrap() {
             Peek::Ended(status) => assert!(matches!(decode(status), Ended::Exit(0 | 2))),
             Peek::Stopped => panic!("the child was only expected to end"),
@@ -1200,6 +1221,7 @@ mod tests {
 
     #[test]
     fn set_nonblocking_sets_the_flag_and_setting_it_again_keeps_it() {
+        let _own = own_descriptors();
         let (r, _w) = pipe_cloexec().unwrap();
         let mut b = [0u8; 4];
         for _ in 0..2 {
@@ -1210,6 +1232,7 @@ mod tests {
 
     #[test]
     fn the_terminal_is_opened_a_second_time_for_a_terminal_and_refused_for_anything_else() {
+        let _own = own_descriptors();
         let (_master, slave) = test_pty(&Winsize::unknown());
         let second = reopen_nonblocking(slave.as_raw_fd()).unwrap();
         assert_ne!(second.as_raw_fd(), slave.as_raw_fd());

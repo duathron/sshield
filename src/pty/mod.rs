@@ -923,7 +923,7 @@ pub fn replace_process(path: &CString, argv: &[CString]) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::support::{in_child, ok_child};
+    use super::support::{idle_child, in_child, ok_child, own_descriptors};
     use super::*;
 
     fn size() -> sys::Winsize {
@@ -932,6 +932,7 @@ mod tests {
 
     #[test]
     fn the_terminal_is_restored_when_the_code_panics() {
+        let _own = own_descriptors();
         let (_master, slave) = sys::test_pty(&size());
         let fd = slave.as_raw_fd();
         let before = sys::tcgetattr(fd).unwrap();
@@ -950,6 +951,7 @@ mod tests {
 
     #[test]
     fn null_control_a_guard_that_never_runs_leaves_the_terminal_raw() {
+        let _own = own_descriptors();
         let (_master, slave) = sys::test_pty(&size());
         let fd = slave.as_raw_fd();
         let before = sys::tcgetattr(fd).unwrap();
@@ -961,6 +963,7 @@ mod tests {
 
     #[test]
     fn leaving_raw_mode_twice_is_harmless_and_does_not_touch_a_changed_terminal() {
+        let _own = own_descriptors();
         let (_master, slave) = sys::test_pty(&size());
         let fd = slave.as_raw_fd();
         let before = sys::tcgetattr(fd).unwrap();
@@ -979,25 +982,23 @@ mod tests {
 
     #[test]
     fn every_caught_signal_goes_back_as_it_was_and_ignored_stays_ignored() {
-        // SIGWINCH is used by no other test of this binary. SIGINT is ignored when the test process was started
-        // by `nohup` or by `&` in `sh`: this test makes it default itself and puts the start state back at the end.
-        let started_with = sys::disposition(sys::SIGINT).unwrap();
-        sys::set_default(sys::SIGINT).unwrap();
-        sys::set_ignored(sys::SIGWINCH).unwrap();
-        let original = Original::read().unwrap();
-        assert!(original.of(sys::SIGWINCH).unwrap().is_ignored());
-        assert!(!original.of(sys::SIGINT).unwrap().is_ignored());
-        sys::set_handler(sys::SIGWINCH, on_signal).unwrap();
-        assert!(
-            !sys::disposition(sys::SIGWINCH).unwrap().is_ignored(),
-            "null control: the handler is in place before the restore"
-        );
-        original.restore_all();
-        let after = sys::disposition(sys::SIGWINCH).unwrap();
-        sys::set_default(sys::SIGWINCH).unwrap();
-        sys::restore(sys::SIGINT, &started_with).unwrap();
-        assert!(after.is_ignored());
-        assert!(original.of(libc::SIGUSR1).is_none());
+        // In a child: the dispositions belong to the process, and every `State` that another test drops puts the
+        // signals of the tool back to what it read when it was made.
+        ok_child(in_child(|| {
+            sys::set_ignored(sys::SIGWINCH).unwrap();
+            let original = Original::read().unwrap();
+            assert!(original.of(sys::SIGWINCH).unwrap().is_ignored());
+            assert!(!original.of(sys::SIGINT).unwrap().is_ignored());
+            sys::set_handler(sys::SIGWINCH, on_signal).unwrap();
+            assert!(
+                !sys::disposition(sys::SIGWINCH).unwrap().is_ignored(),
+                "null control: the handler is in place before the restore"
+            );
+            original.restore_all();
+            assert!(sys::disposition(sys::SIGWINCH).unwrap().is_ignored());
+            assert!(original.of(libc::SIGUSR1).is_none());
+            true
+        }));
     }
 
     #[test]
@@ -1046,17 +1047,19 @@ mod tests {
 
     #[test]
     fn a_signal_in_the_wake_up_pipe_is_a_bit_and_a_byte() {
-        let (r, w) = sys::pipe_cloexec().unwrap();
-        sys::set_nonblocking(r.as_raw_fd()).unwrap();
-        WAKE_FD.store(w.as_raw_fd(), Ordering::SeqCst);
-        PENDING.store(0, Ordering::SeqCst);
-        on_signal(sys::SIGWINCH);
-        assert!(has(PENDING.load(Ordering::SeqCst), sys::SIGWINCH));
-        assert!(!has(PENDING.load(Ordering::SeqCst), sys::SIGTERM));
-        let mut b = [0u8; 4];
-        assert_eq!(sys::read(r.as_raw_fd(), &mut b).unwrap(), 1);
-        WAKE_FD.store(-1, Ordering::SeqCst);
-        PENDING.store(0, Ordering::SeqCst);
+        // In a child: `WAKE_FD` and `PENDING` belong to the process, and every `State` that another test drops sets
+        // `WAKE_FD` back to -1.
+        ok_child(in_child(|| {
+            let (r, w) = sys::pipe_cloexec().unwrap();
+            sys::set_nonblocking(r.as_raw_fd()).unwrap();
+            WAKE_FD.store(w.as_raw_fd(), Ordering::SeqCst);
+            on_signal(sys::SIGWINCH);
+            assert!(has(PENDING.load(Ordering::SeqCst), sys::SIGWINCH));
+            assert!(!has(PENDING.load(Ordering::SeqCst), sys::SIGTERM));
+            let mut b = [0u8; 4];
+            assert_eq!(sys::read(r.as_raw_fd(), &mut b).unwrap(), 1);
+            true
+        }));
     }
 
     // --- a State on real descriptors
@@ -1131,6 +1134,7 @@ mod tests {
 
     #[test]
     fn at_the_start_the_keyboard_the_master_the_reports_and_the_wake_up_pipe_are_polled() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (s, _rig) = rig(&mut sink);
         assert_eq!(
@@ -1147,6 +1151,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_is_read_only_while_it_is_open_ssh_runs_and_less_than_the_limit_waits() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         s.stdin_open = false;
@@ -1167,6 +1172,7 @@ mod tests {
 
     #[test]
     fn the_terminal_is_written_to_only_while_output_waits() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         s.out_q.push(b"x");
@@ -1177,6 +1183,7 @@ mod tests {
     #[test]
     fn the_output_of_ssh_is_read_while_the_master_is_open_the_terminal_is_there_and_less_than_the_limit_waits()
      {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         s.master_open = false;
@@ -1216,6 +1223,7 @@ mod tests {
 
     #[test]
     fn the_master_is_written_to_only_while_input_waits_it_is_open_and_ssh_runs() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         s.in_q.push(b"typed");
@@ -1233,6 +1241,7 @@ mod tests {
 
     #[test]
     fn the_reports_of_the_monitor_are_polled_while_their_pipe_is_open() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         s.events_open = false;
@@ -1252,6 +1261,7 @@ mod tests {
 
     #[test]
     fn the_wake_up_pipe_is_emptied_for_data_and_for_every_kind_of_hang_up_and_not_for_nothing() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         let mut buf = vec![0u8; 64];
@@ -1272,6 +1282,7 @@ mod tests {
 
     #[test]
     fn drain_wake_empties_the_pipe() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         sys::write(s._wake_w.as_raw_fd(), &[1u8; 200]).unwrap();
@@ -1288,7 +1299,8 @@ mod tests {
 
     #[test]
     fn a_report_of_the_monitor_is_read_when_its_pipe_has_data_or_hangs_up() {
-        let child = sys::idle_child();
+        let _own = own_descriptors();
+        let child = idle_child();
         let mut sink = ignore;
         let (mut s, rig) = rig(&mut sink);
         let mut buf = vec![0u8; 64];
@@ -1309,6 +1321,7 @@ mod tests {
     #[test]
     fn output_of_ssh_goes_to_the_sink_and_the_queue_and_input_and_output_are_written_when_the_descriptors_say_so()
      {
+        let _own = own_descriptors();
         let mut seen: Vec<u8> = Vec::new();
         let mut sink = |data: &[u8]| seen.extend_from_slice(data);
         let (mut s, rig) = rig(&mut sink);
@@ -1347,6 +1360,7 @@ mod tests {
 
     #[test]
     fn a_hang_up_on_the_master_is_noticed_as_data_would_be() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, rig) = rig(&mut sink);
         let mut buf = vec![0u8; 64];
@@ -1365,13 +1379,14 @@ mod tests {
 
     #[test]
     fn a_signal_goes_on_to_ssh_as_ssh_gets_it_and_the_tool_remembers_the_first_one() {
+        let _own = own_descriptors();
         for (sig, got) in [
             (libc::SIGTERM, libc::SIGTERM),
             (libc::SIGHUP, libc::SIGHUP),
             (libc::SIGINT, libc::SIGINT),
             (libc::SIGQUIT, libc::SIGTERM),
         ] {
-            let child = sys::idle_child();
+            let child = idle_child();
             let mut sink = ignore;
             let (mut s, _rig) = rig(&mut sink);
             s.ssh = Some(child);
@@ -1392,7 +1407,8 @@ mod tests {
 
     #[test]
     fn after_the_end_of_ssh_a_signal_only_cuts_the_wait_short() {
-        let child = sys::idle_child();
+        let _own = own_descriptors();
+        let child = idle_child();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
         s.ssh = Some(child);
@@ -1410,9 +1426,10 @@ mod tests {
 
     #[test]
     fn the_pid_of_ssh_gets_the_signal_that_came_before_it_was_known_and_nothing_else() {
+        let _own = own_descriptors();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
-        let child = sys::idle_child();
+        let child = idle_child();
         s.killed = libc::SIGTERM;
         s.on_event(EV_PID, child).unwrap();
         assert_eq!(s.ssh, Some(child));
@@ -1421,7 +1438,7 @@ mod tests {
             Some(sys::Ended::Signal(libc::SIGTERM))
         );
         // Nothing came: a stopped ssh is not continued by the report of its pid.
-        let stopped = sys::idle_child();
+        let stopped = idle_child();
         sys::kill(stopped, libc::SIGSTOP).unwrap();
         assert!(matches!(
             sys::peek_child(stopped).unwrap(),
@@ -1441,6 +1458,7 @@ mod tests {
 
     #[test]
     fn the_end_of_ssh_is_noted_typed_input_is_dropped_and_the_monitor_is_let_go() {
+        let _own = own_descriptors();
         let (_r, w) = sys::pipe_cloexec().unwrap();
         let mut sink = ignore;
         let (mut s, _rig) = rig(&mut sink);
@@ -1590,6 +1608,7 @@ mod tests {
 
     #[test]
     fn the_monitor_does_not_let_ssh_go_before_the_main_process_has_read_the_end() {
+        let _own = own_descriptors();
         let (r, w) = sys::pipe_cloexec().unwrap();
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = closed.clone();
@@ -1610,6 +1629,7 @@ mod tests {
 
     #[test]
     fn a_report_is_eight_bytes_and_a_report_that_cannot_be_written_says_so() {
+        let _own = own_descriptors();
         let (r, w) = sys::pipe_cloexec().unwrap();
         assert!(send_event(w.as_raw_fd(), EV_STOP, 7));
         let mut got = [0u8; 16];
