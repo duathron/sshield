@@ -1,0 +1,625 @@
+//! The start command that opens bash on the host without a file there, and the payload that it reads.
+//!
+//! The command is run by the login shell of the user (sh, dash, bash, zsh, ksh, csh, tcsh, fish): it is one `exec sh -c '…'`
+//! with single quotes and no single quote inside. It starts `bash`, tells the tool that it is ready (`RDY`), reads the
+//! payload (Base64, no line break) from the terminal, confirms the length of what it decoded (`ACK`) and starts the last
+//! shell with the payload as its rc from a pipe. Why the shell cannot be started, the command says in `NO:<reason>`.
+//!
+//! The payload is ASCII: a head of assignments made here, then `rc.bash`. Only checked values reach it: numbers, hex
+//! identifiers, the checked name of a `tmux` session and the characters of the colour table.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt::Write;
+use std::io;
+
+use crate::runtime_dir::random_bytes;
+use crate::theme::{Depth, Rgb, Sign, Theme, foreground};
+
+const RC: &str = include_str!("rc.bash");
+
+/// The number of digits of the length of the payload in the bash part. Fixed, so that a payload which holds the bash
+/// part (and so its own length) does not change its length when the number is filled in.
+const LENGTH_WIDTH: usize = 8;
+
+/// The `PATH` of the clean environment of `--ir`.
+const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// 128 random bits as 32 lower-case hex digits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Id(String);
+
+impl Id {
+    pub fn random() -> io::Result<Id> {
+        Ok(Id::from_bytes(&random_bytes::<16>()?))
+    }
+
+    fn from_bytes(bytes: &[u8; 16]) -> Id {
+        let mut text = String::with_capacity(32);
+        for byte in bytes {
+            // Writing to a `String` cannot fail.
+            let _ = write!(text, "{byte:02x}");
+        }
+        Id(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub struct Modes {
+    /// Incident response: a clean environment, no start files of the host, the history of the host kept whole.
+    pub ir: bool,
+    /// The shell writes no history on the host.
+    pub no_history: bool,
+    /// The name of a `tmux` session to open first. Checked again by `build`.
+    pub tmux: Option<String>,
+}
+
+pub struct Bootstrap {
+    /// What `ssh` runs on the host.
+    pub command: OsString,
+    /// What the tool sends after `RDY`: Base64, one line without the line break.
+    pub payload: Vec<u8>,
+    /// The length of what bash reads from it, as bash counts it (`${#p}`).
+    pub decoded_len: usize,
+    /// `B`: in the command, so known to the host. Only says that the command is ready.
+    pub ready: Id,
+    /// `M`: only in the payload. Marks the lines of the shell that the tool may trust.
+    pub mark: Id,
+}
+
+/// The name of a `tmux` session: `[A-Za-z0-9_-]+`, nothing else (it goes into the payload as it is).
+pub fn tmux_name(name: &OsStr) -> Option<String> {
+    let text = name.to_str()?;
+    let valid = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    valid.then(|| text.to_string())
+}
+
+pub fn build(modes: &Modes, theme: &Theme, depth: Depth) -> io::Result<Bootstrap> {
+    let ids = [Id::random()?, Id::random()?, Id::random()?];
+    let [ready, mark, session] = ids;
+    assemble(modes, theme, depth, ready, mark, &session)
+}
+
+/// `build` with the three identifiers given.
+fn assemble(
+    modes: &Modes,
+    theme: &Theme,
+    depth: Depth,
+    ready: Id,
+    mark: Id,
+    session: &Id,
+) -> io::Result<Bootstrap> {
+    let tmux = match &modes.tmux {
+        Some(name) => Some(tmux_name(OsStr::new(name)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid tmux session name")
+        })?),
+        None => None,
+    };
+    let text = payload_text(modes, tmux.as_deref(), theme, depth, &mark);
+    let payload = base64(text.as_bytes());
+    // `p=$(…)` takes the line breaks off the end.
+    let decoded_len = text.trim_end_matches('\n').len();
+    let command = start_command(modes, &ready, session, payload.len())?;
+    Ok(Bootstrap {
+        command: OsString::from(command),
+        payload,
+        decoded_len,
+        ready,
+        mark,
+    })
+}
+
+/// The payload before Base64: assignments, then the rc. ASCII only; the colours and signs as `$'\ooo'` (bash 3.2 has no
+/// `\u`).
+fn payload_text(
+    modes: &Modes,
+    tmux: Option<&str>,
+    theme: &Theme,
+    depth: Depth,
+    mark: &Id,
+) -> String {
+    let flag = |on: bool| if on { "1" } else { "0" };
+    let colour = |rgb: Rgb| ansi_c(foreground(depth, rgb).as_deref().unwrap_or(""));
+    let sign = |s: Sign| (ansi_c(s.utf8), ansi_c(s.ascii));
+    let (top, top_ascii) = sign(theme.top);
+    let (bottom, bottom_ascii) = sign(theme.bottom);
+    let off = if depth == Depth::None { "" } else { "\x1b[0m" };
+    let mut text = String::new();
+    for (name, value) in [
+        ("__m", mark.as_str().to_string()),
+        ("__ir", flag(modes.ir).to_string()),
+        ("__nh", flag(modes.no_history).to_string()),
+        ("__tmux", tmux.unwrap_or("").to_string()),
+        ("__c_user", colour(theme.user)),
+        ("__c_host", colour(theme.host)),
+        ("__c_path", colour(theme.path)),
+        ("__c_frame", colour(theme.frame)),
+        ("__c_alarm", colour(theme.alarm)),
+        ("__c_off", ansi_c(off)),
+        ("__s_top", top),
+        ("__s_top_ascii", top_ascii),
+        ("__s_bottom", bottom),
+        ("__s_bottom_ascii", bottom_ascii),
+    ] {
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(text, "{name}={value}");
+    }
+    text.push_str(RC);
+    text
+}
+
+/// `$'…'` for bash: every byte that is not a letter or a digit as three octal digits. Bash 3.2 reads this, and the
+/// result holds no quote, no backslash-letter and no byte above 0x7e.
+fn ansi_c(text: &str) -> String {
+    let mut out = String::from("$'");
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            out.push(char::from(byte));
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "\\{byte:03o}");
+        }
+    }
+    out.push('\'');
+    out
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base64 (RFC 4648, with `=`), no line break.
+fn base64(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| chunk.get(i).copied().unwrap_or(0));
+        let bits = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(bits >> shift & 0x3f) as usize]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+    out
+}
+
+/// The digits of the length for the bash part, `None` when they do not fit in `LENGTH_WIDTH`.
+fn length_field(length: usize) -> Option<String> {
+    let digits = format!("{length:0LENGTH_WIDTH$}");
+    (digits.len() == LENGTH_WIDTH).then_some(digits)
+}
+
+/// The part that runs in bash, as the text for `bash -c '…'`: it holds no single quote. Both the start command and the
+/// rc of a later shell use it, so it is made here only. The line `RDY` asks for the payload (`length` bytes of Base64), `ACK`
+/// reports what bash decoded, then the last shell starts with the payload as its rc: from bash 4 on as `ENV` of a
+/// shell in POSIX mode (the rc switches back at once), on bash 3 as `--rcfile`. With `ir`, bash 3 is refused before
+/// anything is read: `--rcfile` reads `/etc/bash.bashrc` on some systems, which `ir` must not run.
+pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool) -> io::Result<String> {
+    let length = length_field(length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the payload is too long"))?;
+    let b = ready.as_str();
+    let four = r#"[ "${BASH_VERSINFO[0]}" -ge 4 ]"#;
+    let refuse = if ir {
+        format!(r#"{four} || {{ printf "\001SHD:{b}:NO:bash3\001"; exit 1; }}; "#)
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        r#"{refuse}s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; p=$(head -c {length} | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; if {four}; then ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; exec bash --rcfile <(printf %s "$p") -i"#
+    ))
+}
+
+/// The text of `text` inside `"…"` of `sh`.
+fn in_double_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `env -i` with exactly the variables of `--ir` and the clean `PATH`, and a space after it.
+fn clean_environment(session: &Id) -> String {
+    format!(
+        r#"env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" TERM="$TERM" LANG="$LANG" SSH_CONNECTION="$SSH_CONNECTION" SSHIELD_SESSION={} PATH={CLEAN_PATH} "#,
+        session.as_str()
+    )
+}
+
+/// The choice of the shell, in one place. In this order: a trial start of bash (`bash -c :`, because `command -v` finds
+/// a bash that is locked or broken), `base64`, `/dev/fd` (without it bash would make a named pipe in `/tmp` for `<(…)`).
+/// The first that fails gives its name as the reason, `NO:bash`, `NO:base64` or `NO:fd`. After that the login shell of
+/// the user runs; with `ir` or `no_history` nothing runs, because their promise cannot be kept without this bash.
+/// `SSHIELD_SESSION` is exported to every shell that this command starts.
+fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::Result<String> {
+    let pre = if modes.ir {
+        clean_environment(session)
+    } else {
+        String::new()
+    };
+    let part = in_double_quotes(&bash_part(ready, length, modes.ir)?);
+    let b = ready.as_str();
+    let s = session.as_str();
+    let after = if modes.ir || modes.no_history {
+        "exit 1"
+    } else {
+        r#"exec "${SHELL:-/bin/sh}" -l"#
+    };
+    Ok(format!(
+        r#"exec sh -c 'SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::CATPPUCCIN;
+    use std::process::Command;
+
+    fn modes(ir: bool, no_history: bool, tmux: Option<&str>) -> Modes {
+        Modes {
+            ir,
+            no_history,
+            tmux: tmux.map(str::to_string),
+        }
+    }
+
+    fn id(fill: u8) -> Id {
+        Id::from_bytes(&[fill; 16])
+    }
+
+    fn made(m: &Modes, depth: Depth) -> Bootstrap {
+        assemble(m, &CATPPUCCIN, depth, id(0x11), id(0x22), &id(0x33)).unwrap()
+    }
+
+    fn text(b: &Bootstrap) -> String {
+        String::from_utf8(b.command.clone().into_vec()).unwrap()
+    }
+
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn base64_matches_the_vectors_of_rfc_4648() {
+        for (plain, coded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(plain.as_bytes()), coded.as_bytes(), "{plain:?}");
+        }
+        // The two characters that differ from the URL alphabet, and every value of a byte once.
+        assert_eq!(base64(&[0xfb, 0xff]), b"+/8=");
+        let all: Vec<u8> = (0..=255).collect();
+        let coded = base64(&all);
+        assert!(coded.iter().all(|b| ALPHABET.contains(b) || *b == b'='));
+        assert_eq!(coded.len(), 344);
+        assert_eq!(&coded[..8], b"AAECAwQF");
+    }
+
+    #[test]
+    fn an_identifier_is_32_lower_case_hex_digits_and_two_differ() {
+        let a = Id::random().unwrap();
+        let b = Id::random().unwrap();
+        assert_ne!(a, b);
+        for one in [&a, &b] {
+            assert_eq!(one.as_str().len(), 32);
+            assert!(
+                one.as_str()
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            );
+        }
+        assert_eq!(
+            Id::from_bytes(&[
+                0x00, 0x01, 0x0a, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xab, 0xcd
+            ])
+            .as_str(),
+            "00010aff00000000000000000000abcd"
+        );
+    }
+
+    #[test]
+    fn build_makes_three_different_identifiers_each_time() {
+        let m = modes(false, false, None);
+        let one = build(&m, &CATPPUCCIN, Depth::TrueColor).unwrap();
+        let two = build(&m, &CATPPUCCIN, Depth::TrueColor).unwrap();
+        assert_ne!(one.ready, two.ready);
+        assert_ne!(one.mark, two.mark);
+        assert_ne!(one.ready, one.mark);
+        assert_ne!(one.command, two.command);
+        assert_ne!(one.payload, two.payload);
+    }
+
+    #[test]
+    fn a_tmux_name_is_letters_digits_underscore_and_hyphen_only() {
+        for good in ["a", "work", "A-b_9", "0"] {
+            assert_eq!(tmux_name(OsStr::new(good)).as_deref(), Some(good));
+        }
+        for bad in [
+            "", "$(id)", "a;b", "a b", "a\nb", "a\n", "\n", "a.b", "a:b", "`id`", "a'b", "a\"b",
+            "ä", "a/b", "a|b", "a&b", "a\0b",
+        ] {
+            assert_eq!(tmux_name(OsStr::new(bad)), None, "{bad:?}");
+        }
+        assert_eq!(tmux_name(OsStr::new("-")).as_deref(), Some("-"));
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(tmux_name(OsStr::from_bytes(&[0xff])), None);
+    }
+
+    #[test]
+    fn build_refuses_a_tmux_name_that_was_not_checked() {
+        for bad in ["$(id)", "a;b", "", "a\nb"] {
+            let result = build(&modes(false, false, Some(bad)), &CATPPUCCIN, Depth::None);
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput),
+                "{bad:?}"
+            );
+        }
+        let ok = made(&modes(false, false, Some("work-1")), Depth::None);
+        let decoded = String::from_utf8(decode(&ok.payload)).unwrap();
+        assert!(decoded.contains("\n__tmux=work-1\n"));
+        let none = made(&modes(false, false, None), Depth::None);
+        assert!(
+            String::from_utf8(decode(&none.payload))
+                .unwrap()
+                .contains("\n__tmux=\n")
+        );
+    }
+
+    /// The decoding of the system, not the function under test.
+    fn decode(payload: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new("base64")
+            .arg("-d")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let data = payload.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&data));
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    #[test]
+    fn the_payload_is_ascii_without_a_line_break_and_decodes_to_the_head_and_the_rc() {
+        for (m, depth) in [
+            (modes(false, false, None), Depth::TrueColor),
+            (modes(true, false, None), Depth::Ansi256),
+            (modes(false, true, Some("t_1")), Depth::None),
+        ] {
+            let b = made(&m, depth);
+            assert!(b.payload.is_ascii());
+            assert!(!b.payload.contains(&b'\n') && !b.payload.contains(&b'\r'));
+            let decoded = decode(&b.payload);
+            assert!(decoded.is_ascii());
+            let decoded = String::from_utf8(decoded).unwrap();
+            assert!(decoded.ends_with(RC));
+            assert!(decoded.starts_with(&format!("__m={}\n", b.mark.as_str())));
+            assert!(RC.ends_with('\n') && !RC.ends_with("\n\n"));
+            // What `$(…)` gives: the line break at the end is gone.
+            assert_eq!(b.decoded_len, decoded.len() - 1);
+            assert_eq!(b.decoded_len, decoded.trim_end_matches('\n').len());
+        }
+    }
+
+    #[test]
+    fn the_head_carries_the_modes_the_colours_and_both_forms_of_each_sign() {
+        let all = String::from_utf8(decode(
+            &made(&modes(true, false, None), Depth::TrueColor).payload,
+        ))
+        .unwrap();
+        let head: Vec<&str> = all.lines().take(14).collect();
+        assert_eq!(head[1], "__ir=1");
+        assert_eq!(head[2], "__nh=0");
+        assert_eq!(head[3], "__tmux=");
+        // Mauve as 24 bit: ESC [ 3 8 ; 2 ; 203 ; 166 ; 247 m
+        assert_eq!(
+            head[4],
+            r"__c_user=$'\033\13338\0732\073203\073166\073247m'"
+        );
+        assert_eq!(head[9], r"__c_off=$'\033\1330m'");
+        assert_eq!(head[10], r"__s_top=$'\342\225\255\342\224\200'");
+        assert_eq!(head[11], r"__s_top_ascii=$'\053\055'");
+        assert_eq!(
+            head[12],
+            r"__s_bottom=$'\342\225\260\342\224\200\342\235\257'"
+        );
+        assert_eq!(head[13], r"__s_bottom_ascii=$'\053\055\076'");
+        let nh = String::from_utf8(decode(
+            &made(&modes(false, true, None), Depth::None).payload,
+        ))
+        .unwrap();
+        assert!(nh.contains("\n__ir=0\n__nh=1\n"));
+        // No colours at all: the values are empty and so is the reset.
+        for name in [
+            "__c_user",
+            "__c_host",
+            "__c_path",
+            "__c_frame",
+            "__c_alarm",
+            "__c_off",
+        ] {
+            assert!(nh.contains(&format!("\n{name}=$''\n")), "{name}");
+        }
+    }
+
+    #[test]
+    fn ansi_c_writes_every_byte_but_letters_and_digits_in_octal() {
+        assert_eq!(ansi_c(""), "$''");
+        assert_eq!(ansi_c("aZ09"), "$'aZ09'");
+        assert_eq!(ansi_c("a b'\\\n"), r"$'a\040b\047\134\012'");
+        assert_eq!(ansi_c("\u{276f}"), r"$'\342\235\257'");
+    }
+
+    #[test]
+    fn the_length_has_a_fixed_width_and_the_bash_part_keeps_its_length() {
+        let ready = id(0x11);
+        assert_eq!(length_field(0).as_deref(), Some("00000000"));
+        assert_eq!(length_field(1234).as_deref(), Some("00001234"));
+        assert_eq!(length_field(99_999_999).as_deref(), Some("99999999"));
+        assert_eq!(length_field(100_000_000), None);
+        for ir in [false, true] {
+            let short = bash_part(&ready, 7, ir).unwrap();
+            let long = bash_part(&ready, 99_999_999, ir).unwrap();
+            assert_eq!(short.len(), long.len());
+            assert!(short.contains("head -c 00000007 |"));
+            assert!(long.contains("head -c 99999999 |"));
+            assert!(bash_part(&ready, 100_000_000, ir).is_err());
+        }
+    }
+
+    #[test]
+    fn the_bash_part_holds_no_single_quote_no_line_break_and_no_history_character() {
+        for ir in [false, true] {
+            let part = bash_part(&id(0x44), 1234, ir).unwrap();
+            assert!(part.is_ascii());
+            assert!(!part.contains(['\'', '\n', '!']), "{part}");
+            assert_eq!(part.contains("NO:bash3"), ir);
+            assert!(part.contains(&format!("SHD:{}:RDY", "44".repeat(16))));
+            assert!(part.contains(&format!("SHD:{}:ACK:${{#p}}", "44".repeat(16))));
+            // The refusal of bash 3 comes first, before anything is read from the terminal.
+            if ir {
+                assert!(part.find("NO:bash3") < part.find("stty raw"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_command_is_one_exec_sh_with_two_single_quotes_and_nothing_a_shell_would_change() {
+        for (m, depth) in [
+            (modes(false, false, None), Depth::TrueColor),
+            (modes(true, false, None), Depth::Ansi256),
+            (modes(false, true, Some("t")), Depth::None),
+        ] {
+            let command = text(&made(&m, depth));
+            assert!(command.starts_with("exec sh -c '") && command.ends_with('\''));
+            assert_eq!(command.matches('\'').count(), 2, "{command}");
+            assert!(command.is_ascii());
+            assert!(!command.contains(['\n', '\r', '!']));
+            // The payload and the mark are not in it.
+            assert!(!command.contains(&"22".repeat(16)));
+            assert!(command.contains(&"11".repeat(16)));
+            assert!(command.contains(&format!("SSHIELD_SESSION={}", "33".repeat(16))));
+        }
+    }
+
+    #[test]
+    fn the_checks_come_in_the_order_bash_base64_fd_and_each_names_its_reason() {
+        let command = text(&made(&modes(false, false, None), Depth::None));
+        let at = |needle: &str| command.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("R=bash;") < at("bash -c : >/dev/null 2>&1"));
+        assert!(at("bash -c : >/dev/null 2>&1") < at("R=base64;"));
+        assert!(at("R=base64;") < at("command -v base64"));
+        assert!(at("command -v base64") < at("R=fd;"));
+        assert!(at("R=fd;") < at("[ -e /dev/fd/0 ]"));
+        assert!(at("[ -e /dev/fd/0 ]") < at("exec bash -c \""));
+        assert!(at("exec bash -c \"") < at(":NO:$R"));
+        assert!(!command.contains("command -v bash"));
+    }
+
+    #[test]
+    fn after_a_refusal_the_login_shell_runs_but_with_ir_or_no_history_nothing_does() {
+        let login = r#"exec "${SHELL:-/bin/sh}" -l"#;
+        let plain = text(&made(&modes(false, false, Some("a")), Depth::None));
+        assert!(plain.ends_with(&format!("; {login}'")));
+        assert!(!plain.contains("exit 1"));
+        for m in [
+            modes(true, false, None),
+            modes(false, true, None),
+            modes(true, true, None),
+        ] {
+            let strict = text(&made(&m, Depth::None));
+            assert!(strict.ends_with("; exit 1'"), "{strict}");
+            assert!(!strict.contains("${SHELL:-/bin/sh}"));
+        }
+    }
+
+    #[test]
+    fn only_ir_starts_with_a_clean_environment_and_each_start_of_bash_in_it() {
+        let plain = text(&made(&modes(false, true, None), Depth::None));
+        assert!(!plain.contains("env -i"));
+        let ir = text(&made(&modes(true, false, None), Depth::None));
+        let clean = format!(
+            r#"env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" TERM="$TERM" LANG="$LANG" SSH_CONNECTION="$SSH_CONNECTION" SSHIELD_SESSION={} PATH=/usr/sbin:/usr/bin:/sbin:/bin "#,
+            "33".repeat(16)
+        );
+        // The trial start, the check of base64 and the bash part: three starts, none without it.
+        assert_eq!(ir.matches(&clean).count(), 3, "{ir}");
+        assert!(ir.contains(&format!("if {clean}bash -c : >/dev/null")));
+        assert!(ir.contains(&format!("if {clean}sh -c \"command -v base64")));
+        assert!(ir.contains(&format!("exec {clean}bash -c \"")));
+        assert!(ir.contains("NO:bash3"));
+        assert!(!plain.contains("NO:bash3"));
+    }
+
+    #[test]
+    fn the_bash_part_comes_out_of_double_quotes_of_sh_as_it_went_in() {
+        let part = bash_part(&id(0x55), 4321, true).unwrap();
+        let quoted = in_double_quotes(&part);
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf %s \"{quoted}\""))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), part);
+        // Null control: without the quoting `sh` changes the text.
+        let raw = Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf %s \"{part}\""))
+            .output()
+            .unwrap();
+        assert_ne!(String::from_utf8_lossy(&raw.stdout), part);
+        assert_eq!(in_double_quotes(r#"a\"$`b"#), r#"a\\\"\$\`b"#);
+        assert_eq!(in_double_quotes("plain ${x}"), "plain \\${x}");
+    }
+
+    /// Writes the commands and payloads of four modes to `target/bootstrap-dump/`, where the lab tests with real shells
+    /// (`lab/tests/test_bootstrap_command.py`) read them; the container of the lab cannot run `cargo`.
+    #[test]
+    fn the_lab_gets_a_command_and_a_payload_for_each_mode() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bootstrap-dump");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, m, depth) in [
+            ("plain", modes(false, false, None), Depth::TrueColor),
+            ("ir", modes(true, false, None), Depth::Ansi256),
+            ("no-history", modes(false, true, None), Depth::None),
+            (
+                "tmux",
+                modes(false, false, Some("work-1")),
+                Depth::TrueColor,
+            ),
+        ] {
+            let b = build(&m, &CATPPUCCIN, depth).unwrap();
+            std::fs::write(dir.join(format!("{name}.command")), b.command.into_vec()).unwrap();
+            std::fs::write(dir.join(format!("{name}.payload")), &b.payload).unwrap();
+            let part = bash_part(&b.ready, b.payload.len(), m.ir).unwrap();
+            std::fs::write(dir.join(format!("{name}.part")), part).unwrap();
+            let meta = format!(
+                "{}\n{}\n{}\n",
+                b.ready.as_str(),
+                b.mark.as_str(),
+                b.decoded_len
+            );
+            // Last: a reader that finds this file finds the other two complete.
+            std::fs::write(dir.join(format!("{name}.meta")), meta).unwrap();
+        }
+    }
+}

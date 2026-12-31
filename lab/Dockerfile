@@ -8,7 +8,8 @@
 # The digest is the multi-arch index of debian:trixie-slim, so the host architecture is picked at build time.
 # gcc and libc6-dev compile the C witness of the pass-through test (lab/tests/stub_exec.c); rsync is one of the tools
 # that start ssh themselves (lab/tests/test_d1_tools.py). tmux, vim and less are for the screen comparison
-# (lab/screens.py).
+# (lab/screens.py). csh, tcsh, ksh and fish are login shells of the host in the tests of the start command
+# (lab/tests/test_bootstrap_command.py); sh is dash, bash and zsh are here already.
 # The tag stays next to the digest so that Dependabot (docker ecosystem, /lab) can propose a newer index.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
@@ -18,6 +19,7 @@ RUN apt-get update \
         openssh-server openssh-client zsh git python3 procps python3-pytest python3-pytest-timeout \
         gcc libc6-dev rsync \
         tmux vim less \
+        csh tcsh ksh fish \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd
 

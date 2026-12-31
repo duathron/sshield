@@ -1,10 +1,15 @@
 mod args;
+// The session code does not use the start command and the colour table yet; the next change connects them.
+#[allow(dead_code)]
+mod bootstrap;
 mod login;
 mod pty;
 mod runtime_dir;
 mod ssh;
 #[cfg(test)]
 mod testdir;
+#[allow(dead_code)]
+mod theme;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::IsTerminal;
