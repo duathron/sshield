@@ -21,7 +21,9 @@ and the status is STUB_G_STATUS (default 0).
 
 The other calls around a session are answered too, in every mode: the login (`-fN`) is appended to `login-calls` and
 does what STUB_LOGIN says (see `login`; by default it ends with status 0), `-O check` ends with STUB_CHECK (default 0),
-`-O exit` with status 0. The modes are what the session call does.
+`-O exit` with status 0. Both write `check-called` / `exit-called` first; STUB_CHECK_HANG and STUB_EXIT_HANG (seconds)
+hold the answer back, and `exit-done` is written only when `-O exit` was allowed to finish. The modes are what the
+session call does. With STUB_SOCKET the login leaves a socket at the control path: the tool has a connection to end.
 """
 
 from __future__ import annotations
@@ -111,6 +113,10 @@ def answer_g(directory: Path) -> int:
 def login(directory: Path) -> int:
     """STUB_LOGIN: empty (success), `exit:N`, `die:SIG`, or `wait` (as at a prompt, until SIGTERM or SIGHUP)."""
     (directory / "login-term").write_text(os.environ.get("TERM", ""))
+    if os.environ.get("STUB_SOCKET"):  # a shared connection that the tool must end with `-O exit`
+        import socket
+
+        socket.socket(socket.AF_UNIX).bind(sys.argv[sys.argv.index("-S") + 1])
     what, _, number = os.environ.get("STUB_LOGIN", "").partition(":")
     if what == "exit":
         return int(number)
@@ -133,6 +139,17 @@ def login(directory: Path) -> int:
     return 0
 
 
+def control(directory: Path, request: str) -> int:
+    """`-O check` and `-O exit`: `<request>-called` is written first. STUB_CHECK_HANG / STUB_EXIT_HANG (seconds)
+    hold the answer back. `exit-done` is written only when the call was not cut short."""
+    (directory / f"{request}-called").write_text("1")
+    time.sleep(float(os.environ.get(f"STUB_{request.upper()}_HANG", "0")))
+    if request == "exit":
+        (directory / "exit-done").write_text("1")
+        return 0
+    return int(os.environ.get("STUB_CHECK", "0"))
+
+
 def main() -> int:
     mode = os.environ.get("STUB_MODE", "exit")
     arg = os.environ.get("STUB_ARG", "")
@@ -140,7 +157,7 @@ def main() -> int:
     if "-G" in sys.argv[1:]:
         return answer_g(directory)
     if sys.argv[1:4] == ["-F", "/dev/null", "-S"]:  # the tool's own `-O check` and `-O exit`
-        return int(os.environ.get("STUB_CHECK", "0")) if "check" in sys.argv else 0
+        return control(directory, "check" if "check" in sys.argv else "exit")
     if sys.argv[1:3] == ["-M", "-S"]:
         with (directory / "login-calls").open("a") as calls:
             calls.write(json.dumps(sys.argv[1:]) + "\n")

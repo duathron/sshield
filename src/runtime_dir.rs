@@ -197,7 +197,7 @@ fn remove_leftover(path: &Path, uid: u32, ssh: Option<&Path>) -> io::Result<()> 
         })
     });
     if let (true, true, Some(ssh)) = (is_socket, only_known, ssh) {
-        ssh::control(ssh, &socket, "exit", EXIT_LIMIT);
+        ssh::control(ssh, &socket, "exit", EXIT_LIMIT, ssh::Wait::ToTheEnd);
     }
     remove(path, &dir);
     Ok(())
@@ -261,6 +261,11 @@ mod tests {
 
     fn name(hex: &str) -> String {
         format!("sshield-{}-{hex}", crate::pty::sys::geteuid())
+    }
+
+    #[test]
+    fn the_connection_of_a_leftover_gets_two_seconds_to_end() {
+        assert_eq!(EXIT_LIMIT, Duration::from_secs(2));
     }
 
     #[test]

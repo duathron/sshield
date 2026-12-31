@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::pty::killed;
+
 /// The first executable file called `ssh` in an absolute directory of PATH that is not this program itself (same device
 /// and inode: a link `ssh` that leads to `shld` would otherwise start itself again for ever). The error is the text
 /// to tell the user.
@@ -48,10 +50,19 @@ pub fn configuration(ssh: &Path, ssh_args: &[OsString], host: &OsStr) -> Option<
     output.status.success().then_some(output.stdout)
 }
 
+/// Whether a signal that asks the tool to end cuts the wait of `control` short.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    UntilSignal,
+    ToTheEnd,
+}
+
 /// `ssh -S <socket> -O <request>` against a shared connection, with a time limit. No configuration file is read (nothing
 /// of the user's, a `Match exec` for one, runs again), nothing reaches the terminal, and a process group of its own keeps
-/// Ctrl-C and Ctrl-Z of the terminal away from it. True when `ssh` ended with status 0 in time.
-pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration) -> bool {
+/// Ctrl-C and Ctrl-Z of the terminal away from it. True when `ssh` ended with status 0 in time. With
+/// `Wait::UntilSignal` a signal that asks the tool to end cuts the wait short (false); with `Wait::ToTheEnd` it does
+/// not: the clean-up after a signal needs the call.
+pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration, wait: Wait) -> bool {
     let spawned = Command::new(ssh)
         .args(["-F", "/dev/null", "-S"])
         .arg(socket)
@@ -68,6 +79,7 @@ pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration) -> boo
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
+            Ok(None) if wait == Wait::UntilSignal && killed().is_some() => break,
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
             _ => break,
         }
@@ -80,6 +92,7 @@ pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn find_in_finds_a_program_that_exists_and_not_one_that_does_not() {
@@ -87,6 +100,49 @@ mod tests {
         // `sh` exists on every system this tool supports.
         assert!(find_in(OsStr::new("/bin:/usr/bin"), "sh", own).is_some());
         assert!(find_in(OsStr::new("/bin:/usr/bin"), "no-such-program-for-shld", own).is_none());
+    }
+
+    /// A program in a directory of its own that stands in for `ssh`: it runs `body` as a shell script.
+    fn stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        let dir = PathBuf::from(format!("/tmp/shl-ssh-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("ssh");
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, program)
+    }
+
+    #[test]
+    fn control_answers_by_the_status_of_ssh() {
+        let (dir, ok) = stand_in("ok", "exit 0");
+        let (dir2, failing) = stand_in("failing", "exit 1");
+        let socket = dir.join("s");
+        let limit = Duration::from_secs(20);
+        assert!(control(&ok, &socket, "check", limit, Wait::ToTheEnd));
+        assert!(!control(&failing, &socket, "check", limit, Wait::ToTheEnd));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn control_gives_up_on_an_ssh_that_hangs_when_the_limit_has_passed() {
+        let (dir, hanging) = stand_in("hang", "exec sleep 60");
+        let started = Instant::now();
+        let limit = Duration::from_millis(300);
+        assert!(!control(
+            &hanging,
+            &dir.join("s"),
+            "check",
+            limit,
+            Wait::ToTheEnd
+        ));
+        let waited = started.elapsed();
+        assert!(waited >= limit, "{waited:?}: not before the limit");
+        assert!(
+            waited < Duration::from_secs(20),
+            "{waited:?}: the limit cut the wait"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

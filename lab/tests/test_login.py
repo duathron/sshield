@@ -246,3 +246,35 @@ def test_a_leftover_of_another_user_stays(tmp_path):
         if theirs.exists():
             os.chown(theirs, 0, 0)
         discard_runtime_dirs({ours, theirs})
+
+
+# --- the waits for `ssh -O check` and `ssh -O exit`
+
+
+def mtime_of(path: Path) -> float:
+    return path.stat().st_mtime
+
+
+@pytest.mark.parametrize("sig", TERMINATE)
+def test_a_signal_cuts_the_wait_for_check_short_but_not_the_wait_for_exit(tmp_path, sig):
+    env = {"STUB_SOCKET": "1", "STUB_CHECK_HANG": "30", "STUB_EXIT_HANG": "0.8"}
+    with Session(tmp_path, "report", env_extra=env) as s:
+        assert wait_for(lambda: (tmp_path / "check-called").exists(), 10), "the check was not asked for"
+        made = noted(s)
+        sent = time.time()
+        s.send(sig)
+        assert s.end(8) == ("signaled", sig), "the wait for the check must not hold the end up for 10 s"
+        assert time.time() - sent < 5
+        assert (tmp_path / "exit-done").exists(), "the clean-up after a signal needs the call `-O exit` to its end"
+        assert not (tmp_path / "report.json").exists(), "a session was started"
+        assert_gone(made)
+
+
+def test_a_hanging_exit_is_given_up_after_two_seconds(tmp_path):
+    with Session(tmp_path, "exit", 0, env_extra={"STUB_SOCKET": "1", "STUB_EXIT_HANG": "40"}) as s:
+        assert wait_for(lambda: (tmp_path / "exit-called").exists(), 15), "the connection was not ended"
+        called = mtime_of(tmp_path / "exit-called")
+        assert s.end(15) == ("exited", 0)
+        waited = time.time() - called
+        assert 1.5 < waited < 6, waited
+        assert not (tmp_path / "exit-done").exists()

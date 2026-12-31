@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::args::Request;
 use crate::pty::{self, Ending};
 use crate::runtime_dir::RuntimeDir;
-use crate::ssh::control;
+use crate::ssh::{Wait, control};
 
 /// How long `ssh` may take to answer whether the shared connection is there.
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
@@ -38,7 +38,9 @@ pub fn open(ssh: &Path, request: &Request, dir: &RuntimeDir) -> Result<Ending, L
     if ending != Ending::Exit(0) || pty::killed().is_some() {
         return Ok(ending);
     }
-    if !control(ssh, dir.socket(), "check", CHECK_LIMIT) && pty::killed().is_none() {
+    if !control(ssh, dir.socket(), "check", CHECK_LIMIT, Wait::UntilSignal)
+        && pty::killed().is_none()
+    {
         return Err(LoginError::Gone);
     }
     Ok(ending)
@@ -47,7 +49,7 @@ pub fn open(ssh: &Path, request: &Request, dir: &RuntimeDir) -> Result<Ending, L
 /// End the shared connection, if there is one.
 pub fn close(ssh: &Path, dir: &RuntimeDir) {
     if dir.socket().exists() {
-        control(ssh, dir.socket(), "exit", EXIT_LIMIT);
+        control(ssh, dir.socket(), "exit", EXIT_LIMIT, Wait::ToTheEnd);
     }
 }
 
@@ -62,4 +64,15 @@ pub fn c_strings(words: &[&OsStr]) -> io::Result<Vec<CString>> {
                 "an argument contains a NUL byte",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limits_of_the_waits_are_the_ones_of_the_spec() {
+        assert_eq!(CHECK_LIMIT, Duration::from_secs(10));
+        assert_eq!(EXIT_LIMIT, Duration::from_secs(2));
+    }
 }
