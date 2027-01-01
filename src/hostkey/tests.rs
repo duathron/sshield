@@ -606,10 +606,16 @@ fn the_reader_takes_the_last_line_of_the_target_and_nothing_else() {
             "\n",
             "junk\n",
             "a b\n",
-            "ssh-ed25519 SHA256:short web01\n",
             "ssh-ed25519 SHA256:x web01 extra\n",
             "\r\n",
             &l("ssh-ed25519", 'C', "web01"),
+            // Lines of the right shape with a value that is not what ssh gives, after the good line.
+            "ssh-ed25519 SHA256:short web01\n",
+            &format!("ssh-ed25519 MD5:{} web01\n", "a".repeat(43)),
+            &format!("ssh ed25519 {} web01\n", fp('Y')),
+            &format!("ssh-ed25519 {} web\u{1}01\n", fp('Y')),
+            // A fourth field, after a good line: the line is junk as a whole.
+            &format!("ssh-ed25519 {} web01 extra\n", fp('Z')),
         ])
         .map(|o| o.fingerprint),
         Some(fp('C'))
@@ -914,4 +920,12 @@ fn the_reason_for_a_helper_that_is_left_out_is_a_text_for_the_receipt() {
         assert!(!text.contains('\n'));
     }
     assert_ne!(Omitted::OwnCommand.text(), Omitted::UnsafePath.text());
+}
+
+#[test]
+fn the_limits_are_the_fixed_ones() {
+    // The other tests build their inputs from these constants, so a changed constant must be seen here.
+    assert_eq!(FILE_MAX, 64 << 10);
+    assert_eq!((HOST_MAX, TYPE_MAX, PRINT_LEN), (255, 64, 43));
+    assert_eq!(FILE_NAME, "hostkey");
 }

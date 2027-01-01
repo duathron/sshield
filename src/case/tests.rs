@@ -655,6 +655,66 @@ fn a_file_above_the_limit_cannot_take_another_host_and_a_refresh_still_fits() {
     assert_eq!(refused, Some(Cause::TooLarge));
 }
 
+#[test]
+fn a_file_of_exactly_the_limit_is_written_and_one_byte_more_is_refused() {
+    let hosts = |n: u32| {
+        let mut file = CaseFile::empty();
+        for i in 0..n {
+            file.hosts.insert(
+                format!("host{i:06}"),
+                BTreeMap::from([("ssh-ed25519".to_string(), seen('A', &stamp(0), &stamp(0)))]),
+            );
+        }
+        file
+    };
+    let text_of = |file: &CaseFile| {
+        let mut text = serde_json::to_vec_pretty(file).unwrap();
+        text.push(b'\n');
+        text
+    };
+    // The host name (1 to 255 bytes) is the knob: each byte of it is one byte of the file.
+    let with = |file: &CaseFile, host: &str| {
+        let mut more = file.clone();
+        more.hosts.insert(
+            host.to_string(),
+            BTreeMap::from([("ssh-ed25519".to_string(), seen('B', &stamp(5), &stamp(5)))]),
+        );
+        text_of(&more).len() as u64
+    };
+    let size_of = |n: u32| text_of(&hosts(n)).len() as u64;
+    let each = size_of(101) - size_of(100);
+    let mut n = u32::try_from((FILE_MAX - 300) / each).unwrap();
+    // The host name that makes the file exactly as large as the limit: each byte of it is one byte of the file.
+    let exact = loop {
+        let base = hosts(n);
+        let (len, with_one) = (text_of(&base).len() as u64, with(&base, "h"));
+        let k = FILE_MAX.checked_sub(len + (with_one - len) - 1);
+        match k.map(|k| usize::try_from(k).unwrap()) {
+            Some(k) if (1..=255).contains(&k) => break (base, k),
+            Some(k) if k > 255 => n += 1,
+            _ => n -= 1,
+        }
+    };
+    let (base, exact) = exact;
+    let learn = |k: usize| {
+        let s = Store::new();
+        let acme = name("acme");
+        s.put("acme", &text_of(&base));
+        let result = s.cases().learn(
+            &acme,
+            &"h".repeat(k),
+            &key("ssh-ed25519", 'B'),
+            at(5),
+            false,
+        );
+        (result, fs::metadata(s.file("acme")).unwrap().len())
+    };
+    assert_eq!(learn(exact), (Ok(Learned::Added), FILE_MAX));
+    let (result, len) = learn(exact + 1);
+    assert_eq!(result.unwrap_err().cause, Cause::TooLarge);
+    assert_eq!(len, text_of(&base).len() as u64, "not written");
+}
+
 // --- reading
 
 /// A valid `case.json` padded with blanks to exactly `len` bytes.
@@ -756,7 +816,11 @@ fn a_file_that_is_not_a_case_file_is_a_message_and_is_never_overwritten() {
     ));
     bad.push((
         "an entry with another field",
-        br#"{"v":1,"hosts":{"web01":{"ssh-ed25519":{"fingerprint":"x","first_seen":"x","last_seen":"x","more":1}}}}"#.to_vec(),
+        serde_json::to_vec(
+            &serde_json::json!({"v": 1, "hosts": {"web01": {"ssh-ed25519": {
+            "fingerprint": fp('A'), "first_seen": FIRST, "last_seen": LAST, "more": 1}}}}),
+        )
+        .unwrap(),
     ));
     for (why, text) in bad {
         let path = s.put("acme", &text);
@@ -962,15 +1026,15 @@ fn the_other_cases_are_read_and_a_broken_one_only_costs_a_note() {
 fn the_other_cases_are_read_up_to_16_megabytes_and_1000_folders() {
     let s = Store::new();
     let current = name("current");
-    // Bytes: 16 files of 1 000 000 bytes fit (16 000 000 < 16 MiB); the 17th does not.
+    // Bytes: 16 files of 1 MiB fit (exactly 16 MiB is not above the limit); the 17th does not.
     for i in 0..16 {
-        s.put(&format!("c{i:02}"), &padded(1_000_000));
+        s.put(&format!("c{i:02}"), &padded(FILE_MAX));
     }
     let others = s.cases().read_others(&current);
     assert_eq!(others.cases.len(), 16);
     assert!(others.notes.is_empty(), "{:?}", others.notes);
-    s.put("c16", &padded(1_000_000));
-    s.put("c17", &padded(1_000_000));
+    s.put("c16", &padded(FILE_MAX));
+    s.put("c17", &padded(FILE_MAX));
     let others = s.cases().read_others(&current);
     assert_eq!(others.cases.len(), 16, "the 17th is not read");
     assert_eq!(others.notes.len(), 1, "{:?}", others.notes);
@@ -1116,8 +1180,19 @@ fn a_lock_file_that_is_a_link_or_a_pipe_is_refused_and_holds_nothing_up() {
         })
     ));
     fs::remove_file(&lock).unwrap();
+    // A lock file that others can write to is not trusted either.
+    fs::write(&lock, b"").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(matches!(
+        learn(&s),
+        Err(CaseError {
+            cause: Cause::Write(_),
+            ..
+        })
+    ));
     assert!(!s.file("acme").exists(), "nothing was written");
-    // Null control: without them it works.
+    // Null control: the same file with its rights put right works.
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(learn(&s), Ok(Learned::Added));
 }
 
@@ -1261,4 +1336,13 @@ fn null_control_without_the_lock_two_processes_do_lose_entries() {
         held < 40,
         "{held} of 40: the race did not happen, so the test above proves nothing"
     );
+}
+
+#[test]
+fn the_limits_are_the_fixed_ones() {
+    // The other tests build their inputs from these constants, so a changed constant must be seen here.
+    assert_eq!(FILE_MAX, 1 << 20);
+    assert_eq!((OTHERS_MAX, OTHERS_BYTES_MAX), (1000, 16 << 20));
+    assert_eq!(LOCK_WAIT, Duration::from_secs(5));
+    assert_eq!((FILE_NAME, LOCK_NAME), ("case.json", "case.lock"));
 }

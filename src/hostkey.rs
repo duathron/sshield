@@ -295,9 +295,10 @@ fn offered_as(file: &Path, target: &Target, uid: u32) -> Option<Offered> {
         .open(file)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !own_regular_file(&meta, uid) || meta.len() > FILE_MAX {
+    if !own_regular_file(&meta, uid) {
         return None;
     }
+    // At most one byte more than the limit is read, whatever the size of the file.
     let mut bytes = Vec::new();
     file.take(FILE_MAX + 1).read_to_end(&mut bytes).ok()?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > FILE_MAX {
