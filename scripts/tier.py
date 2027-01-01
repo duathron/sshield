@@ -6,7 +6,7 @@ Default is HIGH: a change is LIGHT only if every changed file matches LIGHT_RULE
 Exit 0 on success, 2 if git fails or the arguments are wrong, 3 if the change was declared LIGHT but is HIGH.
 --declared LIGHT: the author claims LIGHT. --declared-from-env NAME: take the claim from the line
 `Tier: LIGHT` (exact) in the text of environment variable NAME (the PR body). No such line = no claim.
-CI runs the BASE branch's copy of this file with `python3 -I -`, so a PR cannot change how it is classified.
+CI runs the BASE branch's copy of this file with `python3 -I -`, so a PR cannot change the rules by changing this file.
 
 PROJECT TODO (sshield): adapt the two lists below to your damage paths.
   - HIGH_OVERRIDES: add every path that moves/deletes user data, handles credentials, starts

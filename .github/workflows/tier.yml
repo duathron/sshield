@@ -26,9 +26,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # It runs the BASE branch's copy of tier.py, so a PR cannot change how it is classified, and `python3 -I` so a file
-      # planted in the working directory (for example fnmatch.py) cannot shadow the standard library. No PR code is
-      # executed. The PR body comes in through env, never through ${{ }} inside run:.
+      # It runs the BASE branch's copy of tier.py, so a PR cannot change the rules of the classification (tier.py), and
+      # `python3 -I` so a file planted in the working directory (for example fnmatch.py) cannot shadow the standard
+      # library. A PR can change this workflow file itself: a pull_request workflow comes from the merge commit, so the
+      # base copy of tier.py protects only against a changed tier.py, and the file tier.yml stays a path that a review
+      # reads. No PR code is executed. The PR body comes in through env, never through ${{ }} inside run:.
       # It fails when the PR body declares `Tier: LIGHT` (exact line of the PR template) and tier.py says HIGH.
       - name: tier
         env:

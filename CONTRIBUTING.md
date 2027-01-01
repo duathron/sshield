@@ -139,10 +139,12 @@ no user name, host name or path. Commit it as its own commit (`test: PART full r
   `scripts/check.sh` therefore also requires a junit file with tests that really ran. The reviewer reads tests before
   running them. Never run `scripts/check.sh` on a PR branch you have not read. Never put secrets into the env of the
   `scripts/check.sh` step.
-- CI runs the BASE branch's `scripts/tier.py` (so a PR cannot change its own classification) before any PR code runs,
-  and fails a PR whose body declares `Tier: LIGHT` while the changed files are HIGH. This is the job `tier` of its own
-  workflow `.github/workflows/tier.yml`, which an edit of the PR text starts again; the long jobs of `ci.yml` do not
-  start on an edit, and an edit never cancels a run of them.
+- CI runs the BASE branch's `scripts/tier.py` (so a PR cannot change the rules by changing `tier.py`) before any PR
+  code runs, and fails a PR whose body declares `Tier: LIGHT` while the changed files are HIGH. This is the job `tier`
+  of its own workflow `.github/workflows/tier.yml`, which an edit of the PR text starts again; the long jobs of
+  `ci.yml` do not start on an edit, and an edit never cancels a run of them. A PR can still change `tier.yml` and
+  `ci.yml` themselves (a pull request runs the workflow files of its merge commit): the base copy of `tier.py` does not
+  protect against that, a review of the workflow files does.
 
 ## Merge
 
