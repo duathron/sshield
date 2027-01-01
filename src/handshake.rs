@@ -56,6 +56,8 @@ const LETTERS: &[u8] = b"ABCDPT";
 /// The byte after the word of a request of `shsu`: the shell reads up to it (the word is hex, so it holds none).
 const WORD_END: u8 = b'%';
 const CTRL_C: u8 = 0x03;
+/// Readline takes this key as the end of a line too (operate-and-get-next).
+const CTRL_O: u8 = 0x0f;
 const CTRL_U: u8 = 0x15;
 const ESC: u8 = 0x1b;
 const SOH: u8 = 0x01;
@@ -820,6 +822,8 @@ pub struct Handshake {
     dropped: bool,
     /// Anything was typed since the start (held or not).
     typed: bool,
+    /// The last key that was counted was a CR, so that a LF right after it is the same Enter.
+    after_cr: bool,
     /// A key reached the host before the payload was confirmed.
     leaked: bool,
     acked: bool,
@@ -865,6 +869,7 @@ impl Handshake {
             holding: true,
             dropped: false,
             typed: false,
+            after_cr: false,
             leaked: false,
             acked: false,
             up: false,
@@ -1403,9 +1408,19 @@ impl Hook for Handshake {
         self.typed = true;
         if !self.holding {
             // Only the place and the time of an Enter go to the timeline, never the key.
+            // Readline takes CR (Enter), LF (Ctrl-J) and Ctrl-O as the end of a line; CR LF is one Enter, also when the two
+            // bytes come in different reads.
             let wall = self.wall(now);
-            for _ in data.iter().filter(|b| **b == b'\r') {
-                self.timeline.enter(self.raw_pos, wall);
+            for byte in data {
+                let enter = match *byte {
+                    b'\r' | CTRL_O => true,
+                    b'\n' => !self.after_cr,
+                    _ => false,
+                };
+                self.after_cr = *byte == b'\r';
+                if enter {
+                    self.timeline.enter(self.raw_pos, wall);
+                }
             }
         }
         if self.holding {
@@ -3739,6 +3754,51 @@ mod tests {
         r.out(&one_command(&r), ms(1));
         assert_eq!(r.h.finish(99, r.at(ms(7))).1, Coverage::Full);
         assert_eq!(r.h.redactions(), 0);
+    }
+
+    /// Marks stop after `C`; the user then enters the lines `keys` (each a separate read) and the session ends.
+    fn enters_after_a_gap(keys: &[&[u8]]) -> Coverage {
+        let mut r = rig(None);
+        r.handshake();
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;PS1=x"));
+        r.out(&data, ms(300));
+        let mut turn = Turn::default();
+        for (n, key) in keys.iter().enumerate() {
+            r.h.input(key, r.at(ms(5 + n as u64)), &mut turn);
+        }
+        r.h.finish(99, r.at(ms(50))).1
+    }
+
+    #[test]
+    fn every_key_that_readline_takes_as_enter_counts_in_a_gap() {
+        // Enter (CR), Ctrl-J (LF) and Ctrl-O accept a line; a gap must never read as full.
+        for key in [&b"ls\r"[..], b"ls\n", b"ls\x0f"] {
+            let coverage = enters_after_a_gap(&[key, key]);
+            assert!(
+                matches!(coverage, Coverage::Gap { enters: 2, .. }),
+                "{key:?}: {coverage:?}"
+            );
+        }
+        // A paste of three lines with LF is three Enters.
+        let coverage = enters_after_a_gap(&[b"a\nb\nc\n"]);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 3, .. }),
+            "{coverage:?}"
+        );
+        // CR LF is one Enter, also when the two bytes come in different reads.
+        let coverage = enters_after_a_gap(&[b"a\r\nb\r\n"]);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        let coverage = enters_after_a_gap(&[b"a\r", b"\nb\r", b"\n"]);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        // Null control: text without an Enter key is no line.
+        assert_eq!(enters_after_a_gap(&[b"ls", b"id\x03"]), Coverage::Full);
     }
 
     fn rig_up() -> Rig {
