@@ -333,6 +333,9 @@ it: keep it separately).
 - The receipt states what the tool did itself (what it sent, what it asked the host to start). Numbers that come from the
   host are named so: `N commands (host report)` and `the host reported N requests for a shell with sudo (shsu)`. A host
   that knows the mark word can make these numbers larger; the receipt never says that `sudo` ran.
+- A store on a full disk can leave an empty session folder: the folder is made before the first write.
+- A change inside the seal line itself (the last line of `events.jsonl`) is noticed only when you compare the seal value
+  that the receipt printed at the end of the session with the one you noted.
 - A command line that the shell keeps out of its history (`HISTCONTROL=ignoreboth`: a leading space or a repeat) is in
   the timeline with the text `null`. On bash 4.2 (CentOS 7) the start of a command comes from the Enter key, not from a
   mark.
@@ -363,8 +366,8 @@ and `--no-filter` end with `shld: NAME is not available yet` and status 2, befor
 
 ## Promises
 
-What the finished tool will do. The first line already holds for the code that exists: `shld` has no dependency but
-`libc` and opens no network connection of its own (the lab checks that `shld`, `shld ls` and `shld verify` make no
+What the finished tool will do. The first line already holds for the code that exists: `shld` uses four crates
+(`libc`, `serde`, `serde_json`, `sha2`) and no other, and opens no network connection of its own (the lab checks that `shld`, `shld ls` and `shld verify` make no
 socket call except on a Unix socket).
 
 - No telemetry, no account, no update check, no network except through `ssh`.
