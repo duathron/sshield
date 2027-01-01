@@ -1,10 +1,13 @@
 //! The timeline: the marks of the shell, with their place in `stream.raw` and their time, become the events of the
 //! record (`cmd`, `conn`, `warn`).
 //!
-//! Every mark carries `M` (checked by the reader in `handshake`) and the command number `\#` of its shell. The timeline
-//! takes a number only if it is the expected one: the current one (a prompt drawn again) or the next (the command ran).
-//! A mark with another number is text that the host printed again (a copy of an earlier session, a `script` file) and
-//! changes nothing; it is counted in a `warn`. A shell that `shsu` starts is a level of its own with its own count.
+//! Every mark carries `M` (checked by the reader in `handshake`), the name of its shell and the command number `\#` of
+//! that shell. The name is empty in the login shell and the identifier `B2` of its request in a shell that `shsu`
+//! started: that shell is a level of its own with its own count, and a mark finds its level by the name alone. A mark of
+//! a shell that is not open (never asked for, closed, a copy of old output) changes nothing; it is counted in a `warn`.
+//! Inside a level the timeline takes a number only if it is the expected one: the current one (a prompt drawn again) or
+//! the next (the command ran). A mark with another number is text that the host printed again and changes nothing
+//! either. The next prompt of an outer shell closes the shells above it (their `END` was lost).
 //!
 //! What a typed key is never reaches this module: `enter` gets the place and the time of an Enter, nothing else.
 
@@ -23,9 +26,11 @@ const MAX_WARNS: u32 = 20;
 /// What stands in the place of the text of a command that starts with a space.
 pub const HIDDEN: &str = "[hidden: leading space]";
 
-/// One mark: the command number of its shell and what it says.
+/// One mark: its shell (empty for the login shell, else the `B2` of the request), the command number of that shell and
+/// what it says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
+    pub shell: String,
     pub seq: u64,
     pub kind: Kind,
 }
@@ -67,6 +72,8 @@ enum Phase {
 
 /// The state of one shell.
 struct Level {
+    /// The name of the shell: empty for the login shell, else the `B2` of its request.
+    id: String,
     /// The number of the current prompt; `None` until the first mark.
     cur: Option<u64>,
     /// `\!` of the last `A`.
@@ -82,14 +89,12 @@ struct Level {
     text: Option<(Option<u64>, Vec<u8>)>,
     /// The directory the shell was in when the command began (from the last `D`).
     dir: Option<String>,
-    /// The marks of a copy of old output (a `REQ` with an identifier that was seen): they follow the numbers but make no
-    /// entry and move nothing.
-    ghost: bool,
 }
 
 impl Level {
-    fn new() -> Level {
+    fn new(id: &str) -> Level {
         Level {
+            id: id.to_string(),
             cur: None,
             prompt_hist: None,
             phase: Phase::Prompt,
@@ -98,7 +103,6 @@ impl Level {
             started: None,
             text: None,
             dir: None,
-            ghost: false,
         }
     }
 
@@ -108,9 +112,13 @@ impl Level {
             return !matches!(mark.kind, Kind::Text { .. });
         };
         let next = cur.checked_add(1) == Some(mark.seq);
+        // A command that runs (its `C` came) is closed by the next number only: a prompt with the current number cannot
+        // come before it, so a copy of old output cannot reset what runs.
+        let running = self.started.is_some();
         match mark.kind {
-            Kind::Done { .. } | Kind::Prompt { .. } | Kind::Text { .. } => mark.seq == cur || next,
-            Kind::More | Kind::Input | Kind::Start { .. } => mark.seq == cur,
+            Kind::Done { .. } | Kind::Prompt { .. } => next || (mark.seq == cur && !running),
+            Kind::Text { .. } => mark.seq == cur || next,
+            Kind::More | Kind::Input | Kind::Start { .. } => mark.seq == cur && !running,
         }
     }
 
@@ -172,7 +180,7 @@ fn parse_conn(text: &[u8]) -> Option<Conn> {
 impl Timeline {
     pub fn new() -> Timeline {
         Timeline {
-            levels: vec![Level::new()],
+            levels: vec![Level::new("")],
             emitted: 0,
             prompt_seen: false,
             no_marks: None,
@@ -248,33 +256,26 @@ impl Timeline {
         }
     }
 
-    /// `shsu` starts a shell: a level of its own. Not more than `MAX_LEVELS`.
-    pub fn open_level(&mut self) -> Vec<Event> {
+    /// `shsu` starts a shell under the identifier `id` of its request: a level of its own. Not more than `MAX_LEVELS`.
+    pub fn open_level(&mut self, id: &str) -> Vec<Event> {
         if self.levels.len() >= MAX_LEVELS {
             return self.warn("a request for one more shell was ignored: too many levels");
         }
-        self.levels.push(Level::new());
+        self.levels.push(Level::new(id));
         Vec::new()
     }
 
-    /// A `REQ` that is a copy of old output: a level that takes the marks of the copy (silently, they fit its numbers
-    /// and not the outer ones) until its `END` comes. One at a time; the warning says why.
-    pub fn open_ghost(&mut self, text: &str) -> Vec<Event> {
-        let events = self.warn(text);
-        if self.levels.len() < MAX_LEVELS && !self.levels.iter().any(|l| l.ghost) {
-            let mut level = Level::new();
-            level.ghost = true;
-            self.levels.push(level);
+    /// The shell `id` is gone (`END`): it and the shells above it close, their open commands end without a status.
+    pub fn close_level(&mut self, id: &str, off: u64, now: SystemTime) -> Vec<Event> {
+        // The position is counted without the login shell, which has no `END`: its level is one more.
+        let Some(below) = self.levels.iter().skip(1).position(|l| l.id == id) else {
+            return self.warn("the end of a shell that is not open was ignored");
+        };
+        let mut events = Vec::new();
+        while self.levels.len() > below + 1 {
+            events.extend(self.close_top(off, now));
         }
         events
-    }
-
-    /// The shell of the innermost level is gone (`END`): its open command ends without a status.
-    pub fn close_level(&mut self, off: u64, now: SystemTime) -> Vec<Event> {
-        if self.levels.len() <= 1 {
-            return Vec::new();
-        }
-        self.close_top(off, now)
     }
 
     fn close_top(&mut self, off: u64, now: SystemTime) -> Vec<Event> {
@@ -291,49 +292,27 @@ impl Timeline {
         events
     }
 
-    /// The level that takes the mark: the innermost that it fits; a shell that has not said anything yet yields to an
-    /// outer shell whose next prompt this is.
-    fn route(&self, mark: &Mark) -> Option<usize> {
-        let top = self.levels.len().checked_sub(1)?;
-        if top > 0
-            && self.levels.get(top).is_some_and(|l| l.cur.is_none())
-            && matches!(mark.kind, Kind::Done { .. } | Kind::Prompt { .. })
-        {
-            for k in (0..top).rev() {
-                if self
-                    .levels
-                    .get(k)
-                    .and_then(|l| l.cur)
-                    .and_then(|c| c.checked_add(1))
-                    == Some(mark.seq)
-                {
-                    return Some(k);
-                }
-            }
-        }
-        (0..=top)
-            .rev()
-            .find(|k| self.levels.get(*k).is_some_and(|l| l.fits(mark)))
-    }
-
     /// One mark at `off` (the place of its first byte in `stream.raw`) and the time it arrived.
     pub fn mark(&mut self, mark: Mark, off: u64, now: SystemTime) -> Vec<Event> {
-        let Some(k) = self.route(&mark) else {
-            return self.warn("a mark with a number that was not expected was ignored");
+        let Some(k) = self.levels.iter().position(|l| l.id == mark.shell) else {
+            return self.warn("a mark of a shell that is not open was ignored");
         };
+        let Some(level) = self.levels.get(k) else {
+            return Vec::new();
+        };
+        if !level.fits(&mark) {
+            return self.warn("a mark with a number that was not expected was ignored");
+        }
+        let next = level.cur.and_then(|c| c.checked_add(1)) == Some(mark.seq);
+        let prompt = matches!(mark.kind, Kind::Done { .. } | Kind::Prompt { .. });
+        let silent = level.cur == Some(mark.seq) && matches!(mark.kind, Kind::Text { .. });
         let mut events = Vec::new();
-        while self.levels.len() > k + 1 {
-            events.extend(self.close_top(off, now));
-        }
-        if let Some(level) = self.levels.get_mut(k).filter(|l| l.ghost) {
-            if level.cur.is_none() || !matches!(mark.kind, Kind::Text { .. } | Kind::Start { .. }) {
-                level.cur = Some(mark.seq);
+        if next && prompt {
+            // The next prompt of an outer shell: the shells above it are gone (their `END` was lost).
+            while self.levels.len() > k + 1 {
+                events.extend(self.close_top(off, now));
             }
-            return events;
         }
-        let silent = self.levels.get(k).is_some_and(|l| {
-            l.cur.is_some_and(|c| c == mark.seq) && matches!(mark.kind, Kind::Text { .. })
-        });
         if silent {
             return events;
         }
@@ -516,7 +495,7 @@ impl Timeline {
             }
             self.levels.pop();
         }
-        self.levels.push(Level::new());
+        self.levels.push(Level::new(""));
         let _ = now;
         let coverage = if !self.prompt_seen {
             Coverage::None {
@@ -570,8 +549,21 @@ mod tests {
     }
 
     fn mark(seq: u64, kind: Kind) -> Mark {
-        Mark { seq, kind }
+        Mark {
+            shell: String::new(),
+            seq,
+            kind,
+        }
     }
+
+    /// The same mark, as the shell of the request `id` says it.
+    fn inner(id: &str, mut m: Mark) -> Mark {
+        m.shell = id.to_string();
+        m
+    }
+
+    const B2: &str = "0123456789abcdef0123456789abcdef";
+    const B3: &str = "fedcba9876543210fedcba9876543210";
 
     fn a(seq: u64, hist: u64) -> Mark {
         mark(seq, Kind::Prompt { hist: Some(hist) })
@@ -1015,19 +1007,19 @@ mod tests {
         let mut s = Shell::new();
         s.tl.enter(s.off, t(300));
         s.send(c(1, 1, "shsu"));
-        assert!(s.tl.open_level().is_empty());
+        assert!(s.tl.open_level(B2).is_empty());
         // The inner shell counts from 1 as well.
-        s.send(d(1, 0, "/root"));
-        s.send(a(1, 1));
-        s.send(b(1));
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(inner(B2, b(1)));
         s.tl.enter(s.off, t(310));
-        s.send(c(1, 1, "whoami"));
-        s.send(d(2, 0, "/root"));
-        s.send(a(2, 2));
-        s.send(b(2));
-        let closed = s.tl.close_level(s.off, t(320));
+        s.send(inner(B2, c(1, 1, "whoami")));
+        s.send(inner(B2, d(2, 0, "/root")));
+        s.send(inner(B2, a(2, 2)));
+        s.send(inner(B2, b(2)));
+        let closed = s.tl.close_level(B2, s.off, t(320));
         assert!(closed.is_empty());
-        // Back in the outer shell: its next prompt closes `shsu`.
+        // Back in the outer shell: its next prompt.
         s.send(d(2, 0, "/home/u"));
         let all = s.events.clone();
         let cmds = cmd_list(&all);
@@ -1040,50 +1032,123 @@ mod tests {
             (cmds[1].text.as_deref(), cmds[1].level, cmds[1].nr),
             (Some("shsu"), 0, 2)
         );
+        assert_eq!(warns(&all), 0);
     }
 
     #[test]
     fn the_next_prompt_of_the_outer_shell_closes_the_level_without_an_end() {
-        // The numbers of the two shells differ (the outer shell is at 5, the inner one counts from 1): an `END` that is
-        // lost does not matter. With equal numbers the prompt would look like the next one of the inner shell.
+        // Equal numbers do not matter: the inner shell has its own name.
         let mut s = Shell::new();
-        for n in 1..5 {
-            s.run(n, n, "true", 0, "/home/u");
-        }
-        s.events.clear();
         s.tl.enter(s.off, t(300));
-        s.send(c(5, 5, "shsu"));
-        assert!(s.tl.open_level().is_empty());
-        s.send(d(1, 0, "/root"));
-        s.send(a(1, 1));
-        s.send(b(1));
+        s.send(c(1, 1, "shsu"));
+        assert!(s.tl.open_level(B2).is_empty());
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(inner(B2, b(1)));
         s.tl.enter(s.off, t(310));
-        s.send(c(1, 1, "exit"));
-        s.send(d(6, 0, "/home/u"));
+        s.send(inner(B2, c(1, 1, "exit")));
+        s.send(d(2, 0, "/home/u"));
         let all = s.events.clone();
         let cmds = cmd_list(&all);
         assert_eq!(cmds.len(), 2);
         assert_eq!((cmds[0].level, cmds[0].status), (1, None));
         assert_eq!((cmds[1].level, cmds[1].status), (0, Some(0)));
+        // The inner shell is gone: its marks are not taken any more (null control: before, they were).
+        let before = s.events.len();
+        s.send(inner(B2, a(2, 2)));
+        assert_eq!(s.events.len(), before + 1, "one warn");
+        assert_eq!(cmd_list(&s.events).len(), 2);
+    }
+
+    #[test]
+    fn a_prompt_with_the_current_number_cannot_reset_a_command_that_runs() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "sleep 9"));
+        // A copy of old output: the prompt of the same number again, and a second `C`, `B`, `P`.
+        let before = s.events.len();
+        for m in [d(1, 0, "/x"), a(1, 1), b(1), c(1, 1, "other")] {
+            let added = s.tl.mark(m, 900, t(301));
+            assert_eq!((added.len(), warns(&added)), (1, 1));
+        }
+        assert_eq!(s.events.len(), before);
+        // The command still ends with the right text and start (null control: the valid `D` closes it).
+        s.send(d(2, 0, "/home/u"));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].text.as_deref(), Some("sleep 9"));
+        assert_eq!(cmds[0].start_source, StartSource::Mark);
+    }
+
+    #[test]
+    fn a_mark_of_a_shell_that_is_not_open_makes_no_event_but_a_warn() {
+        let mut s = Shell::new();
+        // Never requested.
+        let added = s.tl.mark(inner(B2, c(1, 1, "id")), 900, t(500));
+        assert_eq!((added.len(), warns(&added)), (1, 1));
+        let added = s.tl.mark(inner(B2, d(2, 0, "/")), 910, t(501));
+        assert_eq!((added.len(), warns(&added)), (1, 1));
+        // Null control: after the request the same marks are taken.
+        assert!(s.tl.open_level(B2).is_empty());
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(inner(B2, b(1)));
+        s.send(inner(B2, c(1, 1, "id")));
+        s.send(inner(B2, d(2, 0, "/root")));
+        assert_eq!(cmd_list(&s.events).len(), 1);
+        assert_eq!(cmd_list(&s.events)[0].level, 1);
+    }
+
+    #[test]
+    fn end_closes_the_shell_with_its_name_and_the_shells_above_it() {
+        let mut s = Shell::new();
+        s.send(c(1, 1, "shsu"));
+        assert!(s.tl.open_level(B2).is_empty());
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(inner(B2, c(1, 1, "shsu")));
+        assert!(s.tl.open_level(B3).is_empty());
+        s.send(inner(B3, d(1, 0, "/root")));
+        s.send(inner(B3, a(1, 1)));
+        s.send(inner(B3, c(1, 1, "id")));
+        // An END with a name that is not open does nothing but warn (null control: the open one closes).
+        let wrong =
+            s.tl.close_level("00000000000000000000000000000000", s.off, t(400));
+        assert_eq!((wrong.len(), warns(&wrong)), (1, 1));
+        let not_login = s.tl.close_level("", s.off, t(400));
+        assert_eq!((not_login.len(), warns(&not_login)), (1, 1));
+        assert_eq!(cmd_list(&s.events).len(), 0);
+        // The END of the first inner shell closes both inner shells: two commands end without a status.
+        let closed = s.tl.close_level(B2, s.off, t(401));
+        let cmds = cmd_list(&closed);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!((cmds[0].level, cmds[0].text.as_deref()), (2, Some("id")));
+        assert_eq!((cmds[1].level, cmds[1].text.as_deref()), (1, Some("shsu")));
     }
 
     #[test]
     fn a_forged_request_opens_no_more_than_four_levels() {
         let mut tl = Timeline::new();
         let mut warnings = 0;
-        for _ in 0..5 {
-            warnings += warns(&tl.open_level());
+        for n in 0..5 {
+            warnings += warns(&tl.open_level(&format!("{n:032x}")));
         }
         assert_eq!(warnings, 2);
         // Null control: four levels in all are allowed.
         let mut tl = Timeline::new();
-        assert_eq!((0..3).map(|_| warns(&tl.open_level())).sum::<usize>(), 0);
+        assert_eq!(
+            (0..3)
+                .map(|n| warns(&tl.open_level(&format!("{n:032x}"))))
+                .sum::<usize>(),
+            0
+        );
     }
 
     #[test]
     fn a_forged_end_does_not_close_the_first_level() {
         let mut s = Shell::new();
-        assert!(s.tl.close_level(5, t(1)).is_empty());
+        assert_eq!(warns(&s.tl.close_level(B2, s.off, t(1))), 1);
         s.run(1, 1, "id", 0, "/");
         assert_eq!(cmd_list(&s.events).len(), 1);
     }

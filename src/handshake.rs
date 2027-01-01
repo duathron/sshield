@@ -7,7 +7,8 @@
 //! host does not play along. The PTY layer calls it with every chunk of output and of keyboard input.
 //!
 //! After the prompt is up (`UP`) the same machine serves `shsu`: the rc says `REQ;<B2>` with a new identifier of
-//! readiness before it starts `sudo`, and `END` when `sudo` is gone. A request lives for 120 s. `RDY` of the request
+//! readiness before it starts `sudo`, and `END;<B2>` with the same identifier when `sudo` is gone (the shell of the request
+//! is a level of the timeline under that name; each `B2` counts once). A request lives for 120 s. `RDY` of the request
 //! is not authentic (a program on the host can fake it while the user types the password into `sudo`), and a payload
 //! is too long for a password prompt (measured: `sudo` with `pwfeedback` takes it for wrong passwords). So the tool
 //! answers `RDY` with a word of 32 hex digits and a `%` (no line break), holds the keyboard, and sends the payload only
@@ -137,8 +138,9 @@ enum Event {
     Word(String),
     /// From the rc: a shell is about to be started with `sudo`, and its readiness will be told under this identifier.
     Request(Id),
-    /// From the rc: `sudo` is gone.
-    End,
+    /// From the rc: `sudo` is gone, and the shell that was asked for under this identifier with it. `None`: no valid
+    /// identifier (the mark is kept from the terminal and only said in a warning).
+    End(Option<Id>),
     /// A mark with the right identifier whose body means nothing (yet): it is kept from the terminal and does nothing.
     Other,
     /// From the rc: a mark of the timeline (`ESC ] 133 ; <letter> ; <M> ; ...`).
@@ -662,7 +664,10 @@ fn osc_event(body: &[u8]) -> Event {
         return Event::Up;
     }
     if body == b"END" {
-        return Event::End;
+        return Event::End(None);
+    }
+    if let Some(id) = body.strip_prefix(b"END;") {
+        return Event::End(Id::parse(id));
     }
     if let Some(id) = body.strip_prefix(b"REQ;").and_then(Id::parse) {
         return Event::Request(id);
@@ -700,8 +705,9 @@ fn optional(field: &[u8]) -> Option<Option<u64>> {
     }
 }
 
-/// The body of `ESC ] 133 ; <letter> ; <M> ;`: `A` has `seq;hist`, `P` and `B` have `seq`, `C` and `T` have
-/// `seq;hist;text`, `D` has `seq;status;dir`. The last field is `printf %q` text and may hold a `;`.
+/// The body of `ESC ] 133 ; <letter> ; <M> ;`: first the shell (empty in the login shell, else the 32 hex digits of the
+/// `B2` of its request), then `A` has `seq;hist`, `P` and `B` have `seq`, `C` and `T` have `seq;hist;text`, `D` has
+/// `seq;status;dir`. The last field is `printf %q` text and may hold a `;`.
 fn mark_event(letter: u8, body: &[u8]) -> Event {
     match mark_of(letter, body) {
         Some(mark) => Event::Mark(mark),
@@ -710,7 +716,11 @@ fn mark_event(letter: u8, body: &[u8]) -> Event {
 }
 
 fn mark_of(letter: u8, body: &[u8]) -> Option<Mark> {
-    let mut fields = body.splitn(3, |b| *b == b';');
+    let mut fields = body.splitn(4, |b| *b == b';');
+    let shell = match fields.next()? {
+        [] => String::new(),
+        name => Id::parse(name)?.as_str().to_string(),
+    };
     let seq = number(fields.next()?)?;
     let (second, third) = (fields.next(), fields.next());
     let kind = match (letter, second, third) {
@@ -736,7 +746,7 @@ fn mark_of(letter: u8, body: &[u8]) -> Option<Mark> {
         },
         _ => return None,
     };
-    Some(Mark { seq, kind })
+    Some(Mark { shell, seq, kind })
 }
 
 /// A reason as the host writes it: 1 to 16 lower-case letters and digits.
@@ -777,6 +787,8 @@ enum Stage {
 
 #[derive(Debug)]
 struct Sudo {
+    /// The `B2` of the request.
+    id: String,
     opened: Instant,
     stage: Stage,
 }
@@ -1068,7 +1080,7 @@ impl Handshake {
         }
         match event {
             Event::Request(id) => return self.on_request(&id, now),
-            Event::End => return self.on_end(now, turn),
+            Event::End(id) => return self.on_end(id.as_ref(), now, turn),
             Event::Up if self.acked => self.up_seen = true,
             _ => {}
         }
@@ -1118,7 +1130,7 @@ impl Handshake {
                 "a mark of the shell with fields that do not fit was ignored",
                 now,
             ),
-            Event::Other | Event::Word(_) | Event::Request(_) | Event::End => {}
+            Event::Other | Event::Word(_) | Event::Request(_) | Event::End(_) => {}
         }
     }
 
@@ -1131,13 +1143,13 @@ impl Handshake {
             return;
         }
         // Every real `shsu` makes a new identifier, so one that was seen is a copy of old output (a `script` file, a log):
-        // no level, no request for `RDY`. The bound keeps the memory of a host that sends endless ones.
+        // no level, no request for `RDY`, and the marks of that shell find no level. The bound keeps the memory of a
+        // host that sends endless ones.
         let wall = self.wall(now);
         if self.requests.contains(id.as_str()) {
-            // The marks of the copy that follow are taken by a level that writes nothing, until its `END`.
-            let events = self.timeline.open_ghost(
-                "a request for a shell with an identifier that was seen before was ignored",
-            );
+            let events = self
+                .timeline
+                .warn("a request for a shell with an identifier that was seen before was ignored");
             self.store(events, wall);
             return;
         }
@@ -1149,7 +1161,7 @@ impl Handshake {
             return;
         }
         self.requests.insert(id.as_str().to_string());
-        let events = self.timeline.open_level();
+        let events = self.timeline.open_level(id.as_str());
         self.store(events, wall);
         if self.sudo_holding() {
             self.holding = false;
@@ -1157,6 +1169,7 @@ impl Handshake {
         }
         self.marks.set_sudo(id);
         self.sudo = Some(Sudo {
+            id: id.as_str().to_string(),
             opened: now,
             stage: Stage::Open,
         });
@@ -1165,13 +1178,22 @@ impl Handshake {
     /// `sudo` is gone: no request stays open at the prompt. What the user typed while the keyboard was held may be a
     /// password with its Enter (a fake `RDY`, then `sudo` ended by its time limit): it is dropped, and Ctrl-U clears
     /// what of the word or the payload may still stand in the input of the terminal.
-    fn on_end(&mut self, now: Instant, turn: &mut Turn) {
-        if self.up_seen {
-            let wall = self.wall(now);
-            let events = self.timeline.close_level(self.mark_off, wall);
-            self.store(events, wall);
+    fn on_end(&mut self, id: Option<&Id>, now: Instant, turn: &mut Turn) {
+        if !self.up_seen {
+            return;
         }
-        if self.sudo.is_none() {
+        let wall = self.wall(now);
+        let Some(id) = id else {
+            let events = self
+                .timeline
+                .warn("the end of a shell without a valid identifier was ignored");
+            self.store(events, wall);
+            return;
+        };
+        let events = self.timeline.close_level(id.as_str(), self.mark_off, wall);
+        self.store(events, wall);
+        // Only the request of this shell is over; an `END` of an older shell does not touch a newer request.
+        if !self.sudo.as_ref().is_some_and(|s| s.id == id.as_str()) {
             return;
         }
         let held = self.sudo_holding();
@@ -2604,8 +2626,8 @@ mod tests {
             format!("\x1b]7711;{};REQ;{id}\x07", self.mark).into_bytes()
         }
 
-        fn end(&self) -> Vec<u8> {
-            format!("\x1b]7711;{};END\x07", self.mark).into_bytes()
+        fn end(&self, id: &str) -> Vec<u8> {
+            format!("\x1b]7711;{};END;{id}\x07", self.mark).into_bytes()
         }
 
         fn srdy(&self, id: &str) -> Vec<u8> {
@@ -2801,7 +2823,7 @@ mod tests {
         assert!(turn.host.is_empty());
         // After `END`.
         let mut r = requested();
-        let end = r.end();
+        let end = r.end(&b2(1));
         assert_eq!(r.out(&end, s(2)), Turn::default());
         assert_eq!(stage(&r), "closed");
         let rdy = r.srdy(&b2(1));
@@ -2862,7 +2884,7 @@ mod tests {
         // it must reach neither the prompt nor its history. The word, or the payload, may stand in the input queue.
         for (name, mut r, from) in [("Word", worded(), s(2)), ("Sent", sent(), s(2) + ms(200))] {
             r.key(b"hunter2\r", from + ms(50));
-            let end = r.end();
+            let end = r.end(&b2(1));
             let turn = r.out(&end, from + ms(60));
             assert_eq!(
                 turn.host,
@@ -2882,11 +2904,11 @@ mod tests {
         // Null control: while the request is only open nothing is held and `END` sends nothing, not even Ctrl-U.
         let mut r = requested();
         assert_eq!(r.key(b"ls\r", s(1) + ms(50)).host, b"ls\r");
-        let end = r.end();
+        let end = r.end(&b2(1));
         assert_eq!(r.out(&end, s(1) + ms(60)), Turn::default());
         // `END` without a request is nothing.
         let mut r = up_rig();
-        let end = r.end();
+        let end = r.end(&b2(1));
         assert_eq!(r.out(&end, s(1)), Turn::default());
         assert_eq!(stage(&r), "none");
     }
@@ -3075,7 +3097,7 @@ mod tests {
             ("the end of a request", || {
                 let mut r = worded();
                 r.key(b"hunter2", s(3));
-                let end = r.end();
+                let end = r.end(&b2(1));
                 r.out(&end, s(4));
                 r
             }),
@@ -3112,7 +3134,7 @@ mod tests {
                 "rdy" => probe.srdy(&b2(1)),
                 "ok" => probe.sok(&b2(1), WORD),
                 "ack" => probe.ack(LEN),
-                _ => probe.end(),
+                _ => probe.end(&b2(1)),
             }
             .len();
             for at in 0..=len {
@@ -3126,7 +3148,7 @@ mod tests {
                     "rdy" => r.srdy(&b2(1)),
                     "ok" => r.sok(&b2(1), WORD),
                     "ack" => r.sack(&b2(1), LEN),
-                    _ => r.end(),
+                    _ => r.end(&b2(1)),
                 };
                 let base = if kind == "ok" || kind == "ack" {
                     s(3)
@@ -3205,7 +3227,7 @@ mod tests {
             ("sent", sent),
             ("closed", || {
                 let mut r = requested();
-                let end = r.end();
+                let end = r.end(&b2(1));
                 r.out(&end, s(2));
                 r
             }),
@@ -3237,7 +3259,7 @@ mod tests {
                     "ok-wrong" => r.sok(&b2(1), &b2(5)),
                     "ack" => r.sack(&b2(1), LEN),
                     "ack-wrong" => r.sack(&b2(1), LEN + 1),
-                    "end" => r.end(),
+                    "end" => r.end(&b2(1)),
                     _ => r.req(&b2(2)),
                 };
                 let mut turn = r.out(&mark, s(3));
@@ -3279,15 +3301,25 @@ mod tests {
 
     impl Rig {
         /// `ESC ] 133 ; <letter> ; <M> ; <body> BEL`
+        /// A mark of the login shell.
         fn m(&self, letter: char, body: &str) -> Vec<u8> {
-            format!("\x1b]133;{letter};{};{body}\x07", self.mark).into_bytes()
+            self.m_in("", letter, body)
+        }
+
+        /// A mark of the shell `shell` (empty: the login shell, else the `B2` of its request).
+        fn m_in(&self, shell: &str, letter: char, body: &str) -> Vec<u8> {
+            format!("\x1b]133;{letter};{};{shell};{body}\x07", self.mark).into_bytes()
         }
 
         /// What the prompt of the rc prints: `D`, `A`, `B` and the visible prompt.
         fn prompt(&self, seq: u64, hist: u64, status: u8, dir: &str) -> Vec<u8> {
-            let mut out = self.m('D', &format!("{seq};{status};{dir}"));
-            out.extend(self.m('A', &format!("{seq};{hist}")));
-            out.extend(self.m('B', &seq.to_string()));
+            self.prompt_in("", seq, hist, status, dir)
+        }
+
+        fn prompt_in(&self, shell: &str, seq: u64, hist: u64, status: u8, dir: &str) -> Vec<u8> {
+            let mut out = self.m_in(shell, 'D', &format!("{seq};{status};{dir}"));
+            out.extend(self.m_in(shell, 'A', &format!("{seq};{hist}")));
+            out.extend(self.m_in(shell, 'B', &seq.to_string()));
             out.extend_from_slice(b"$ ");
             out
         }
@@ -3374,11 +3406,11 @@ mod tests {
                 b"\x1b]133;A;1;1\x07".to_vec(),
                 b"\x1b]133;D;0;/x\x07".to_vec(),
                 // another identifier
-                format!("\x1b]133;A;{};1;1\x07", other.as_str()).into_bytes(),
+                format!("\x1b]133;A;{};;1;1\x07", other.as_str()).into_bytes(),
                 // a letter that is not ours, and the right identifier
                 format!("\x1b]133;L;{};1\x07", r.mark).into_bytes(),
                 // the identifier of the handshake
-                format!("\x1b]133;A;{};1;1\x07", r.ready).into_bytes(),
+                format!("\x1b]133;A;{};;1;1\x07", r.ready).into_bytes(),
                 // the other kind with the wrong identifier
                 format!("\x1b]7711;{};CONN;1.2.3.4 1 5.6.7.8 2\x07", other.as_str()).into_bytes(),
             ]
@@ -3602,12 +3634,12 @@ mod tests {
     #[test]
     fn a_mark_that_an_escape_breaks_off_is_ordinary_output_and_the_next_mark_is_taken() {
         // `ESC` and something that is not `\` inside the body: not a mark. What follows is scanned again.
-        let total = format!("\x1b]133;A;{};1;1\x1bXtail", rig(None).mark).len()
+        let total = format!("\x1b]133;A;{};;1;1\x1bXtail", rig(None).mark).len()
             + rig(None).m('B', "1").len()
             + 3;
         for at in 0..=total {
             let mut r2 = rig(None);
-            let mut first = format!("\x1b]133;A;{};1;1", r2.mark).into_bytes();
+            let mut first = format!("\x1b]133;A;{};;1;1", r2.mark).into_bytes();
             first.extend_from_slice(b"\x1bXtail");
             let mut data = first.clone();
             data.extend(r2.m('B', "1"));
@@ -3627,7 +3659,7 @@ mod tests {
     #[test]
     fn a_mark_that_ends_with_st_is_a_mark_too() {
         let mut r = rig(None);
-        let mut data = format!("\x1b]133;B;{};1\x1b\\", r.mark).into_bytes();
+        let mut data = format!("\x1b]133;B;{};;1\x1b\\", r.mark).into_bytes();
         data.extend_from_slice(b"rest");
         assert_eq!(r.out(&data, ms(1)).terminal, b"rest");
     }
@@ -3700,31 +3732,85 @@ mod tests {
         assert_eq!(r.h.redactions(), 0);
     }
 
-    #[test]
-    fn a_shell_of_shsu_is_a_level_and_its_end_closes_it() {
+    fn rig_up() -> Rig {
         let mut r = rig(None);
         r.handshake();
         let up = r.up();
         r.out(&up, ms(300));
         r.out(&r.prompt(1, 1, 0, "/home"), ms(400));
-        r.out(&r.m('C', "1;1;shsu"), ms(410));
-        let req = r.req(&b2(1));
-        r.out(&req, ms(420));
-        let mut inner = r.prompt(1, 1, 0, "/root");
-        inner.extend(r.m('C', "1;1;whoami"));
-        inner.extend(r.prompt(2, 2, 0, "/root"));
-        r.out(&inner, ms(430));
-        let end = r.end();
-        r.out(&end, ms(440));
-        r.out(&r.prompt(2, 2, 0, "/home"), ms(450));
+        r
+    }
+
+    /// What the outer shell (at prompt `n`) and a shell of `shsu` under the name `id` print: `C` of `shsu`, the request,
+    /// the inner prompt 1 and then commands up to the inner prompt `upto` (1 to 3).
+    fn shsu_part(r: &Rig, id: &str, n: u64, upto: u64) -> Vec<u8> {
+        let mut data = r.m('C', &format!("{n};{n};shsu"));
+        data.extend(r.req(id));
+        data.extend(r.prompt_in(id, 1, 1, 0, "/root"));
+        if upto >= 2 {
+            data.extend(r.m_in(id, 'C', "1;1;whoami"));
+            data.extend(r.prompt_in(id, 2, 2, 0, "/root"));
+        }
+        if upto >= 3 {
+            data.extend(r.m_in(id, 'C', "2;2;id"));
+            data.extend(r.prompt_in(id, 3, 3, 0, "/root"));
+        }
+        data
+    }
+
+    /// The whole session of `shsu`: the part up to the inner prompt 3, and with `end` the `END` and the outer prompt
+    /// `n + 1`.
+    fn shsu_session(r: &Rig, id: &str, n: u64, end: bool) -> Vec<u8> {
+        let mut data = shsu_part(r, id, n, 3);
+        if end {
+            data.extend(r.end(id));
+            data.extend(r.prompt(n + 1, n + 1, 0, "/home"));
+        }
+        data
+    }
+
+    /// The outer shell runs `count` plain commands from prompt `from` on.
+    fn plain_commands(r: &Rig, from: u64, count: u64) -> Vec<u8> {
+        let mut data = Vec::new();
+        for n in from..from + count {
+            data.extend(r.m('C', &format!("{n};{n};cmd{n}")));
+            data.extend(r.prompt(n + 1, n + 1, 0, "/home"));
+        }
+        data
+    }
+
+    fn levels_and_texts(events: &Taken) -> Vec<(u8, String)> {
+        commands_of(events)
+            .iter()
+            .map(|c| (c.level, c.text.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    fn warn_texts(events: &Taken) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Rec::Warn(w) => Some(w.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shell_of_shsu_is_a_level_and_its_end_closes_it() {
+        let mut r = rig_up();
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
         let events = r.events();
-        let cmds = commands_of(&events);
-        assert_eq!(cmds.len(), 2, "{events:?}");
         assert_eq!(
-            (cmds[0].level, cmds[0].text.as_deref()),
-            (1, Some("whoami"))
+            levels_and_texts(&events),
+            [
+                (1, "whoami".to_string()),
+                (1, "id".to_string()),
+                (0, "shsu".to_string())
+            ],
+            "{events:?}"
         );
-        assert_eq!((cmds[1].level, cmds[1].text.as_deref()), (0, Some("shsu")));
+        assert!(warn_texts(&events).is_empty());
         // A request before the prompt is up opens no level (null control for the number of levels above).
         let mut r = rig(None);
         let req = r.req(&b2(1));
@@ -3735,43 +3821,19 @@ mod tests {
         assert_eq!(commands_of(&r.events())[0].level, 0);
     }
 
-    /// The outer prompt 1, `shsu`, its request, an inner shell with two commands, `END`, the outer prompt 2.
-    fn shsu_session(r: &Rig, id: &str, with_end: bool) -> Vec<u8> {
-        let mut data = r.m('C', "1;1;shsu");
-        data.extend(r.req(id));
-        data.extend(r.prompt(1, 1, 0, "/root"));
-        data.extend(r.m('C', "1;1;whoami"));
-        data.extend(r.prompt(2, 2, 0, "/root"));
-        data.extend(r.m('C', "2;2;id"));
-        data.extend(r.prompt(3, 3, 0, "/root"));
-        if with_end {
-            data.extend(r.end());
-            data.extend(r.prompt(2, 2, 0, "/home"));
-        }
-        data
-    }
-
-    fn rig_up() -> Rig {
-        let mut r = rig(None);
-        r.handshake();
-        let up = r.up();
-        r.out(&up, ms(300));
-        r.out(&r.prompt(1, 1, 0, "/home"), ms(400));
-        r
-    }
-
     #[test]
     fn a_copy_of_a_session_with_shsu_makes_no_entry_and_the_real_session_goes_on() {
         for with_end in [true, false] {
             let mut r = rig_up();
-            let session = shsu_session(&r, &b2(1), true);
-            r.out(&session, ms(500));
+            r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
             let before = r.events();
-            let levels: Vec<u8> = commands_of(&before).iter().map(|c| c.level).collect();
-            assert_eq!(levels, [1, 1, 0], "the real session: {before:?}");
+            assert_eq!(
+                commands_of(&before).len(),
+                3,
+                "the real session: {before:?}"
+            );
             // The host prints a copy of the session with the right identifier, whole or cut off before `END`.
-            let copy = shsu_session(&r, &b2(1), with_end);
-            r.out(&copy, ms(600));
+            r.out(&shsu_session(&r, &b2(1), 1, with_end), ms(600));
             let after = r.events();
             assert_eq!(
                 commands_of(&after).len(),
@@ -3780,88 +3842,155 @@ mod tests {
             );
             assert!(warnings_of(&after) >= 1, "with_end {with_end}");
             // The real session goes on with the right numbers and levels: a second `shsu` with a new identifier.
-            let mut next = r.m('C', "2;2;shsu");
-            next.extend(r.req(&b2(2)));
-            next.extend(r.prompt(1, 1, 0, "/root"));
-            next.extend(r.m('C', "1;1;date"));
-            next.extend(r.prompt(2, 2, 0, "/root"));
-            next.extend(r.end());
-            next.extend(r.prompt(3, 3, 0, "/home"));
-            r.out(&next, ms(700));
+            r.out(&shsu_session(&r, &b2(2), 2, true), ms(700));
             let events = r.events();
-            let got: Vec<(u8, Option<&str>)> = commands_of(&events)
-                .iter()
-                .map(|c| (c.level, c.text.as_deref()))
-                .collect();
             assert_eq!(
-                got,
-                [(1, Some("date")), (0, Some("shsu"))],
+                levels_and_texts(&events),
+                [
+                    (1, "whoami".to_string()),
+                    (1, "id".to_string()),
+                    (0, "shsu".to_string())
+                ],
                 "with_end {with_end}"
             );
         }
     }
 
     #[test]
+    fn a_copy_cut_off_before_end_whose_last_number_is_one_of_the_outer_shell_loses_nothing_after_it()
+     {
+        // The outer shell is at prompt 2. The inner shell of the copy ends at its prompt 2 (the current number of the
+        // outer shell) or at its prompt 3 (the next one). Without a name on the marks the copy could not be told from the
+        // outer shell, and what followed was swallowed.
+        for upto in [2, 3] {
+            let mut r = rig_up();
+            r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+            r.events();
+            r.out(&shsu_part(&r, &b2(1), 1, upto), ms(600));
+            let copy = r.events();
+            assert_eq!(commands_of(&copy).len(), 0, "upto {upto}: {copy:?}");
+            r.out(&plain_commands(&r, 2, 3), ms(700));
+            let events = r.events();
+            assert_eq!(
+                levels_and_texts(&events),
+                [
+                    (0, "cmd2".to_string()),
+                    (0, "cmd3".to_string()),
+                    (0, "cmd4".to_string())
+                ],
+                "upto {upto}: {events:?}"
+            );
+            assert!(warn_texts(&events).is_empty(), "{:?}", warn_texts(&events));
+        }
+    }
+
+    #[test]
+    fn a_copy_with_the_end_of_an_earlier_shsu_does_not_close_the_inner_shell_that_runs() {
+        let mut r = rig_up();
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+        r.events();
+        // The second `shsu` runs: its inner shell has said its first prompt and one command.
+        let mut data = r.m('C', "2;2;shsu");
+        data.extend(r.req(&b2(2)));
+        data.extend(r.prompt_in(&b2(2), 1, 1, 0, "/root"));
+        data.extend(r.m_in(&b2(2), 'C', "1;1;date"));
+        r.out(&data, ms(600));
+        // A copy of the first session is printed, with its `END`.
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(650));
+        assert_eq!(commands_of(&r.events()).len(), 0);
+        // The inner shell stays open: its next prompt closes `date` at level 1, its `END` and the outer prompt the rest.
+        let mut data = r.prompt_in(&b2(2), 2, 2, 0, "/root");
+        data.extend(r.end(&b2(2)));
+        data.extend(r.prompt(3, 3, 0, "/home"));
+        r.out(&data, ms(700));
+        let events = r.events();
+        assert_eq!(
+            levels_and_texts(&events),
+            [(1, "date".to_string()), (0, "shsu".to_string())],
+            "{events:?}"
+        );
+    }
+
+    #[test]
     fn two_real_shsu_one_after_the_other_both_get_their_level() {
         let mut r = rig_up();
-        let first = shsu_session(&r, &b2(1), true);
-        r.out(&first, ms(500));
-        let mut second = r.m('C', "2;2;shsu");
-        second.extend(r.req(&b2(2)));
-        second.extend(r.prompt(1, 1, 0, "/root"));
-        second.extend(r.m('C', "1;1;date"));
-        second.extend(r.prompt(2, 2, 0, "/root"));
-        second.extend(r.end());
-        second.extend(r.prompt(3, 3, 0, "/home"));
-        r.out(&second, ms(600));
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+        r.out(&shsu_session(&r, &b2(2), 2, true), ms(600));
         let events = r.events();
         let levels: Vec<u8> = commands_of(&events).iter().map(|c| c.level).collect();
-        assert_eq!(levels, [1, 1, 0, 1, 0], "{events:?}");
+        assert_eq!(levels, [1, 1, 0, 1, 1, 0], "{events:?}");
         assert_eq!(warnings_of(&events), 0);
     }
 
     #[test]
+    fn the_end_of_a_shell_needs_its_own_identifier() {
+        let mut r = rig_up();
+        let mut data = r.m('C', "1;1;shsu");
+        data.extend(r.req(&b2(1)));
+        data.extend(r.prompt_in(&b2(1), 1, 1, 0, "/root"));
+        data.extend(r.m_in(&b2(1), 'C', "1;1;whoami"));
+        r.out(&data, ms(500));
+        // An `END` with another identifier, or with none, does nothing but warn.
+        let other = r.end(&b2(7));
+        r.out(&other, ms(510));
+        let bare = format!("\x1b]7711;{};END\x07", r.mark).into_bytes();
+        r.out(&bare, ms(520));
+        let events = r.events();
+        assert_eq!(commands_of(&events).len(), 0, "{events:?}");
+        assert_eq!(warnings_of(&events), 2, "{events:?}");
+        // Null control: the inner shell is still open, and its own `END` closes it.
+        let mut data = r.prompt_in(&b2(1), 2, 2, 0, "/root");
+        data.extend(r.end(&b2(1)));
+        data.extend(r.prompt(2, 2, 0, "/home"));
+        r.out(&data, ms(600));
+        let events = r.events();
+        assert_eq!(
+            levels_and_texts(&events),
+            [(1, "whoami".to_string()), (0, "shsu".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_end_of_another_shell_does_not_close_the_request_that_is_open() {
+        let mut r = worded();
+        r.key(b"hunter2", s(3));
+        let other = r.end(&b2(7));
+        assert_eq!(r.out(&other, s(4)), Turn::default());
+        assert_eq!(stage(&r), "word", "still waiting for its `OK`");
+        // Null control: the `END` of its own shell closes it and clears what was typed.
+        let own = r.end(&b2(1));
+        assert_eq!(r.out(&own, s(5)).host, [0x15]);
+        assert_eq!(stage(&r), "closed");
+    }
+
+    #[test]
     fn a_host_cannot_fill_the_memory_with_requests() {
-        let texts = |events: &Taken| -> Vec<String> {
-            events
-                .iter()
-                .filter_map(|(_, e)| match e {
-                    Rec::Warn(w) => Some(w.text.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
         let mut r = rig_up();
         r.out(&r.m('C', "1;1;shsu"), ms(410));
         // 1024 different identifiers are all taken (null control: no warning, a level each time).
         for n in 0..1024u32 {
             let id = format!("{n:032x}");
             let mut data = r.req(&id);
-            data.extend(r.end());
+            data.extend(r.end(&id));
             r.out(&data, ms(420));
         }
         let taken = r.events();
-        assert!(texts(&taken).is_empty(), "{:?}", texts(&taken));
-        // The next one, new as it is, opens no level and is told.
-        let mut data = r.req(&format!("{:032x}", 5000));
-        data.extend(r.prompt(1, 1, 0, "/root"));
-        data.extend(r.m('C', "1;1;whoami"));
-        data.extend(r.prompt(2, 2, 0, "/root"));
+        assert!(warn_texts(&taken).is_empty(), "{:?}", warn_texts(&taken));
+        // The next one, new as it is, opens no level and is told; the marks of that shell find no level.
+        let id = format!("{:032x}", 5000);
+        let mut data = r.req(&id);
+        data.extend(r.prompt_in(&id, 1, 1, 0, "/root"));
+        data.extend(r.m_in(&id, 'C', "1;1;whoami"));
+        data.extend(r.prompt_in(&id, 2, 2, 0, "/root"));
         r.out(&data, ms(430));
         let events = r.events();
+        let texts = warn_texts(&events);
         assert_eq!(
-            texts(&events)
-                .iter()
-                .filter(|t| t.contains("requests"))
-                .count(),
+            texts.iter().filter(|t| t.contains("requests")).count(),
             1,
-            "{:?}",
-            texts(&events)
+            "{texts:?}"
         );
-        assert!(
-            commands_of(&events).iter().all(|c| c.level == 0),
-            "{events:?}"
-        );
+        assert!(commands_of(&events).is_empty(), "{events:?}");
     }
 
     /// Speed: output without a mark takes the fast path; a large mark in small reads is linear. Numbers for the report:
