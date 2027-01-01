@@ -10,7 +10,9 @@ from pathlib import Path
 
 def lab_processes(directory: Path) -> list[str]:
     """Command lines of all processes that mention the lab directory."""
-    out = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=10, check=True).stdout
+    out = subprocess.run(
+        ["ps", "-axo", "command"], capture_output=True, text=True, errors="replace", timeout=10, check=True
+    ).stdout
     return [ln for ln in out.splitlines() if str(directory) in ln]
 
 
@@ -19,7 +21,9 @@ def sshd_pids() -> set[int]:
 
     Children rewrite their title, so the lab directory is not always visible; the name is.
     """
-    out = subprocess.run(["ps", "-axo", "pid=,stat=,command="], capture_output=True, text=True, timeout=10, check=True)
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,stat=,command="], capture_output=True, text=True, errors="replace", timeout=10, check=True
+    )
     found = set()
     for ln in out.stdout.splitlines():
         parts = ln.split(None, 2)
@@ -97,7 +101,12 @@ def parse_process_table(out: str) -> dict[int, tuple[int, str, str]]:
 
 def process_table() -> dict[int, tuple[int, str, str]]:
     out = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,stat=,command="], capture_output=True, text=True, timeout=10, check=True
+        ["ps", "-axo", "pid=,ppid=,stat=,command="],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=10,
+        check=True,
     ).stdout
     return parse_process_table(out)
 

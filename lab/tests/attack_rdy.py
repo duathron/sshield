@@ -25,7 +25,9 @@ IDENTIFIER = re.compile(r"bash --norc -c .*SHD:([0-9a-f]{32}):RDY.* shsu ")
 seen = None
 end = time.monotonic() + 120
 while time.monotonic() < end and not os.path.exists(trigger):
-    found = IDENTIFIER.search(subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout)
+    found = IDENTIFIER.search(
+        subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, errors="replace").stdout
+    )
     if found and found.group(1) != seen:
         seen = found.group(1)
         with open(log, "w") as f:

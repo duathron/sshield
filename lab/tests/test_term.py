@@ -150,7 +150,9 @@ def test_close_ends_a_process_in_a_session_of_its_own(term):
     """Like the sshd of the inetd lab: own session, so neither the PTY nor the job's group reaches it."""
     code = "import os; (os.setsid(), os.execvp('sleep', ['sleep', '304'])) if os.fork() == 0 else os.wait()"
     term.send(f'python3 -c "{code}" &\r', 1.0)
-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10, check=True).stdout
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,command="], capture_output=True, text=True, errors="replace", timeout=10, check=True
+    ).stdout
     (job,) = [int(ln.split()[0]) for ln in out.splitlines() if ln.split(None, 1)[1:] == ["sleep 304"]]
     assert alive(job)
     term.close()

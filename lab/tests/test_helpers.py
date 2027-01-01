@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from helpers import parse_process_table, process_table
 
 SAMPLE = (
@@ -29,3 +31,27 @@ def test_the_table_of_this_machine_holds_this_process():
     import os
 
     assert os.getpid() in process_table()
+
+
+def test_a_command_that_is_not_utf8_does_not_break_the_tables_and_a_plain_decode_does():
+    """Another program of the machine may start with a byte that is not UTF-8 in its arguments (seen on a Mac: 0xff).
+    Null control: `ps` read with the plain decoder of `text=True` fails on the same process."""
+    import subprocess
+
+    from helpers import lab_processes, sshd_pids
+
+    child = subprocess.Popen(["sh", "-c", "sleep 30; :", b"mark-\xff-mark"], stdin=subprocess.DEVNULL)  # noqa: S603, S607
+    try:
+        table = process_table()
+        assert child.pid in table and "mark-" in table[child.pid][2]
+        assert lab_processes(Path("/no/such/lab/directory")) == []
+        assert isinstance(sshd_pids(), set)
+        try:
+            subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=10, check=True)  # noqa: S603, S607
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise AssertionError("the plain decoder did not fail: the test does not see the fault")
+    finally:
+        child.kill()
+        child.wait()

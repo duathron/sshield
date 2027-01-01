@@ -174,9 +174,16 @@ def test_a_pipe_that_is_not_filled_in_time_gives_the_plain_session_with_the_reas
         assert 3 < time.monotonic() - begin < 7.5
         # No payload was asked for, and the login shell follows: the session is a plain one.
         assert case.rdy not in s.host.buf
-        s.host.expect(b"$ ", 10)
-        s.host.send(b"echo alive-$((6*7))\r")
-        s.host.expect(b"alive-42", 5)
+        # No wait for a prompt: its look is the login shell's own (`$ `, `%`, a long host name), and a line typed before
+        # it is read stays in the terminal. The end mark is the answer, which the typed line does not contain; the line
+        # is sent again until it comes, for a shell that throws away what was typed before its first prompt.
+        for attempt in range(8):
+            s.host.send(b"echo alive-$((6*7))\r")
+            try:
+                s.host.expect(b"alive-42", 3)
+                break
+            except AssertionError:
+                assert attempt < 7, s.host.buf
         s.host.send(b"exit 0\r")
         assert s.host.finish() == 0
     assert "3" in late.marks()

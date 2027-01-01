@@ -177,9 +177,23 @@ def test_busy_port_is_skipped(monkeypatch):
         busy.listen()
         port = busy.getsockname()[1]
         calls = _busy_port_then(monkeypatch, port, always=False)
-        monkeypatch.setattr("server.READY_SECONDS", 1.5)  # the busy socket never answers: do not wait 5 s
+        # The busy socket never answers: do not wait the whole 5 s for it. Only the first try gets the short limit; the
+        # second one starts a real `sshd`, which on a slow machine needs more than 1.5 s to answer.
+        import server
+
+        real_limit, real_wait = server.READY_SECONDS, server._wait_ready
+        monkeypatch.setattr(server, "READY_SECONDS", real_limit)  # put back at the end of the test
+        tries = []
+
+        def wait_ready(config, proc):
+            tries.append(1)
+            server.READY_SECONDS = 1.5 if len(tries) == 1 else real_limit
+            return real_wait(config, proc)
+
+        monkeypatch.setattr(server, "_wait_ready", wait_ready)
         with lab("loopback") as lb:
             assert len(calls) >= 2, "the busy port was never offered"
+            assert server.READY_SECONDS == real_limit, "the second try had the limit of the first"
             assert f"Port {port}\n" not in (lb.dir / "sshd_config").read_text()
             assert ssh(lb.config, lb.host, "echo", "ok").stdout.strip() == "ok"
 
