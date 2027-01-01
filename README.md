@@ -66,7 +66,9 @@ cannot keep its promise: there is no fallback to a plain session for `--ir` and 
   neighbours, the byte order mark, tag characters) shows as `?` and no name runs anything. Umlauts, CJK and emoji stay
   as far as the locale of the host knows them (on CentOS 7 an emoji shows as `?`). If your start files make `LC_ALL`
   read-only, the prompt is whole all the same, but in these names every character that is not ASCII shows as `?`,
-  umlauts too. A read-only `IFS` or a read-only name like `x` in your start files changes nothing in the prompt.
+  umlauts too. A read-only `IFS` or a read-only name like `x` in your start files changes nothing in the prompt. A start
+  file that defines a function `builtin` which does not pass its arguments on breaks the prompt (names and path empty, no
+  status); with `--no-history` the session is then refused after 30 s (status 2) and the history stays untouched.
 - **Comfort.** `ls` and `grep` get colour. The readline settings for coloured completion, `show-all-if-ambiguous` and
   search with the arrow keys from the start of the line are set. Your own start files, `~/.inputrc` or an alias of yours
   win over all of this. If your start files make `PS1` read-only or set it in `PROMPT_COMMAND`, your prompt stays.
