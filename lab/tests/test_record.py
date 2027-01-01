@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -406,15 +407,22 @@ def test_two_sessions_to_the_same_host_make_two_records_that_do_not_mix(tmp_path
         seal_of(directory)
 
 
-def test_the_record_goes_on_after_ctrl_z_and_fg_and_the_time_of_the_stop_is_not_in_it(tmp_path):
+STOP_SECONDS = 3.0
+
+
+def test_the_record_goes_on_after_ctrl_z_and_fg_and_the_time_of_the_stop_stays_in_the_timeline_as_real_time(tmp_path):
+    """The stop is real time: the second command starts at least `STOP_SECONDS` after the first one ends (F5 of the
+    gate: the name of this test once said the opposite, and the test asserted no time at all)."""
     with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
         assert expect_prompt(s, WAIT_REAL), s.received
         s.type(b"echo before-the-stop\r")
         assert s.expect(b"before-the-stop", 10), s.received
+        assert expect_prompt(s, WAIT_REAL), s.received
         s.type(b"\r~\x1a")  # the escape of ssh that stops the session
         assert s.status(10) == ("stopped", 0)
         directory = the_session(tmp_path)
         assert lock_held(directory), "stopped is not ended: the record is still held"
+        time.sleep(STOP_SECONDS)
         s.fg()
         s.type(b"echo after-the-stop-$((6*7))\r")
         assert s.expect(b"after-the-stop-42", 10), s.received
@@ -423,6 +431,12 @@ def test_the_record_goes_on_after_ctrl_z_and_fg_and_the_time_of_the_stop_is_not_
     raw = (directory / "stream.raw").read_bytes()
     assert b"before-the-stop" in raw and b"after-the-stop-42" in raw
     seal_of(directory)
+    first, second = (e for e in read_events(directory) if e["type"] == "cmd" and "-the-stop" in (e["text"] or ""))
+
+    def seconds(stamp: str) -> float:
+        return dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=dt.UTC).timestamp()
+
+    assert seconds(second["start"]) - seconds(first["end"]) >= STOP_SECONDS
 
 
 # --- S1: a typed secret reaches no file of ours
