@@ -344,6 +344,7 @@ def test_the_tmux_start_is_not_changed_by_a_function_command_or_type_of_the_host
         env={"HISTFILE": None},
         shell="bash",
         share=(tmp_path,),
+        unprivileged=False,  # the directory of the stand-in is the test's own (mode 700), as in test_modes.py
     ) as s:
         out = s.host.buf.decode(errors="replace")
         assert "shld: tmux session w9 (existing): keeps running on this host until you end it" in out, out

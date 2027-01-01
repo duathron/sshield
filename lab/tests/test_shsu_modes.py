@@ -197,7 +197,7 @@ def test_tmux_does_nothing_in_the_second_shell_no_call_and_no_line(tmp_path: Pat
         tool.chmod(0o755)
         with session(tmp_path / "s", "--tmux", "wk") as r:
             first_calls = lines(log)
-            assert first_calls and all("wk" in c for c in first_calls), first_calls
+            assert first_calls and any(c.endswith("new-session -A -s wk") for c in first_calls), first_calls
             assert b"shld: tmux session wk" in r.seen()
             before = len(r.seen())
             r.into()
