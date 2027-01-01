@@ -184,10 +184,28 @@ fn visible(f: &Facts) -> Vec<Line> {
     out
 }
 
+/// How far the count of commands can be trusted: said with a record and without one.
+fn timeline(f: &Facts) -> Option<Line> {
+    match f.coverage {
+        Coverage::Full => None,
+        Coverage::Gap { since, enters } => Some(warning(
+            "",
+            format!(
+                "timeline: may be incomplete, no marks after {}, {} lines entered since",
+                clock::local_text(since.time()),
+                enters
+            ),
+        )),
+        Coverage::None { reason } => Some(warning("", format!("timeline: none ({})", one(reason)))),
+    }
+}
+
 /// Where the record is, how far the timeline can be trusted, and the seal.
 fn record(f: &Facts) -> Vec<Line> {
     let Some(closed) = f.record else {
-        return vec![line("record", "not recorded (--no-record)")];
+        let mut out = vec![line("record", "not recorded (--no-record)")];
+        out.extend(timeline(f));
+        return out;
     };
     let mut out = vec![warning(
         "record",
@@ -196,20 +214,7 @@ fn record(f: &Facts) -> Vec<Line> {
             one(&closed.dir.to_string_lossy())
         ),
     )];
-    match f.coverage {
-        Coverage::Full => {}
-        Coverage::Gap { since, enters } => out.push(warning(
-            "",
-            format!(
-                "timeline: may be incomplete, no marks after {}, {} lines entered since",
-                clock::local_text(since.time()),
-                enters
-            ),
-        )),
-        Coverage::None { reason } => {
-            out.push(warning("", format!("timeline: none ({})", one(reason))))
-        }
-    }
+    out.extend(timeline(f));
     let sealed = &closed.sealed;
     if sealed.dropped > 0 || sealed.errors > 0 {
         out.push(warning(
@@ -386,6 +391,42 @@ mod tests {
         );
         // the rest is the receipt of a recorded session
         assert!(text.starts_with("shld     web01  00:41:12  37 commands\nhost     sshield files: none written by design\n"));
+    }
+
+    #[test]
+    fn without_a_record_the_count_is_still_said_to_be_doubtful_when_it_is() {
+        let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
+        let gap = receipt(
+            &Modes::default(),
+            &Coverage::Gap { since, enters: 3 },
+            0,
+            None,
+            false,
+        );
+        assert!(
+            gap.ends_with(&format!(
+                "record   not recorded (--no-record)\n         timeline: may be incomplete, no marks after {}, 3 lines entered since\n",
+                clock::local_text(since.time())
+            )),
+            "{gap}"
+        );
+        let none = receipt(
+            &Modes::default(),
+            &Coverage::None {
+                reason: "no marks".into(),
+            },
+            0,
+            None,
+            false,
+        );
+        assert!(
+            none.ends_with(
+                "record   not recorded (--no-record)\n         timeline: none (no marks)\n"
+            ),
+            "{none}"
+        );
+        // Null control: a whole timeline has no line, with or without a record.
+        assert!(!receipt(&Modes::default(), &Coverage::Full, 0, None, false).contains("timeline"));
     }
 
     #[test]

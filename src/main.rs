@@ -451,6 +451,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_receipt_follows_a_session_that_ended_and_not_a_refusal_an_error_or_a_signal_of_the_tool() {
+        use pty::sys::{SIGHUP, SIGINT, SIGTERM};
+        let ended = |status| Ok(Finished::Ending(Ending::Exit(status)));
+        // null control: a session that ended, with any status, and the ending of ssh by a signal of its own
+        assert!(receipt_due(&ended(0), None));
+        assert!(receipt_due(&ended(255), None));
+        assert!(receipt_due(&Ok(Finished::Ending(Ending::Signal(9))), None));
+        // a signal that is not the end of the tool (Ctrl-C reaches ssh) still gets the receipt
+        assert!(receipt_due(&ended(130), Some(SIGINT)));
+        // SIGTERM and SIGHUP end the tool: the record is sealed, and no receipt is written
+        assert!(!receipt_due(&ended(0), Some(SIGTERM)));
+        assert!(!receipt_due(&ended(0), Some(SIGHUP)));
+        assert!(!receipt_due(
+            &Ok(Finished::Ending(Ending::Signal(SIGTERM))),
+            Some(SIGTERM)
+        ));
+        // no session: a refusal and an error of the tool
+        assert!(!receipt_due(&Ok(Finished::Refused("x".into())), None));
+        assert!(!receipt_due(&Err("shld: x".to_string()), None));
+    }
+
+    #[test]
     fn a_signal_and_the_result_of_the_tool_give_the_ending() {
         use pty::sys::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
         let err = || Err("shld: x".to_string());

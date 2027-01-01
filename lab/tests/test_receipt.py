@@ -140,3 +140,31 @@ def test_ir_names_env_and_not_the_bash_3_wait_and_a_session_without_ir_names_nei
     # null control: without `--ir` there is no `env`, and the host with bash 3 (or not) is named
     normal = receipt_of(run_shld(tmp_path / "normal").screen)
     assert "env" not in re.search(r"programs shld started on the host: (.*)", normal).group(1), normal
+
+
+@container_only
+def test_tmux_is_named_with_its_session_and_that_it_is_not_checked_and_only_with_the_option(tmp_path: Path):
+    from test_handshake_lab import expect_prompt, real_run
+
+    with real_run(tmp_path, None) as lb:
+        argv = [shld(), "-F", str(lb.config), "--tmux", "w1", lb.host]
+        with Session(tmp_path, "", argv=argv) as s:
+            assert s.expect(b"tmux session w1 (new): keeps running on this host", 30), s.received
+            s.type(b"echo in-$((6*7))\r")
+            assert s.expect(b"in-42", 15), s.received[-300:]
+            s.type(b"exit\r")  # the shell in tmux ends, and with it the tmux session: the shell of the tool goes on
+            assert s.expect(b"[exited]", 15), s.received[-300:]
+            assert expect_prompt(s, 30), s.received[-300:]
+            s.type(b"echo back-$((6*7))\r")
+            assert s.expect(b"back-42", 15), s.received[-300:]
+            s.type(b"exit\r")
+            assert s.end(20) == ("exited", 0), s.received[-300:]
+            shown = plain(s.received)
+    receipt = receipt_of_any(shown)
+    assert re.search(r"^ {9}programs shld started on the host: .*head, tmux \(--tmux\)$", receipt, re.M), receipt
+    assert "\n         tmux session w1: not checked\n" in receipt, receipt
+    # null control: the same kind of session without the option names no tmux
+    control = receipt_of(run_shld(tmp_path / "plain").screen)
+    named = [line for line in control.splitlines() if "(--tmux)" in line or line.strip().startswith("tmux session")]
+    if named:
+        raise AssertionError(repr(control))

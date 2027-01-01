@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -32,6 +33,8 @@ from test_handshake_lab import WAIT_REAL, container_only, expect_prompt, real_ru
 from test_session import Session, shld
 
 LOGIN_FAILED = "login failed"
+CSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+INCOMPLETE = re.compile(rb"incomplete: (\d+) bytes of output and (\d+) lines or blocks not written")
 TAP = Path(__file__).resolve().parent / "tap_ssh.py"
 
 
@@ -610,10 +613,15 @@ def test_a_file_that_cannot_grow_any_more_stops_the_stream_and_not_the_session(t
         during, after, directory = flood_session(tmp_path, lb, 128 * 1024)
     assert during.count(b"a") >= 1 << 20, "the session got every byte of the host"
     assert b"record" not in during.split(b"recording")[-1], "nothing about the record while the session runs"
-    assert b"shld: the record is incomplete (" in after[len(during) :], after[-300:]
     events = read_events(directory)
     seal = events[-1]
     assert seal["type"] == "seal" and seal["dropped_bytes"] > 0 and seal["write_errors"] >= 1, seal
+    # the receipt says it, with the numbers of the seal, and only after the session
+    said = INCOMPLETE.search(CSI.sub(b"", after[len(during) :]))
+    assert said, after[-400:]
+    assert (int(said.group(1)), int(said.group(2))) == (seal["dropped_bytes"], seal["write_errors"]), (said, seal)
+    # said once: the receipt is the one place (no second line of the tool about the same record)
+    assert b"the record is incomplete" not in after, after[-400:]
     assert seal["stream_bytes"] <= 128 * 1024
     assert any(e["type"] == "warn" and "stream.raw stopped" in e["text"] for e in events), kinds(events)
     assert events[-2]["type"] == "end" and events[-2]["status"] == 0
@@ -623,7 +631,7 @@ def test_a_file_that_cannot_grow_any_more_stops_the_stream_and_not_the_session(t
 def test_null_control_the_same_session_without_a_limit_is_whole(tmp_path):
     with real_run(tmp_path, None) as lb:
         during, after, directory = flood_session(tmp_path, lb, None)
-    assert b"record is incomplete" not in after
+    assert INCOMPLETE.search(CSI.sub(b"", after)) is None, after[-400:]
     seal = read_events(directory)[-1]
     assert (seal["dropped_bytes"], seal["write_errors"]) == (0, 0), seal
     assert seal["stream_bytes"] > 1 << 20

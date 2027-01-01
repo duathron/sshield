@@ -454,10 +454,6 @@ def test_tmux_new_session_runs_as_the_first_command_and_detaching_brings_the_pro
         assert rc.value(s.host, "${TMUX-unset}") == "unset", "the shell of the tool is not in tmux"
         assert tmux_cmd(socket_dir, "has-session", "-t", "=w1").returncode == 0, "the session keeps running"
         leave(s.host)
-        # the receipt names tmux, and says that what runs inside it is not checked (and does not, without `--tmux`)
-        shown = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s.host.output().decode(errors="replace")).replace("\r\n", "\n")
-        assert re.search(r"^ {9}programs shld started on the host: .*head, tmux \(--tmux\)", shown, re.M), shown
-        assert "tmux session w1: not checked\n" in shown, shown
 
 
 def detach(socket_dir: Path, name: str) -> None:
