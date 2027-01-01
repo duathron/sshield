@@ -132,3 +132,39 @@ def test_null_control_a_leg_that_empties_the_wrong_file_list_runs_a_file_twice_a
     exclusive = ran(tmp_path, "exclusive", weak)
     assert sorted(shared + exclusive) != ["test_a.py", "test_b.py", "test_server.py"]
     assert set(shared) & set(exclusive)
+
+
+# --- files given as arguments: a shard that was skipped (no file left after the exclusive one moved) keeps the numbers
+
+NAMED = ("lab/tests/test_a.py", "lab/tests/test_b.py", "lab/tests/test_server.py", "lab/tests/test_c.py")
+
+
+def named_run(tmp_path: Path, script: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    scratch(tmp_path, ["test_a.py", "test_b.py", "test_server.py", "test_c.py"], script)
+    p = run(tmp_path, NAMED, env={"SHARDS": "3"})
+    return p, sorted(m.name.rsplit(".", 1)[0] for m in (tmp_path / "marks").iterdir())
+
+
+def test_a_skipped_shard_does_not_hide_the_result_of_a_shard_that_ran(tmp_path: Path) -> None:
+    """Four files dealt to three shards: the third file is the exclusive one, so shard 3 is empty and skipped while
+    shards 1 and 2 run."""
+    p, ran_files = named_run(tmp_path, SCRIPT)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "RED" not in p.stdout
+    assert ran_files == ["test_a.py", "test_b.py", "test_c.py", "test_server.py"]
+
+
+def test_null_control_the_counter_of_the_old_launch_loop_gives_a_false_red(tmp_path: Path) -> None:
+    """The old code counted a skipped shard in a running number that named the result files of the launched ones."""
+    skip = ': >"$work/junit-$k.skip"; fi'
+    who = '        n=$(cat "$work/who-$p")\n'
+    settle = "settle() {\n"
+    assert (SCRIPT.count(skip), SCRIPT.count(who), SCRIPT.count(settle)) == (1, 1, 1)
+    old = (
+        SCRIPT.replace(skip, ': >"$work/junit-$k.skip"; done=$((done + 1)); fi')
+        .replace(who, "        n=$done; done=$((done + 1))\n")
+        .replace(settle, "done=1\nsettle() {\n")
+    )
+    p, _ = named_run(tmp_path, old)
+    assert p.returncode != 0
+    assert "shard 1: RED (no result)" in p.stdout

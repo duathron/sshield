@@ -223,12 +223,13 @@ launch() {
             ${PYTEST_ARGS:-} $files
     ) >"$work/shard-$1.log" 2>&1 &
     pids="$pids $!"
+    echo "$1" >"$work/who-$!" # which shard this pid is: a skipped (empty) shard makes the order differ from the numbers
 }
-# Wait for the shards that were launched and keep their exit codes.
+# Wait for the shards that were launched and keep their exit codes, each under the number of its shard.
 settle() {
     for p in $pids; do
-        if wait "$p"; then echo 0 >"$work/rc-$done"; else echo $? >"$work/rc-$done"; fi
-        done=$((done + 1))
+        n=$(cat "$work/who-$p")
+        if wait "$p"; then echo 0 >"$work/rc-$n"; else echo $? >"$work/rc-$n"; fi
         # Out of the list as soon as it was waited for: an interrupt signals only what still runs (the pid of a shard
         # that was waited for may be given to another process).
         rest=""
@@ -236,10 +237,9 @@ settle() {
         pids=$rest
     done
 }
-done=1
 k=1
 while [ "$k" -le "$shards" ]; do
-    if [ -s "$work/files-$k" ]; then launch "$k"; else echo 0 >"$work/rc-$k"; : >"$work/junit-$k.skip"; done=$((done + 1)); fi
+    if [ -s "$work/files-$k" ]; then launch "$k"; else echo 0 >"$work/rc-$k"; : >"$work/junit-$k.skip"; fi
     k=$((k + 1))
 done
 settle
