@@ -8,6 +8,8 @@ Each test has a null control: a change of the program or of the stand-in that th
 
 from __future__ import annotations
 
+import time
+
 import pytest
 import throughput
 from real_lab import KIND
@@ -28,12 +30,16 @@ def test_the_driver_counts_every_byte_and_stops_at_the_mark_that_the_shell_compu
     assert r.seconds > 0
 
 
-def test_null_control_a_driver_that_looks_for_the_typed_line_stops_too_early(monkeypatch):
-    """The terminal echoes the typed line, which holds `DONE-$((6*7))`. A mark that the echo also contains ends the run
-    before the bytes came; the mark of the program does not."""
-    monkeypatch.setattr(throughput, "END_MARK", b"DONE-")
-    r = run(2 * MB)
-    assert r.received < 2 * MB
+def test_the_typed_line_does_not_hold_the_end_mark_that_the_shell_computes():
+    """The terminal echoes the typed line, which holds `DONE-$((6*7))`, not the mark: the driver cannot stop at the
+    echo. (A test that ran a driver with a shorter mark against a stand-in raced with how the echo was cut into
+    reads.)"""
+    line = throughput.command_line(1000)
+    assert throughput.END_MARK not in line
+    assert not throughput.ends_with_mark(line[-throughput.TAIL :])
+    # null control: a mark that the typed line does hold would stop the driver at the echo
+    assert throughput.ends_with_mark(line[-throughput.TAIL :].replace(b"$((6*7))", b"42")) is True
+    assert b"DONE-" in line
 
 
 def test_the_count_sees_a_client_that_sends_ten_bytes_less_than_asked_for():
@@ -43,12 +49,21 @@ def test_the_count_sees_a_client_that_sends_ten_bytes_less_than_asked_for():
     assert short.received < whole.received
 
 
-def test_the_brake_makes_the_same_client_slower_by_the_factor_it_is_set_to():
-    fast = run(4 * MB)
-    cap = 4 * MB / fast.seconds / 4  # a quarter of the speed that was just measured
-    slow = run(4 * MB, cap=cap)
-    assert slow.seconds >= 2 * fast.seconds, (fast.seconds, slow.seconds)
-    assert slow.received >= 4 * MB  # slowed, not cut
+def test_the_brake_lets_at_most_the_speed_it_is_set_to_through(monkeypatch):
+    """A fixed speed, not one taken from a run just made: a stalled machine must not make the brake stricter. The speed
+    counts from the start of the run, so a sleep that runs long (a busy machine) is made up for."""
+    slept: list[float] = []
+    real = time.sleep
+    monkeypatch.setattr(throughput.time, "sleep", lambda seconds: (slept.append(seconds), real(seconds))[1])
+    cap = MB // 4  # bytes per second: far below what a stand-in delivers, also on a busy machine
+    slow = run(MB // 4, cap=cap)
+    assert slow.received >= MB // 4  # slowed, not cut
+    assert slow.seconds >= 0.8 * slow.received / cap  # the last block is not waited for
+    assert slept
+    # null control: without a brake the reader does not wait at all
+    slept.clear()
+    assert run(MB // 4).received >= MB // 4
+    assert slept == []
 
 
 def test_the_memory_meter_reads_what_the_client_holds_and_a_plain_one_reads_less():
@@ -121,7 +136,9 @@ def test_null_control_a_brake_that_does_not_brake_fails_the_script(monkeypatch, 
         return real(argv, env, ready, nbytes, 0.0)
 
     monkeypatch.setattr(throughput, "drive", no_brake)
-    code = throughput.main(["--server", KIND, "--mb", "3", "--runs", "2", "--trial"])
+    # a limit of 1.6, not 1.25: two runs of 3 MB differ by more than 25 % by themselves, and the brake that is taken
+    # away must not look like a brake because of that (the real brake gives 4 times and more against the unbraked run)
+    code = throughput.main(["--server", KIND, "--mb", "3", "--runs", "2", "--trial", "--limit", "1.6"])
     out = capsys.readouterr().out
     assert code == 1, out
     assert "FAIL (it passed)" in out

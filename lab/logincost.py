@@ -11,8 +11,8 @@ own, the record of the head goes there (`XDG_DATA_HOME`), as it does for a user.
 at most `--limit-ms` above the median of the base (the limit of lab/latency.py, L1).
 
 Null controls (each must come out as it should, or the run is not a measurement):
-  brake   the head behind a stand-in that waits 400 ms before it starts `shld`: the excess must be above the limit
-          (red), and at least 300 ms
+  brake   the head behind a stand-in that waits 500 ms more than the limit before it starts `shld`: the excess must
+          be above the limit (red)
   same    the head against itself: the excess must stay below the limit (the noise of this machine)
 
 The machine must be quiet: on macOS the CPU must be below 60 % busy (waited for, 10 minutes at most). A machine that
@@ -37,7 +37,7 @@ import throughput
 from server import HOST, lab
 
 LIMIT_MS = 300
-BRAKE_SECONDS = 0.4
+BRAKE_MARGIN_MS = 500  # the brake waits the limit plus this: the noise of a busy machine does not hide it
 PROMPT = throughput.READY["shld"]
 LOGIN_SECONDS = 30.0
 
@@ -56,7 +56,7 @@ def order(i: int) -> tuple[str, str]:
     return ("base", "head") if (i // 2) % 2 == 0 else ("head", "base")
 
 
-def brake(directory: Path, binary: Path, seconds: float = BRAKE_SECONDS) -> Path:
+def brake(directory: Path, binary: Path, seconds: float) -> Path:
     """A stand-in for `binary` that waits `seconds` and then runs it with the same arguments."""
     script = directory / f"brake-{binary.name}"
     script.write_text(f'#!/bin/sh\nsleep {seconds}\nexec {shlex.quote(str(binary))} "$@"\n')
@@ -185,12 +185,13 @@ def main(argv: list[str]) -> int:
         print(f"  {tag}criterion: excess {excess:+.0f} ms, limit {args.limit_ms} ms: {'ok' if ok else 'RED'}")
         criterion |= 0 if ok else 1
         if not args.no_null:
-            slow = brake(lb.dir, head)
+            wait = (args.limit_ms + BRAKE_MARGIN_MS) / 1000
+            slow = brake(lb.dir, head, wait)
             runs = max(2, args.runs // 2)
             data = paired({"base": client(head, lb, home / "same-a"), "head": client(slow, lb, home / "brake")}, runs)
-            braked = show("control, head behind a brake of 400 ms, against head", data)
-            red = braked > args.limit_ms and braked >= 300
-            print(f"  control: a stand-in that adds 400 ms is red: {'ok' if red else 'FAIL (it passed)'}")
+            braked = show(f"control, head behind a brake of {wait * 1000:.0f} ms, against head", data)
+            red = braked > args.limit_ms
+            print(f"  control: a stand-in that adds {wait * 1000:.0f} ms is red: {'ok' if red else 'FAIL (it passed)'}")
             controls |= 0 if red else 1
             data = paired({"base": client(head, lb, home / "same-b"), "head": client(head, lb, home / "same-c")}, runs)
             noise = show("control, head against itself", data)

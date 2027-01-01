@@ -16,9 +16,9 @@ tool and the `ssh` below it, so the value is an upper bound for the tool), in on
 Criterion: below `--memory-limit` MB.
 
 Null controls (each must be red, or the run is):
-  brake   `shld` read through a brake that lets at most a quarter of the speed of `ssh` through: the criterion
-          must fail, and the braked `shld` must be slower than the unbraked one by more than the limit (a `shld`
-          that is slow of itself does not pass for a brake)
+  brake   `shld` read through a brake that lets at most a quarter of the speed of the slower of `ssh` and `shld`
+          through: the criterion must fail, and the braked `shld` must be slower than the unbraked one by more than
+          the limit (a `shld` that is slow of itself does not pass for a brake)
   meter   the memory meter is shown a stand-in that holds 250 MB: it must read at least 250 MB
   bytes   a stand-in that sends 10 bytes less than asked for: the byte count must say so
 
@@ -104,7 +104,8 @@ def read_until(fd: int, matched, limit: float, cap: float = 0.0) -> tuple[int, f
     """Read from `fd` as fast as it comes until `matched(last bytes)`; (number of bytes, time of the match). `cap`:
     bytes per second the reader lets through at most (the brake of the null control), 0 for none. The data is not
     looked at: only its count and its last TAIL bytes."""
-    end = time.monotonic() + limit
+    began = time.monotonic()
+    end = began + limit
     total = 0
     tail = b""
     while True:
@@ -123,8 +124,8 @@ def read_until(fd: int, matched, limit: float, cap: float = 0.0) -> tuple[int, f
         tail = data[-TAIL:] if len(data) >= TAIL else (tail + data)[-TAIL:]
         if matched(tail):
             return total, time.perf_counter()
-        if cap:
-            time.sleep(len(data) / cap)
+        if cap and (ahead := total / cap - (time.monotonic() - began)) > 0:
+            time.sleep(ahead)  # the speed since the start, not per read: a sleep that runs long is made up for
 
 
 def drive(argv: list[str], env: dict[str, str], ready: re.Pattern[bytes], nbytes: int, cap: float = 0.0) -> Run:
@@ -330,14 +331,14 @@ def main(argv: list[str]) -> int:
         )
         criteria |= 0 if ok else 1
         if not args.no_null:
-            cap = nbytes / median(times["ssh"]) / 4
+            cap = nbytes / max(median(times["ssh"]), median(times["shld"])) / 4
             braked = [go("shld", cap).seconds for _ in range(max(2, args.runs // 2))]
             slow = median(braked) / median(times["ssh"])
             own = median(braked) / median(times["shld"])
             red = slow > args.limit and own > args.limit
             print(
-                f"  control: a brake that lets a quarter of the speed of ssh through gives {slow:.2f} times ssh and "
-                f"{own:.2f} times the unbraked shld: "
+                f"  control: a brake that lets a quarter of the speed of the slower one through gives {slow:.2f} times "
+                f"ssh and {own:.2f} times the unbraked shld: "
                 f"{'ok, red as it must be' if red else 'FAIL (it passed)'}"
             )
             controls |= 0 if red else 1

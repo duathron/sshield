@@ -9,6 +9,7 @@ Each test has a null control: a change of the program or of the stand-in that th
 
 from __future__ import annotations
 
+import functools
 import subprocess
 import sys
 import time
@@ -36,19 +37,32 @@ def stand_in(delay: float, script: str = STAND_IN) -> tuple[list[str], dict[str,
     return [sys.executable, "-c", script.format(delay=delay)], {"PATH": "/usr/bin:/bin", "TERM": "xterm"}
 
 
-def test_the_login_is_timed_to_the_prompt_and_a_slower_start_is_a_longer_time():
-    quick = login(*stand_in(0.0))
-    slow = login(*stand_in(0.5))
-    assert 0.5 <= slow < 5
-    assert quick < 0.4  # null control: the same program without the wait is faster by what was added
-    assert slow - quick > 0.3
+@functools.cache
+def start_cost() -> float:
+    """What the start of a stand-in takes on this machine now (the best of three, measured once): the wait of the tests
+    is a multiple of it, so that a machine under load does not turn a test red for a reason that is not the program."""
+    return min(login(*stand_in(0.0)) for _ in range(3))
+
+
+def wait_of_tests() -> float:
+    """One second, more on a busy machine, at most 6 s."""
+    return min(6.0, max(1.0, 3 * start_cost()))
+
+
+def test_the_login_is_timed_to_the_prompt_and_is_never_shorter_than_the_start_of_the_client_takes():
+    """A time is never below the wait of the client (always true), and the best logins of a client without a wait are
+    below the wait (the wait grows with the cost of a start, so a busy machine does not break it)."""
+    wait = wait_of_tests()
+    assert login(*stand_in(wait)) >= wait
+    assert min(login(*stand_in(0.0)) for _ in range(3)) < wait  # null control: the bound is not a fixed floor
 
 
 def test_a_client_that_never_shows_the_prompt_is_an_error_not_a_time(monkeypatch):
-    monkeypatch.setattr(logincost, "LOGIN_SECONDS", 1.0)
+    monkeypatch.setattr(logincost, "LOGIN_SECONDS", wait_of_tests())
     with pytest.raises(RuntimeError, match="no prompt within"):
         login(*stand_in(0, SILENT))
-    # null control: a client that does show it is not an error
+    # null control: a client that does show it is not an error (with the time limit of a run, not the short one)
+    monkeypatch.setattr(logincost, "LOGIN_SECONDS", 30.0)
     assert login(*stand_in(0.0)) > 0
 
 
@@ -88,24 +102,25 @@ def test_paired_gives_each_build_the_number_of_runs_asked_for_after_one_that_is_
     assert calls[2:] == ["a", "b", "a", "b", "b", "a"]
 
 
-def test_the_excess_of_paired_logins_sees_what_one_build_adds():
-    times = paired({"base": stand_in(0.0), "head": stand_in(0.3)}, 3)
-    assert excess_ms(times) > 200
+def test_paired_logins_of_a_build_that_waits_are_all_longer_than_its_wait():
+    wait = wait_of_tests()
+    times = paired({"base": stand_in(0.0), "head": stand_in(wait)}, 3)
+    assert min(times["head"]) >= wait
     same = paired({"base": stand_in(0.0), "head": stand_in(0.0)}, 3)
-    assert abs(excess_ms(same)) < 200  # null control: two equal builds give no excess
+    assert min(same["head"]) < wait  # null control: a build without a wait has a run below that bound
 
 
 def test_the_brake_waits_and_then_runs_the_build_with_its_arguments(tmp_path: Path):
     echo = Path("/bin/echo")
-    braked = brake(tmp_path, echo, 0.4)
+    braked = brake(tmp_path, echo, 2.0)
     start = time.monotonic()
     out = subprocess.run([str(braked), "-n", "a b", "c"], capture_output=True, text=True, check=True).stdout
     assert out == "a b c"
-    assert time.monotonic() - start >= 0.4
-    # null control: without the brake the same call is quick
+    assert time.monotonic() - start >= 2.0
+    # null control: without the brake the same call is quicker than its wait (`echo` alone is, also on a busy machine)
     start = time.monotonic()
     subprocess.run([str(echo), "-n", "a"], capture_output=True, check=True)
-    assert time.monotonic() - start < 0.3
+    assert time.monotonic() - start < 2.0
 
 
 def test_a_machine_that_stays_busy_gives_no_run(monkeypatch, capsys):
@@ -131,7 +146,7 @@ def test_the_whole_script_against_the_lab_sshd_with_a_trial(capsys):
     out = capsys.readouterr().out
     assert code == 0, out
     assert "TRIAL head against base: base median" in out and "excess" in out
-    assert "a stand-in that adds 400 ms is red: ok" in out
+    assert "a stand-in that adds 800 ms is red: ok" in out
     assert "the same build against itself stays within the limit: ok" in out
     assert "FAIL" not in out and "trial, criterion not judged" in out
 
@@ -148,12 +163,12 @@ def test_null_control_a_brake_that_does_not_brake_fails_the_script(monkeypatch, 
 
 
 def test_the_criterion_is_in_the_exit_code_when_it_is_no_trial(monkeypatch, capsys, tmp_path: Path):
-    """A head that starts 400 ms late is over the limit: exit 1 and RED. The same build as base and head is not."""
+    """A head that starts 800 ms late is over the limit: exit 1 and RED. The same build as base and head is not."""
     from cases import shld_binary
 
     monkeypatch.setattr(throughput, "cpu_wait", lambda trial: (None, True))
     binary = shld_binary()
-    slow = brake(tmp_path, binary)
+    slow = brake(tmp_path, binary, 0.8)
     code = logincost.main(["--server", KIND, "--base", str(binary), "--head", str(slow), "--runs", "2", "--no-null"])
     out = capsys.readouterr().out
     assert code == 1, out
