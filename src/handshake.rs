@@ -3412,6 +3412,29 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_a_mark_and_of_the_end_of_the_output_is_on_the_clock_of_the_record() {
+        let mut r = rig(None);
+        // The record was made 5 s after the handshake began and its clock read 1000 s since the epoch at that moment.
+        r.h = r.h.on_clock(std::time::UNIX_EPOCH + s(1000), r.t0 + s(5));
+        let data = one_command(&r);
+        r.out(&data, s(7));
+        let events = r.events();
+        let at = events
+            .iter()
+            .find(|(_, e)| matches!(e, Rec::Cmd(_)))
+            .map(|(at, _)| *at);
+        assert_eq!(at, Some(std::time::UNIX_EPOCH + s(1002)));
+        // What is open at the end gets its time from the same clock.
+        r.out(&r.m('C', "2;2;sleep\\ 9"), s(8));
+        let (ended, _) = r.h.finish(0, r.t0 + s(9));
+        let at = ended
+            .iter()
+            .find(|(_, e)| matches!(e, Rec::Cmd(_)))
+            .map(|(at, _)| *at);
+        assert_eq!(at, Some(std::time::UNIX_EPOCH + s(1004)));
+    }
+
+    #[test]
     fn every_mark_of_the_timeline_split_at_every_byte_is_taken_once_and_never_shown() {
         let mut r = rig(None);
         let data = one_command(&r);
