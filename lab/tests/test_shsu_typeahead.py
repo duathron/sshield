@@ -6,6 +6,7 @@ for a password. The first group runs the bash part itself; the second runs the t
 
 from __future__ import annotations
 
+import contextlib
 import re
 import time
 from pathlib import Path
@@ -81,6 +82,46 @@ def test_only_the_last_32_characters_are_the_answer(tmp_path: Path):
     assert answers(tmp_path, [(f"{WORD}{junk}%".encode(), 0)]) == [(WORD + junk)[-32:].encode()]
 
 
+def _cut_short(tmp_path: Path, word_after: float | None):
+    """Run the part with `x%` and a newline typed ahead (after `RDY`, so the terminal is raw and the newline stays one):
+    the `%` ends the word read early and the newline ends the payload read, so the start is cut short. The word of the
+    tool is sent only after `word_after` seconds (never when `None`). Returns (status, output, the output at the moment
+    before the word was sent)."""
+    part, ident = second_part(tmp_path)
+    bash = needs_login_shell("bash")
+    with Host([bash, "--norc", "-c", part, "shsu", "x" * 32, ""], host_env(tmp_path, bash), tmp_path) as host:
+        host.expect(f"\x01SHD:{ident}:RDY\x01".encode(), 10)
+        host.send(b"x%\n")
+        host.expect(f"\x01SHD:{ident}:OK:\x01".encode(), 10)  # the answer is empty: the word was not read
+        if word_after is None:
+            return host.finish(15), host.output(), b""
+        host.settle(word_after, word_after + 2)
+        before = host.output()
+        with contextlib.suppress(OSError):  # the part is gone already (the fault): the test says so with `before`
+            host.send(f"{WORD}%".encode())
+        return host.finish(10), host.output(), before
+
+
+def test_a_start_that_is_cut_short_waits_for_the_word_of_the_tool_before_it_ends(tmp_path: Path):
+    """The word is the tool's answer to `RDY`: it reaches the terminal at any time until the part has read it. A part
+    that ends before that leaves a word on its way to `sudo`, which relays the terminal, and `sudo` 1.9.16 (`use_pty`)
+    can be left waiting for input for ever when the word comes in the instant that it sees its command end: the first
+    shell shows no prompt, and Ctrl-C does not end it (in the lab container about 1 start in 20 with the word sent at
+    once, at 0.3 to 0.7 CPU). The fault is in the timing, so the word is held back on purpose: the part must still be
+    there, and must end at once (status 1, the message) when the word has come."""
+    status, output, before = _cut_short(tmp_path, 1.0)
+    assert b"keys typed ahead cut the start short" not in before, before  # it left before the word came: the fault
+    assert status == 1, output
+    assert b"keys typed ahead cut the start short" in output, output
+
+
+def test_a_start_that_is_cut_short_and_gets_no_word_still_ends_with_its_message(tmp_path: Path):
+    # The read for the word is bounded like every read of the part: a tool that does not answer does not keep it.
+    status, output, _ = _cut_short(tmp_path, None)
+    assert status == 1, output
+    assert b"keys typed ahead cut the start short" in output, output
+
+
 # --- the tool against the host --------------------------------------------------------------------------------------
 
 
@@ -124,11 +165,13 @@ def test_a_percent_sign_and_an_enter_typed_ahead_start_no_shell_and_the_history_
         before = _histories(r)
         begin = len(r.seen())
         r.type("shsu\rx%\r")
+        # The two waits together are shorter than the limit of a test (30 s): when one of them fails, its own message
+        # shows what the terminal had, and the test is not cut before that.
         if LAB:  # macOS drops typed-ahead keys when the terminal goes raw: there the read simply times out
-            assert r.wait(b"keys typed ahead cut the start short", 20), clean(r.seen()[begin:])
+            assert r.wait(b"keys typed ahead cut the start short", 8), clean(r.seen()[begin:])
         else:
-            assert r.wait(b"unexpected ready signal", 20), clean(r.seen()[begin:])
-        assert r.prompt(30), clean(r.seen()[begin:])
+            assert r.wait(b"unexpected ready signal", 8), clean(r.seen()[begin:])
+        assert r.prompt(12), f"no prompt: {clean(r.seen()[begin:])!r} raw {r.seen()[begin:][-600:]!r}"
         assert r.value("$?") == "1"  # the status of `shsu`
         assert r.value("$EUID:$USER") == who, "no new shell: still the first one"
         shown = clean(r.seen()[begin:])
