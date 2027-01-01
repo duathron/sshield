@@ -50,8 +50,9 @@ def bash_major() -> int:
 needs_bash3 = pytest.mark.skipif(bash_major() != 3, reason="the way for bash 3 runs only on a host with bash 3")
 
 # `printf` of the late writers. The flag file holds the mode: `start` (each writer waits, then writes), `middle` (the
-# text writer writes half, waits, writes the rest), `never` (the line writer comes after the limit of the wait). The
-# two writers are the only calls with the formats `%s\n` (the line of the start file) and `%s` (the payload).
+# text writer writes half, waits, writes the rest), `never` (the line writer comes after the limit of the wait), `stuck`
+# (the writer of the trial with two bytes does not come). The two writers are the only calls with the formats `%s\n`
+# (the line of the start file) and `%s` (the payload).
 LATE = r"""
 printf() {
     local m=
@@ -60,6 +61,7 @@ printf() {
         case "$m:$1" in
             start:'%s\n' | middle:'%s\n') builtin printf 3 >> @LOG@; sleep @DELAY@ ;;
             never:'%s\n') builtin printf 3 >> @LOG@; sleep 8 ;;
+            stuck:xy) builtin printf 5 >> @LOG@; sleep 8 ;;
             start:%s) builtin printf 4 >> @LOG@; sleep @DELAY@ ;;
             middle:%s)
                 builtin printf 4 >> @LOG@
@@ -208,6 +210,18 @@ def test_a_pipe_with_no_size_is_refused_at_once_not_after_the_wait(tmp_path: Pat
         assert time.monotonic() - begin < 1.5
         assert case.rdy not in s.host.buf
     assert late.marks() == ""
+
+
+@needs_bash3
+def test_a_trial_writer_that_does_not_come_is_given_up_after_two_seconds_and_says_no(tmp_path: Path):
+    late = Late(tmp_path, "stuck")
+    case = case_for()
+    with session_(case, env=late.env, ready=False, share=(tmp_path,)) as s:
+        begin = time.monotonic()
+        s.host.expect(f"\x01SHD:{case.ready}:NO:pipe\x01".encode(), 6)
+        assert 1.5 < time.monotonic() - begin < 5
+        assert case.rdy not in s.host.buf
+    assert late.marks() == "5"
 
 
 @needs_bash3

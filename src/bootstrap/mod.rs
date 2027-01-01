@@ -274,11 +274,11 @@ fn length_field(length: usize) -> Option<String> {
 /// closes both descriptors and runs the text by `eval`. No file is made: a here-string would be one in `/tmp` on bash 3.2.
 /// The line is put into a variable first (bash 3.2 handles `\"` badly inside `<(…)`). A pipe that reports no size, or a
 /// line that does not come, ends it: `say` is the statement for that, run before anything was read from the terminal. The
-/// trial with `xy` finds a system with no size at once (the first byte is read, so one is left); only a line that is late
-/// for two seconds is waited for.
+/// trial with `xy` finds a system with no size at once (the first byte is read, so one is left; that read has a limit of
+/// two seconds too); only a line that is late for two seconds is waited for.
 fn bash3_setup(say: &str) -> String {
     format!(
-        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_l="IFS= read -r -d \"\" __shld_e <&4; exec 3<&- 4<&-; eval \"unset __shld_e; \$__shld_e\""; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ $__shld_n -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
+        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -t 2 -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_l="IFS= read -r -d \"\" __shld_e <&4; exec 3<&- 4<&-; eval \"unset __shld_e; \$__shld_e\""; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ $__shld_n -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
     )
 }
 
@@ -820,7 +820,7 @@ mod tests {
             assert!(bash_part(&ready, 100_000_000, ir, true).is_err());
             // Null control: the first login asks for no word, has no time limit and sets no mark of a second shell.
             let first = bash_part(&ready, 7, ir, false).unwrap();
-            for only_second in [":OK:", "read -r -t", "__shld_sub", "SSHIELD_SESSION=$1"] {
+            for only_second in [":OK:", "read -r -t 6", "__shld_sub", "SSHIELD_SESSION=$1"] {
                 assert!(!first.contains(only_second), "{only_second}");
                 assert!(short.contains(only_second), "{only_second}");
             }
@@ -903,8 +903,8 @@ mod tests {
                 part.contains(r#"if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then exec 5< <(printf xy); "#)
             );
             // In this order: the trial, the line, the wait, and all of it before anything is asked of the terminal.
-            assert!(at("printf xy") < at("read -r -n 1 __shld_c <&5"));
-            assert!(at("read -r -n 1 __shld_c <&5") < at("[ -s /dev/fd/5 ] ||"));
+            assert!(at("printf xy") < at("read -r -t 2 -n 1 __shld_c <&5"));
+            assert!(at("read -r -t 2 -n 1 __shld_c <&5") < at("[ -s /dev/fd/5 ] ||"));
             assert!(at("[ -s /dev/fd/5 ] ||") < at("exec 5<&-;"));
             assert!(at("exec 5<&-;") < at("__shld_l=\""));
             assert!(at("__shld_l=\"") < at(r#"exec 3< <(printf "%s\n" "$__shld_l")"#));
