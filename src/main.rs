@@ -62,7 +62,7 @@ fn main() -> ExitCode {
 /// terminal (nothing is said into a pipe).
 fn pass_through(args: &[OsString], not_recorded: Option<&str>, stderr_tty: bool) -> ExitCode {
     if let (Some(why), true) = (not_recorded, stderr_tty) {
-        eprintln!("shld: not recorded ({why})");
+        say(&format!("shld: not recorded ({why})"));
     }
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
@@ -197,7 +197,7 @@ fn shared_session(
     });
     // Task 5 makes the receipt from `closed`; until then the user hears only that the record is not whole.
     if let Some(problem) = closed.as_ref().and_then(Closed::problem) {
-        eprintln!("shld: {problem}");
+        say(&format!("shld: {problem}"));
     }
     result
 }
@@ -282,7 +282,7 @@ fn session_over(
     let mut handshake = Handshake::new(bootstrap, request.modes.promise(), Instant::now())
         .with_tmux(request.modes.tmux.is_some())
         .with_events(record.is_some());
-    eprintln!("{}", status_line(request));
+    say(&status_line(request));
     let first = hooked(
         ssh,
         request,
@@ -375,6 +375,12 @@ fn session_run(
         record,
         hook,
     )
+}
+
+/// A line on stderr. A terminal that is gone (the hang-up that ends the session) is no reason to panic: `eprintln!` would.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 fn fail(message: &str) -> ExitCode {
