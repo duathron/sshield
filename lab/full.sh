@@ -184,7 +184,6 @@ start_step residue "$py" lab/residue.py --parallel 2
 await_steps hosts residue
 run_step latency "$py" lab/latency.py
 run_step network docker_run python3 -m pytest -p no:cacheprovider --timeout=120 lab/tests/test_network.py
-run_step throughput-build cargo build --release --locked
 run_step throughput "$py" lab/throughput.py
 
 # The steps ran for minutes: a commit, `git add` or edit in that time means the result would describe a tree that no

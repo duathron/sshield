@@ -19,7 +19,7 @@ from test_shsu import PASSWORD
 from test_shsu import session as shsu_session
 
 CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-FIRST = re.compile(r"^shld     lab  (\d\d):(\d\d):(\d\d)  (\d+) commands?$", re.M)
+FIRST = re.compile(r"^shld     lab  (\d\d):(\d\d):(\d\d)  (\d+) commands? \(host report\)$", re.M)
 SEAL = re.compile(r"^seal     ([0-9a-f]{64})   keep it separately to prove later changes$", re.M)
 
 
@@ -119,7 +119,9 @@ def test_shsu_adds_sudo_to_the_programs_and_a_session_without_it_does_not(tmp_pa
         with_shsu = plain(r.s.received)
     assert PASSWORD not in with_shsu, "the password is nowhere on the terminal"
     receipt = receipt_of_any(with_shsu)
-    assert re.search(r"programs shld started on the host: .*head, sudo \(shsu\)", receipt), receipt
+    # what the tool knows is not said of `sudo`; what the host reported is named as its report
+    assert re.search(r"programs shld started on the host: sh, bash, base64, stty, head$", receipt, re.M), receipt
+    assert "sudo (shsu)" in receipt and "the host reported" in receipt, receipt
     with shsu_session(tmp_path / "without") as r:
         r.say("echo nothing")
         r.leave()
@@ -127,6 +129,7 @@ def test_shsu_adds_sudo_to_the_programs_and_a_session_without_it_does_not(tmp_pa
         without = plain(r.s.received)
     programs = re.search(r"programs shld started on the host: (.*)", receipt_of_any(without))
     assert programs and programs.group(1).endswith("stty, head") and "sudo" not in programs.group(1), without
+    assert "the host reported" not in receipt_of_any(without), without
 
 
 def receipt_of_any(screen: str) -> str:

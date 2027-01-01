@@ -38,6 +38,7 @@ import select
 import signal
 import statistics
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -285,7 +286,13 @@ def main(argv: list[str]) -> int:
         return 2
     # The speed of the tool is measured on the release build: a debug build is several times slower and says nothing
     # about what a user gets. `SHLD_BIN` names another binary (the container one); the profile is printed.
-    os.environ.setdefault("SHLD_BIN", str(Path(__file__).resolve().parent.parent / "target" / "release" / "shld"))
+    if "SHLD_BIN" not in os.environ:
+        root = Path(__file__).resolve().parent.parent
+        built = subprocess.run(["cargo", "build", "--release", "--locked"], cwd=root, timeout=1200, check=False)  # noqa: S603, S607
+        if built.returncode != 0:
+            print("throughput.py: the release build failed", file=sys.stderr)
+            return 2
+        os.environ["SHLD_BIN"] = str(root / "target" / "release" / "shld")
     if not cases.shld_binary().is_file():
         print(f"throughput.py: {cases.shld_binary()} is not a file (build it, or set SHLD_BIN)", file=sys.stderr)
         return 2
