@@ -7,17 +7,22 @@
 //! host does not play along. The PTY layer calls it with every chunk of output and of keyboard input.
 //!
 //! After the prompt is up (`UP`) the same machine serves `shsu`: the rc says `REQ;<B2>` with a new identifier of
-//! readiness before it starts `sudo`, and `END` when `sudo` is gone. A request lives for 120 s. `RDY` of the request
+//! readiness before it starts `sudo`, and `END;<B2>` with the same identifier when `sudo` is gone (the shell of the request
+//! is a level of the timeline under that name; each `B2` counts once). A request lives for 120 s. `RDY` of the request
 //! is not authentic (a program on the host can fake it while the user types the password into `sudo`), and a payload
 //! is too long for a password prompt (measured: `sudo` with `pwfeedback` takes it for wrong passwords). So the tool
 //! answers `RDY` with a word of 32 hex digits and a `%` (no line break), holds the keyboard, and sends the payload only
 //! when the shell answers `OK:<word>`. What a fake `RDY` costs is 33 characters in the password prompt, which Ctrl-U
 //! clears.
 
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::bootstrap::{Bootstrap, Id};
 use crate::pty::Ending;
+use crate::record::event::{Coverage, Event as Recorded};
+use crate::text;
+use crate::timeline::{Kind, Mark, Timeline};
 
 /// What the keyboard may hold back at most, from the start until the host confirms.
 pub const HOLD_LIMIT: usize = 64 * 1024;
@@ -31,11 +36,22 @@ const LATE_TIME: Duration = Duration::from_secs(10);
 const UP_TIME: Duration = Duration::from_secs(30);
 /// How long the start of a mark at the end of a read is held back for the rest of it.
 const MARK_HOLD: Duration = Duration::from_millis(50);
+/// How many requests of `shsu` one session takes. Every real one has a new random identifier, a host can send endless
+/// ones: after this many no new level opens (a person does not start that many in one session).
+const MAX_REQUESTS: usize = 1024;
+
 /// How long a request of `shsu` (`REQ`) stays open for its `RDY`.
 const REQUEST_TIME: Duration = Duration::from_secs(120);
 /// The longest body of a mark of the first kind, and of the second kind. A longer one is not a mark.
 const MAX_BODY: usize = 64;
 const MAX_OSC_BODY: usize = 64;
+/// The longest mark of the shell (`ESC ] 133 ; ...`): 64 KB of text, four times as long after `printf %q`, and the frame.
+const MAX_MARK: usize = 272 * 1024;
+/// How long a mark with the right identifier may take from its first byte to its end. Until then nothing of it is shown.
+const MARK_TIME: Duration = Duration::from_secs(5);
+/// The start of `ESC ] 133 ;`, and the letters that follow it.
+const OSC133: &[u8] = b"\x1b]133;";
+const LETTERS: &[u8] = b"ABCDPT";
 
 /// The byte after the word of a request of `shsu`: the shell reads up to it (the word is hex, so it holds none).
 const WORD_END: u8 = b'%';
@@ -122,10 +138,19 @@ enum Event {
     Word(String),
     /// From the rc: a shell is about to be started with `sudo`, and its readiness will be told under this identifier.
     Request(Id),
-    /// From the rc: `sudo` is gone.
-    End,
+    /// From the rc: `sudo` is gone, and the shell that was asked for under this identifier with it. `None`: no valid
+    /// identifier (the mark is kept from the terminal and only said in a warning).
+    End(Option<Id>),
     /// A mark with the right identifier whose body means nothing (yet): it is kept from the terminal and does nothing.
     Other,
+    /// From the rc: a mark of the timeline (`ESC ] 133 ; <letter> ; <M> ; ...`).
+    Mark(Mark),
+    /// From the rc, once: `SSH_CONNECTION` as the host sees it.
+    Conn(Vec<u8>),
+    /// From the rc, once instead of marks: the shell cannot set them. The reason is a short code.
+    NoMarks(String),
+    /// A mark of the timeline whose fields do not fit: kept from the terminal, not taken.
+    BadMark,
 }
 
 /// Whose mark it is: the start command (`B`, and the marks of the rc) or the request of `shsu` (`B2`).
@@ -139,15 +164,178 @@ enum Source {
 enum Match {
     /// A whole mark of this many bytes.
     Complete(usize, Source, Event),
+    /// The start of a mark of the second kind with the right identifier: this many bytes of it are the frame, the body
+    /// is read on by an `OpenMark`, for as long as it takes (at most `MARK_TIME`).
+    Open(usize, Frame),
     /// The start of one, the rest has not come.
     Incomplete,
     /// Not a mark: the first byte is ordinary output.
     No,
 }
 
+/// The frames of the marks of the second kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    /// `ESC ] 7711 ; <M> ;`: a body of 64 bytes at most, except `CONN` and `NOMARKS`.
+    Short,
+    /// `ESC ] 133 ; <letter> ; <M> ;`
+    Letter(u8),
+}
+
 enum Piece {
     Text(Vec<u8>),
-    Mark(Source, Event),
+    /// A mark and the place of its first byte in the raw stream.
+    Mark(Source, Event, u64),
+    /// A mark that was kept from the terminal and not taken.
+    Warn(&'static str),
+}
+
+/// How one more read changed an `OpenMark`.
+enum Fed {
+    /// All bytes were taken, the mark goes on.
+    More,
+    /// The mark ended; this many bytes of the read belong to it.
+    Done(usize),
+    /// Not a mark after all (or a swallowed one ran out): `raw` holds what goes to the terminal as text, and the read goes
+    /// on to be scanned at `resume`.
+    Abort(usize),
+}
+
+/// A mark of the second kind whose frame is complete and whose body is being read. It is read on byte by byte of the new
+/// data only (a mark of 272 KB in reads of 16 bytes costs as much as in one read).
+struct OpenMark {
+    frame: Frame,
+    /// From the first byte of the mark, without the terminator.
+    raw: Vec<u8>,
+    prefix: usize,
+    /// The place of the first byte in the raw stream.
+    off: u64,
+    /// The last byte was `ESC`: `\` makes it the end of the mark.
+    esc: bool,
+    /// The time at which the mark is too late.
+    limit_at: Instant,
+    /// The mark is too long or too late: nothing of it goes to the terminal, and this many more bytes are swallowed.
+    discard: Option<usize>,
+    /// Something to say about the mark (once).
+    notice: Option<&'static str>,
+}
+
+impl OpenMark {
+    fn new(frame: Frame, head: &[u8], off: u64, now: Instant) -> OpenMark {
+        OpenMark {
+            frame,
+            raw: head.to_vec(),
+            prefix: head.len(),
+            off,
+            esc: false,
+            limit_at: now + MARK_TIME,
+            discard: None,
+            notice: None,
+        }
+    }
+
+    /// The body of a mark of the first frame is 64 bytes, unless it is `CONN` or `NOMARKS`.
+    fn limit(&self, more: &[u8]) -> usize {
+        if self.frame != Frame::Short {
+            return MAX_MARK;
+        }
+        let head: Vec<u8> = self
+            .raw
+            .get(self.prefix..)
+            .unwrap_or(&[])
+            .iter()
+            .chain(more.iter())
+            .take(9)
+            .copied()
+            .collect();
+        if head.starts_with(b"CONN;") || head.starts_with(b"NOMARKS;") {
+            MAX_MARK
+        } else {
+            MAX_OSC_BODY
+        }
+    }
+
+    /// Takes a piece of the body that has no terminator in it; `at` is where it starts in the read.
+    fn take(&mut self, chunk: &[u8], at: usize) -> Option<Fed> {
+        if let Some(left) = self.discard {
+            if chunk.len() > left {
+                return Some(Fed::Abort(at + left));
+            }
+            self.discard = Some(left - chunk.len());
+            return None;
+        }
+        let have = self.raw.len().saturating_sub(self.prefix);
+        let limit = self.limit(chunk);
+        if have + chunk.len() > limit {
+            if self.frame == Frame::Short {
+                // Not a mark: what was taken is ordinary output, and the rest is scanned again.
+                let keep = limit.saturating_sub(have);
+                self.raw.extend_from_slice(chunk.get(..keep).unwrap_or(&[]));
+                return Some(Fed::Abort(at + keep));
+            }
+            self.raw = Vec::new();
+            self.discard = Some(MAX_MARK);
+            self.notice = Some("a mark of the shell was longer than 272 KB and was dropped");
+            return None;
+        }
+        self.raw.extend_from_slice(chunk);
+        None
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Fed {
+        let mut j = 0;
+        while j < bytes.len() {
+            if self.esc {
+                self.esc = false;
+                if bytes.get(j) == Some(&b'\\') {
+                    return Fed::Done(j + 1);
+                }
+                if self.discard.is_none() {
+                    // `ESC` and something else: not a mark. The `ESC` starts a new candidate if it is in this read.
+                    if j > 0 {
+                        self.raw.pop();
+                        return Fed::Abort(j - 1);
+                    }
+                    return Fed::Abort(j);
+                }
+            }
+            let rest = bytes.get(j..).unwrap_or(&[]);
+            let stop = rest.iter().position(|b| *b == BEL || *b == ESC);
+            let len = stop.unwrap_or(rest.len());
+            if let Some(fed) = self.take(rest.get(..len).unwrap_or(&[]), j) {
+                return fed;
+            }
+            j += len;
+            match stop {
+                None => break,
+                Some(_) if bytes.get(j) == Some(&BEL) => return Fed::Done(j + 1),
+                Some(_) => {
+                    self.esc = true;
+                    if self.discard.is_none() {
+                        self.raw.push(ESC);
+                    }
+                    j += 1;
+                }
+            }
+        }
+        Fed::More
+    }
+}
+
+/// How a start of a frame and the bytes at hand relate.
+enum Compared {
+    Full,
+    Partial,
+    Bad,
+}
+
+fn compare(want: &[u8], have: &[u8]) -> Compared {
+    match have.get(..want.len()) {
+        Some(head) if head == want => Compared::Full,
+        Some(_) => Compared::Bad,
+        None if want.starts_with(have) => Compared::Partial,
+        None => Compared::Bad,
+    }
 }
 
 /// The scanner for the marks in the output, with the start of a mark that a read cut off.
@@ -159,8 +347,11 @@ struct Marks {
     soh_sudo: Option<Vec<u8>>,
     /// `ESC ] 7711 ; <M> ;`
     osc: Vec<u8>,
+    /// `; <M> ;`, the part of `ESC ] 133 ; <letter> ; <M> ;` after the letter.
+    tail133: Vec<u8>,
     pending: Vec<u8>,
     since: Option<Instant>,
+    open: Option<OpenMark>,
 }
 
 impl Marks {
@@ -173,8 +364,10 @@ impl Marks {
             soh,
             soh_sudo: None,
             osc,
+            tail133: format!(";{};", mark.as_str()).into_bytes(),
             pending: Vec::new(),
             since: None,
+            open: None,
         }
     }
 
@@ -187,11 +380,11 @@ impl Marks {
 
     /// Nothing is held back, and the data has no byte that could start a mark: it goes out as it is.
     fn passes(&self, data: &[u8]) -> bool {
-        self.pending.is_empty() && self.candidate(data).is_none()
+        self.pending.is_empty() && self.open.is_none() && self.candidate(data).is_none()
     }
 
-    /// The first place in `data` where a mark could start: `\001`, or an `ESC` that is the start of `ESC ] 7711` (also
-    /// cut off by the end of the data).
+    /// The first place in `data` where a mark could start: `\001`, or an `ESC` that is the start of `ESC ] 7711 ;` or of
+    /// `ESC ] 133 ;` (also cut off by the end of the data).
     fn candidate(&self, data: &[u8]) -> Option<usize> {
         let osc = self.osc.get(..7).unwrap_or(&self.osc);
         let mut from = 0;
@@ -206,7 +399,8 @@ impl Marks {
             }
             let tail = data.get(at..)?;
             let n = tail.len().min(osc.len());
-            if tail.get(..n) == osc.get(..n) {
+            let m = tail.len().min(OSC133.len());
+            if tail.get(..n) == osc.get(..n) || tail.get(..m) == OSC133.get(..m) {
                 return Some(at);
             }
             from = at + 1;
@@ -250,50 +444,38 @@ impl Marks {
         }
     }
 
+    /// The frame of a mark of the second kind: `ESC ] 7711 ; <M> ;` or `ESC ] 133 ; <letter> ; <M> ;`. A frame with
+    /// another identifier, another letter or none is not a mark: it is ordinary output.
     fn find_osc(&self, rest: &[u8]) -> Match {
-        let n = self.osc.len();
-        let Some(head) = rest.get(..n) else {
-            return if self.osc.starts_with(rest) {
-                Match::Incomplete
-            } else {
-                Match::No
-            };
+        match compare(&self.osc, rest) {
+            Compared::Full => return Match::Open(self.osc.len(), Frame::Short),
+            Compared::Partial => return Match::Incomplete,
+            Compared::Bad => {}
+        }
+        let fixed = OSC133.len();
+        match compare(OSC133, rest.get(..fixed.min(rest.len())).unwrap_or(&[])) {
+            Compared::Bad => return Match::No,
+            Compared::Partial => return Match::Incomplete,
+            Compared::Full => {}
+        }
+        let Some(&letter) = rest.get(fixed) else {
+            return Match::Incomplete;
         };
-        if head != self.osc.as_slice() {
+        if !LETTERS.contains(&letter) {
             return Match::No;
         }
-        let body = rest.get(n..).unwrap_or(&[]);
-        for (k, b) in body.iter().enumerate() {
-            if k > MAX_OSC_BODY {
-                return Match::No;
-            }
-            let ended = match *b {
-                BEL => Some(k + 1),
-                ESC => match body.get(k + 1) {
-                    Some(b'\\') => Some(k + 2),
-                    Some(_) => return Match::No,
-                    None => return Match::Incomplete,
-                },
-                _ => None,
-            };
-            if let Some(used) = ended {
-                return Match::Complete(
-                    n + used,
-                    Source::Login,
-                    osc_event(body.get(..k).unwrap_or(&[])),
-                );
-            }
-        }
-        if body.len() > MAX_OSC_BODY {
-            Match::No
-        } else {
-            Match::Incomplete
+        match compare(&self.tail133, rest.get(fixed + 1..).unwrap_or(&[])) {
+            Compared::Full => Match::Open(fixed + 1 + self.tail133.len(), Frame::Letter(letter)),
+            Compared::Partial => Match::Incomplete,
+            Compared::Bad => Match::No,
         }
     }
 
-    /// The text and the marks of `data`, in order. The start of a mark at the end is kept for the next call.
-    fn scan(&mut self, data: &[u8], now: Instant) -> Vec<Piece> {
+    /// The text and the marks of `data`, in order; `at` is the place of its first byte in the raw stream. The start of a
+    /// mark at the end is kept for the next call.
+    fn scan(&mut self, data: &[u8], now: Instant, at: u64) -> Vec<Piece> {
         let had_pending = !self.pending.is_empty();
+        let base = at.saturating_sub(self.pending.len() as u64);
         let joined;
         let buf: &[u8] = if had_pending {
             joined = [self.pending.as_slice(), data].concat();
@@ -304,26 +486,67 @@ impl Marks {
         self.pending.clear();
         let mut pieces = Vec::new();
         let (mut text_from, mut i) = (0, 0);
-        while let Some(off) = self.candidate(buf.get(i..).unwrap_or(&[])) {
-            let at = i + off;
-            let rest = buf.get(at..).unwrap_or(&[]);
+        loop {
+            if let Some(open) = self.open.as_mut() {
+                let fed = open.feed(buf.get(i..).unwrap_or(&[]));
+                if let Some(notice) = open.notice.take() {
+                    pieces.push(Piece::Warn(notice));
+                }
+                match fed {
+                    Fed::More => {
+                        i = buf.len();
+                        text_from = i;
+                        break;
+                    }
+                    Fed::Done(used) => {
+                        if let Some(open) = self.open.take() {
+                            finish_open(open, &mut pieces);
+                        }
+                        i += used;
+                    }
+                    Fed::Abort(resume) => {
+                        if let Some(open) = self.open.take() {
+                            push_text(&mut pieces, Some(&open.raw));
+                        }
+                        i += resume;
+                    }
+                }
+                text_from = i;
+                continue;
+            }
+            let Some(off) = self.candidate(buf.get(i..).unwrap_or(&[])) else {
+                break;
+            };
+            let found = i + off;
+            let rest = buf.get(found..).unwrap_or(&[]);
             match self.find(rest) {
                 Match::Complete(len, source, event) => {
-                    push_text(&mut pieces, buf.get(text_from..at));
-                    pieces.push(Piece::Mark(source, event));
-                    i = at + len;
+                    push_text(&mut pieces, buf.get(text_from..found));
+                    pieces.push(Piece::Mark(source, event, base + found as u64));
+                    i = found + len;
+                    text_from = i;
+                }
+                Match::Open(prefix, frame) => {
+                    push_text(&mut pieces, buf.get(text_from..found));
+                    self.open = Some(OpenMark::new(
+                        frame,
+                        rest.get(..prefix).unwrap_or(&[]),
+                        base + found as u64,
+                        now,
+                    ));
+                    i = found + prefix;
                     text_from = i;
                 }
                 Match::Incomplete => {
-                    push_text(&mut pieces, buf.get(text_from..at));
+                    push_text(&mut pieces, buf.get(text_from..found));
                     self.pending = rest.to_vec();
-                    if !(had_pending && at == 0) {
+                    if !(had_pending && found == 0) {
                         self.since = Some(now);
                     }
                     text_from = buf.len();
                     break;
                 }
-                Match::No => i = at + 1,
+                Match::No => i = found + 1,
             }
         }
         push_text(&mut pieces, buf.get(text_from..));
@@ -333,13 +556,19 @@ impl Marks {
         pieces
     }
 
+    /// When the start of a mark that a read cut off is given up, and when a mark that is being read is too late.
     fn deadline(&self) -> Option<Instant> {
-        self.since.map(|since| since + MARK_HOLD)
+        let hold = self.since.map(|since| since + MARK_HOLD);
+        let open = self.open.as_ref().map(|o| o.limit_at);
+        match (hold, open) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// What was held back, once the time is up (or the output is over): it was no mark.
     fn flush(&mut self, now: Option<Instant>) -> Vec<u8> {
-        let due = match (now, self.deadline()) {
+        let due = match (now, self.since.map(|since| since + MARK_HOLD)) {
             (None, _) => true,
             (Some(now), Some(deadline)) => now >= deadline,
             (Some(_), None) => false,
@@ -350,6 +579,44 @@ impl Marks {
         self.since = None;
         std::mem::take(&mut self.pending)
     }
+
+    /// A mark that is still being read when its time is up: nothing of it is shown, the rest of it is swallowed for a
+    /// while, and the reader says so. A swallowed one that ran out of time is given up (the output is shown again).
+    fn expire(&mut self, now: Instant) -> Option<&'static str> {
+        let open = self.open.as_mut()?;
+        if now < open.limit_at {
+            return None;
+        }
+        if open.discard.is_some() {
+            self.open = None;
+            return None;
+        }
+        open.raw = Vec::new();
+        open.discard = Some(MAX_MARK);
+        open.limit_at = now + MARK_TIME;
+        Some("a mark of the shell came too late and was dropped")
+    }
+
+    /// The output is over in the middle of a mark.
+    fn cut_off(&mut self) -> Option<&'static str> {
+        let open = self.open.take()?;
+        open.discard
+            .is_none()
+            .then_some("the output ended in the middle of a mark of the shell")
+    }
+}
+
+/// The mark that ended: its event, or nothing if it was swallowed.
+fn finish_open(open: OpenMark, pieces: &mut Vec<Piece>) {
+    if open.discard.is_some() {
+        return;
+    }
+    let body = open.raw.get(open.prefix..).unwrap_or(&[]);
+    let event = match open.frame {
+        Frame::Short => osc_event(body),
+        Frame::Letter(letter) => mark_event(letter, body),
+    };
+    pieces.push(Piece::Mark(Source::Login, event, open.off));
 }
 
 fn push_text(pieces: &mut Vec<Piece>, text: Option<&[u8]>) {
@@ -397,10 +664,21 @@ fn osc_event(body: &[u8]) -> Event {
         return Event::Up;
     }
     if body == b"END" {
-        return Event::End;
+        return Event::End(None);
+    }
+    if let Some(id) = body.strip_prefix(b"END;") {
+        return Event::End(Id::parse(id));
     }
     if let Some(id) = body.strip_prefix(b"REQ;").and_then(Id::parse) {
         return Event::Request(id);
+    }
+    if let Some(text) = body.strip_prefix(b"CONN;") {
+        return Event::Conn(text.to_vec());
+    }
+    if let Some(reason) = body.strip_prefix(b"NOMARKS;")
+        && is_code(reason)
+    {
+        return Event::NoMarks(String::from_utf8_lossy(reason).into_owned());
     }
     match body.strip_prefix(b"NO:") {
         Some(reason) if is_code(reason) => {
@@ -408,6 +686,67 @@ fn osc_event(body: &[u8]) -> Event {
         }
         _ => Event::Other,
     }
+}
+
+/// `1` to `18` digits.
+fn number(field: &[u8]) -> Option<u64> {
+    if !(1..=18).contains(&field.len()) || !field.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+/// A number that may be empty (not known): `Some(None)` for empty, `None` for a field that does not fit.
+fn optional(field: &[u8]) -> Option<Option<u64>> {
+    if field.is_empty() {
+        Some(None)
+    } else {
+        number(field).map(Some)
+    }
+}
+
+/// The body of `ESC ] 133 ; <letter> ; <M> ;`: first the shell (empty in the login shell, else the 32 hex digits of the
+/// `B2` of its request), then `A` has `seq;hist`, `P` and `B` have `seq`, `C` and `T` have `seq;hist;text`, `D` has
+/// `seq;status;dir`. The last field is `printf %q` text and may hold a `;`.
+fn mark_event(letter: u8, body: &[u8]) -> Event {
+    match mark_of(letter, body) {
+        Some(mark) => Event::Mark(mark),
+        None => Event::BadMark,
+    }
+}
+
+fn mark_of(letter: u8, body: &[u8]) -> Option<Mark> {
+    let mut fields = body.splitn(4, |b| *b == b';');
+    let shell = match fields.next()? {
+        [] => String::new(),
+        name => Id::parse(name)?.as_str().to_string(),
+    };
+    let seq = number(fields.next()?)?;
+    let (second, third) = (fields.next(), fields.next());
+    let kind = match (letter, second, third) {
+        (b'P', None, None) => Kind::More,
+        (b'B', None, None) => Kind::Input,
+        (b'A', Some(hist), None) => Kind::Prompt {
+            hist: optional(hist)?,
+        },
+        (b'C', Some(hist), Some(word)) => Kind::Start {
+            hist: optional(hist)?,
+            text: text::unquote(word)?,
+        },
+        (b'T', Some(hist), Some(word)) => Kind::Text {
+            hist: optional(hist)?,
+            text: text::unquote(word)?,
+        },
+        (b'D', Some(status), Some(word)) => Kind::Done {
+            status: match optional(status)? {
+                Some(n) => Some(u8::try_from(n).ok()?),
+                None => None,
+            },
+            dir: text::unquote(word)?,
+        },
+        _ => return None,
+    };
+    Some(Mark { shell, seq, kind })
 }
 
 /// A reason as the host writes it: 1 to 16 lower-case letters and digits.
@@ -448,6 +787,8 @@ enum Stage {
 
 #[derive(Debug)]
 struct Sudo {
+    /// The `B2` of the request.
+    id: String,
     opened: Instant,
     stage: Stage,
 }
@@ -487,9 +828,23 @@ pub struct Handshake {
     outcome: Outcome,
     /// `UP` came after `ACK`: a request of `shsu` counts from now on.
     up_seen: bool,
+    /// The identifiers (`B2`) of the requests taken so far: each counts once, at most `MAX_REQUESTS`.
+    requests: HashSet<String>,
     sudo: Option<Sudo>,
     /// Where the word of a request comes from (32 hex digits); `None` if the system has none.
     words: Box<dyn FnMut() -> Option<Id>>,
+    /// What the marks of the shell make of the session.
+    timeline: Timeline,
+    /// The events that the timeline made and nobody took yet, with the time of the mark.
+    events: Vec<(SystemTime, Recorded)>,
+    /// Whether anybody takes the events: if not, they are not kept.
+    collect: bool,
+    /// The wall clock at `start`: the time of a mark is this plus the time since `start`.
+    clock: SystemTime,
+    /// The place in the raw stream (`stream.raw`) where the next output begins.
+    raw_pos: u64,
+    /// The place of the mark that `on_event` is working on.
+    mark_off: u64,
 }
 
 impl Handshake {
@@ -516,11 +871,86 @@ impl Handshake {
             notice: false,
             outcome: Outcome::Running,
             up_seen: false,
+            requests: HashSet::new(),
             sudo: None,
             words: Box::new(|| Id::random().ok()),
+            timeline: Timeline::new(),
+            events: Vec::new(),
+            collect: false,
+            clock: SystemTime::now(),
+            raw_pos: 0,
+            mark_off: 0,
+        }
+    }
+}
+
+/// The interface of the timeline for the code that records the session (the next task of this part).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the recording of the session, wired in the next task of this part"
+    )
+)]
+impl Handshake {
+    /// The events of the timeline are kept for `take_events` (a session that is recorded).
+    pub fn with_events(mut self, on: bool) -> Handshake {
+        self.collect = on;
+        self
+    }
+
+    /// The wall clock at the start of the handshake (`now` of `new`), for the time of the marks. Tests set it.
+    pub fn with_clock(mut self, clock: SystemTime) -> Handshake {
+        self.clock = clock;
+        self
+    }
+
+    /// Sets the place in the raw stream where the next `output` begins. The caller that records the stream says it before
+    /// each `output`; without it the handshake counts the bytes it was given, from zero.
+    pub fn at_offset(&mut self, off: u64) {
+        self.raw_pos = off;
+    }
+
+    /// The events that the marks made since the last call, each with the time of the mark.
+    pub fn take_events(&mut self) -> Vec<(SystemTime, Recorded)> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The output is over at `off` in the raw stream: what is open ends, and the timeline says how far it is complete.
+    pub fn finish(&mut self, off: u64, now: Instant) -> (Vec<(SystemTime, Recorded)>, Coverage) {
+        let wall = self.wall(now);
+        let (events, coverage) = self.timeline.finish(off, wall);
+        self.store(events, wall);
+        (self.take_events(), coverage)
+    }
+
+    /// The commands that were written so far, and the places that `redact` replaced in their text.
+    pub fn commands(&self) -> u64 {
+        self.timeline.commands()
+    }
+
+    pub fn redactions(&self) -> u64 {
+        self.timeline.redactions()
+    }
+
+    fn wall(&self, now: Instant) -> SystemTime {
+        self.clock + now.saturating_duration_since(self.start)
+    }
+
+    fn store(&mut self, events: Vec<Recorded>, at: SystemTime) {
+        if self.collect {
+            self.events.extend(events.into_iter().map(|e| (at, e)));
         }
     }
 
+    fn warn(&mut self, text: &str, now: Instant) {
+        let wall = self.wall(now);
+        let events = self.timeline.warn(text);
+        self.store(events, wall);
+    }
+}
+
+impl Handshake {
     /// Another source of words, for tests.
     #[cfg(test)]
     fn with_words(mut self, words: impl FnMut() -> Option<Id> + 'static) -> Handshake {
@@ -650,7 +1080,7 @@ impl Handshake {
         }
         match event {
             Event::Request(id) => return self.on_request(&id, now),
-            Event::End => return self.on_end(turn),
+            Event::End(id) => return self.on_end(id.as_ref(), now, turn),
             Event::Up if self.acked => self.up_seen = true,
             _ => {}
         }
@@ -685,7 +1115,22 @@ impl Handshake {
                     self.fail(&reason, turn);
                 }
             }
-            Event::Other | Event::Word(_) | Event::Request(_) | Event::End => {}
+            Event::Mark(mark) => {
+                let wall = self.wall(now);
+                let events = self.timeline.mark(mark, self.mark_off, wall);
+                self.store(events, wall);
+            }
+            Event::Conn(text) => {
+                let wall = self.wall(now);
+                let events = self.timeline.conn(&text);
+                self.store(events, wall);
+            }
+            Event::NoMarks(reason) => self.timeline.no_marks(&reason),
+            Event::BadMark => self.warn(
+                "a mark of the shell with fields that do not fit was ignored",
+                now,
+            ),
+            Event::Other | Event::Word(_) | Event::Request(_) | Event::End(_) => {}
         }
     }
 
@@ -697,12 +1142,34 @@ impl Handshake {
         if !self.up_seen {
             return;
         }
+        // Every real `shsu` makes a new identifier, so one that was seen is a copy of old output (a `script` file, a log):
+        // no level, no request for `RDY`, and the marks of that shell find no level. The bound keeps the memory of a
+        // host that sends endless ones.
+        let wall = self.wall(now);
+        if self.requests.contains(id.as_str()) {
+            let events = self
+                .timeline
+                .warn("a request for a shell with an identifier that was seen before was ignored");
+            self.store(events, wall);
+            return;
+        }
+        if self.requests.len() >= MAX_REQUESTS {
+            let events = self
+                .timeline
+                .warn("a request for a shell was ignored: too many requests in this session");
+            self.store(events, wall);
+            return;
+        }
+        self.requests.insert(id.as_str().to_string());
+        let events = self.timeline.open_level(id.as_str());
+        self.store(events, wall);
         if self.sudo_holding() {
             self.holding = false;
             self.discard_held();
         }
         self.marks.set_sudo(id);
         self.sudo = Some(Sudo {
+            id: id.as_str().to_string(),
             opened: now,
             stage: Stage::Open,
         });
@@ -711,8 +1178,22 @@ impl Handshake {
     /// `sudo` is gone: no request stays open at the prompt. What the user typed while the keyboard was held may be a
     /// password with its Enter (a fake `RDY`, then `sudo` ended by its time limit): it is dropped, and Ctrl-U clears
     /// what of the word or the payload may still stand in the input of the terminal.
-    fn on_end(&mut self, turn: &mut Turn) {
-        if self.sudo.is_none() {
+    fn on_end(&mut self, id: Option<&Id>, now: Instant, turn: &mut Turn) {
+        if !self.up_seen {
+            return;
+        }
+        let wall = self.wall(now);
+        let Some(id) = id else {
+            let events = self
+                .timeline
+                .warn("the end of a shell without a valid identifier was ignored");
+            self.store(events, wall);
+            return;
+        };
+        let events = self.timeline.close_level(id.as_str(), self.mark_off, wall);
+        self.store(events, wall);
+        // Only the request of this shell is over; an `END` of an older shell does not touch a newer request.
+        if !self.sudo.as_ref().is_some_and(|s| s.id == id.as_str()) {
             return;
         }
         let held = self.sudo_holding();
@@ -885,6 +1366,8 @@ impl Handshake {
 
 impl Hook for Handshake {
     fn output(&mut self, data: &[u8], now: Instant, turn: &mut Turn) {
+        let at = self.raw_pos;
+        self.raw_pos = at.saturating_add(data.len() as u64);
         if self.closed() {
             return;
         }
@@ -892,19 +1375,30 @@ impl Hook for Handshake {
             turn.terminal.extend_from_slice(data);
             return;
         }
-        for piece in self.marks.scan(data, now) {
+        for piece in self.marks.scan(data, now, at) {
             match piece {
                 Piece::Text(text) => turn.terminal.extend_from_slice(&text),
-                Piece::Mark(source, event) => self.on_event(source, event, now, turn),
+                Piece::Mark(source, event, off) => {
+                    self.mark_off = off;
+                    self.on_event(source, event, now, turn);
+                }
+                Piece::Warn(text) => self.warn(text, now),
             }
         }
     }
 
-    fn input(&mut self, data: &[u8], _now: Instant, turn: &mut Turn) {
+    fn input(&mut self, data: &[u8], now: Instant, turn: &mut Turn) {
         if self.closed() || data.is_empty() {
             return;
         }
         self.typed = true;
+        if !self.holding {
+            // Only the place and the time of an Enter go to the timeline, never the key.
+            let wall = self.wall(now);
+            for _ in data.iter().filter(|b| **b == b'\r') {
+                self.timeline.enter(self.raw_pos, wall);
+            }
+        }
         if self.holding {
             match data.iter().position(|b| *b == CTRL_C) {
                 Some(at) if self.sudo_holding() => self.cancel_sudo(data, at, turn),
@@ -924,6 +1418,9 @@ impl Hook for Handshake {
     fn tick(&mut self, now: Instant, turn: &mut Turn) {
         let flushed = self.marks.flush(Some(now));
         turn.terminal.extend_from_slice(&flushed);
+        if let Some(text) = self.marks.expire(now) {
+            self.warn(text, now);
+        }
         if self.closed() {
             return;
         }
@@ -980,6 +1477,11 @@ impl Hook for Handshake {
     fn end(&mut self, turn: &mut Turn) {
         let rest = self.marks.flush(None);
         turn.terminal.extend_from_slice(&rest);
+        if let Some(text) = self.marks.cut_off() {
+            let wall = self.wall(Instant::now());
+            let events = self.timeline.warn(text);
+            self.store(events, wall);
+        }
     }
 }
 
@@ -1041,7 +1543,9 @@ mod tests {
             mark: bootstrap.mark.as_str().to_string(),
             h: Handshake::new(&bootstrap, promise.map(str::to_string), t0)
                 .with_tmux(tmux)
-                .with_words(|| Id::parse(WORD.as_bytes())),
+                .with_words(|| Id::parse(WORD.as_bytes()))
+                .with_events(true)
+                .with_clock(std::time::UNIX_EPOCH),
             t0,
         }
     }
@@ -2122,8 +2626,8 @@ mod tests {
             format!("\x1b]7711;{};REQ;{id}\x07", self.mark).into_bytes()
         }
 
-        fn end(&self) -> Vec<u8> {
-            format!("\x1b]7711;{};END\x07", self.mark).into_bytes()
+        fn end(&self, id: &str) -> Vec<u8> {
+            format!("\x1b]7711;{};END;{id}\x07", self.mark).into_bytes()
         }
 
         fn srdy(&self, id: &str) -> Vec<u8> {
@@ -2319,7 +2823,7 @@ mod tests {
         assert!(turn.host.is_empty());
         // After `END`.
         let mut r = requested();
-        let end = r.end();
+        let end = r.end(&b2(1));
         assert_eq!(r.out(&end, s(2)), Turn::default());
         assert_eq!(stage(&r), "closed");
         let rdy = r.srdy(&b2(1));
@@ -2380,7 +2884,7 @@ mod tests {
         // it must reach neither the prompt nor its history. The word, or the payload, may stand in the input queue.
         for (name, mut r, from) in [("Word", worded(), s(2)), ("Sent", sent(), s(2) + ms(200))] {
             r.key(b"hunter2\r", from + ms(50));
-            let end = r.end();
+            let end = r.end(&b2(1));
             let turn = r.out(&end, from + ms(60));
             assert_eq!(
                 turn.host,
@@ -2400,11 +2904,11 @@ mod tests {
         // Null control: while the request is only open nothing is held and `END` sends nothing, not even Ctrl-U.
         let mut r = requested();
         assert_eq!(r.key(b"ls\r", s(1) + ms(50)).host, b"ls\r");
-        let end = r.end();
+        let end = r.end(&b2(1));
         assert_eq!(r.out(&end, s(1) + ms(60)), Turn::default());
         // `END` without a request is nothing.
         let mut r = up_rig();
-        let end = r.end();
+        let end = r.end(&b2(1));
         assert_eq!(r.out(&end, s(1)), Turn::default());
         assert_eq!(stage(&r), "none");
     }
@@ -2593,7 +3097,7 @@ mod tests {
             ("the end of a request", || {
                 let mut r = worded();
                 r.key(b"hunter2", s(3));
-                let end = r.end();
+                let end = r.end(&b2(1));
                 r.out(&end, s(4));
                 r
             }),
@@ -2630,7 +3134,7 @@ mod tests {
                 "rdy" => probe.srdy(&b2(1)),
                 "ok" => probe.sok(&b2(1), WORD),
                 "ack" => probe.ack(LEN),
-                _ => probe.end(),
+                _ => probe.end(&b2(1)),
             }
             .len();
             for at in 0..=len {
@@ -2644,7 +3148,7 @@ mod tests {
                     "rdy" => r.srdy(&b2(1)),
                     "ok" => r.sok(&b2(1), WORD),
                     "ack" => r.sack(&b2(1), LEN),
-                    _ => r.end(),
+                    _ => r.end(&b2(1)),
                 };
                 let base = if kind == "ok" || kind == "ack" {
                     s(3)
@@ -2723,7 +3227,7 @@ mod tests {
             ("sent", sent),
             ("closed", || {
                 let mut r = requested();
-                let end = r.end();
+                let end = r.end(&b2(1));
                 r.out(&end, s(2));
                 r
             }),
@@ -2755,7 +3259,7 @@ mod tests {
                     "ok-wrong" => r.sok(&b2(1), &b2(5)),
                     "ack" => r.sack(&b2(1), LEN),
                     "ack-wrong" => r.sack(&b2(1), LEN + 1),
-                    "end" => r.end(),
+                    "end" => r.end(&b2(1)),
                     _ => r.req(&b2(2)),
                 };
                 let mut turn = r.out(&mark, s(3));
@@ -2787,5 +3291,752 @@ mod tests {
         let req = r.req(&b2(1));
         assert_eq!(r.out(&req, s(9)), Turn::default());
         assert_eq!(stage(&r), "none");
+    }
+
+    // --- the marks of the timeline
+
+    use crate::record::event::{Cmd, Event as Rec, StartSource, TextSource};
+
+    type Taken = Vec<(SystemTime, Rec)>;
+
+    impl Rig {
+        /// `ESC ] 133 ; <letter> ; <M> ; <body> BEL`
+        /// A mark of the login shell.
+        fn m(&self, letter: char, body: &str) -> Vec<u8> {
+            self.m_in("", letter, body)
+        }
+
+        /// A mark of the shell `shell` (empty: the login shell, else the `B2` of its request).
+        fn m_in(&self, shell: &str, letter: char, body: &str) -> Vec<u8> {
+            format!("\x1b]133;{letter};{};{shell};{body}\x07", self.mark).into_bytes()
+        }
+
+        /// What the prompt of the rc prints: `D`, `A`, `B` and the visible prompt.
+        fn prompt(&self, seq: u64, hist: u64, status: u8, dir: &str) -> Vec<u8> {
+            self.prompt_in("", seq, hist, status, dir)
+        }
+
+        fn prompt_in(&self, shell: &str, seq: u64, hist: u64, status: u8, dir: &str) -> Vec<u8> {
+            let mut out = self.m_in(shell, 'D', &format!("{seq};{status};{dir}"));
+            out.extend(self.m_in(shell, 'A', &format!("{seq};{hist}")));
+            out.extend(self.m_in(shell, 'B', &seq.to_string()));
+            out.extend_from_slice(b"$ ");
+            out
+        }
+
+        fn events(&mut self) -> Taken {
+            self.h.take_events()
+        }
+    }
+
+    fn commands_of(events: &Taken) -> Vec<&Cmd> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Rec::Cmd(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn warnings_of(events: &Taken) -> usize {
+        events
+            .iter()
+            .filter(|(_, e)| matches!(e, Rec::Warn(_)))
+            .count()
+    }
+
+    /// One command as bash 4.4 or later shows it: the prompt, `C`, the output, the next prompt.
+    fn one_command(r: &Rig) -> Vec<u8> {
+        let mut data = r.prompt(1, 1, 0, "/home");
+        data.extend(r.m('C', "1;1;echo\\ hi"));
+        data.extend_from_slice(b"hi\r\n");
+        data.extend(r.prompt(2, 2, 0, "/home"));
+        data
+    }
+
+    #[test]
+    fn a_valid_mark_is_taken_and_never_shown_and_gives_a_command() {
+        let mut r = rig(None);
+        let data = one_command(&r);
+        let turn = r.out(&data, ms(10));
+        assert_eq!(turn.terminal, b"$ hi\r\n$ ");
+        let events = r.events();
+        let cmds = commands_of(&events);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].text.as_deref(), Some("echo hi"));
+        assert_eq!(cmds[0].text_source, TextSource::History);
+        assert_eq!(cmds[0].start_source, StartSource::Mark);
+        assert_eq!(cmds[0].status, Some(0));
+        assert_eq!(cmds[0].cwd.as_deref(), Some("/home"));
+        // The place of the command is the place of its `C` in the raw stream, which starts at zero here.
+        let c_at = r.prompt(1, 1, 0, "/home").len() as u64;
+        assert_eq!(cmds[0].off, c_at);
+        assert_eq!(warnings_of(&events), 0);
+        assert_eq!(r.h.commands(), 1);
+    }
+
+    #[test]
+    fn every_mark_of_the_timeline_split_at_every_byte_is_taken_once_and_never_shown() {
+        let mut r = rig(None);
+        let data = one_command(&r);
+        let whole = r.out(&data, ms(10)).terminal;
+        let want = r.events();
+        for at in 0..=data.len() {
+            // Each rig has an identifier of its own: the data is built with it.
+            let mut r2 = rig(None);
+            let data = one_command(&r2);
+            let (first, second) = data.split_at(at);
+            let mut shown = r2.out(first, ms(10)).terminal;
+            shown.extend(r2.out(second, ms(10)).terminal);
+            assert_eq!(shown, whole, "split at {at}");
+            let got = r2.events();
+            assert_eq!(got.len(), want.len(), "split at {at}");
+            let (a, b) = (commands_of(&got), commands_of(&want));
+            assert_eq!(a[0], b[0], "split at {at}");
+        }
+    }
+
+    #[test]
+    fn a_mark_without_the_identifier_or_with_another_is_ordinary_output_in_every_split() {
+        let other = Id::random().unwrap();
+        let wrong = |r: &Rig| {
+            vec![
+                // no identifier
+                b"\x1b]133;A;1;1\x07".to_vec(),
+                b"\x1b]133;D;0;/x\x07".to_vec(),
+                // another identifier
+                format!("\x1b]133;A;{};;1;1\x07", other.as_str()).into_bytes(),
+                // a letter that is not ours, and the right identifier
+                format!("\x1b]133;L;{};1\x07", r.mark).into_bytes(),
+                // the identifier of the handshake
+                format!("\x1b]133;A;{};;1;1\x07", r.ready).into_bytes(),
+                // the other kind with the wrong identifier
+                format!("\x1b]7711;{};CONN;1.2.3.4 1 5.6.7.8 2\x07", other.as_str()).into_bytes(),
+            ]
+        };
+        for n in 0..wrong(&rig(None)).len() {
+            for at in 0..=wrong(&rig(None))[n].len() {
+                let mut r = rig(None);
+                let mark = wrong(&r)[n].clone();
+                let mut data = b"ab".to_vec();
+                data.extend_from_slice(&mark);
+                data.extend_from_slice(b"cd");
+                let (first, second) = data.split_at(2 + at);
+                let mut shown = r.out(first, ms(10)).terminal;
+                shown.extend(r.tick(ms(200)).terminal);
+                shown.extend(r.out(second, ms(210)).terminal);
+                shown.extend(r.tick(ms(400)).terminal);
+                assert_eq!(shown, data, "{mark:?} at {at}");
+                assert!(r.events().is_empty());
+            }
+        }
+        // Null control: the same with the right identifier is taken.
+        let mut r = rig(None);
+        let mark = r.m('B', "1");
+        let mut data = b"ab".to_vec();
+        data.extend_from_slice(&mark);
+        data.extend_from_slice(b"cd");
+        assert_eq!(r.out(&data, ms(1)).terminal, b"abcd");
+    }
+
+    #[test]
+    fn a_mark_with_fields_that_do_not_fit_is_kept_from_the_terminal_and_warns() {
+        for body in [
+            ("A", "x;1"),
+            ("A", "1;1;1"),
+            ("C", "1;1"),
+            ("D", "1;999;/"),
+            ("B", ""),
+            ("D", "1;0;a b"),
+        ] {
+            let mut r = rig(None);
+            let data = r.m(body.0.chars().next().unwrap(), body.1);
+            let turn = r.out(&data, ms(1));
+            assert!(turn.terminal.is_empty(), "{body:?}");
+            let events = r.events();
+            assert_eq!((events.len(), warnings_of(&events)), (1, 1), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_place_of_a_mark_is_its_place_in_the_raw_stream_even_cut_by_a_read() {
+        let mut r = rig(None);
+        let c = r.m('C', "1;1;ls");
+        let mut first = r.prompt(1, 1, 0, "/");
+        let c_at = 5000 + first.len() as u64;
+        r.h.at_offset(5000);
+        // The first read ends inside the `C`.
+        first.extend_from_slice(&c[..7]);
+        r.out(&first, ms(1));
+        let mut second = c[7..].to_vec();
+        second.extend(r.prompt(2, 2, 0, "/"));
+        let place = 5000 + first.len() as u64;
+        r.h.at_offset(place);
+        r.out(&second, ms(2));
+        let events = r.events();
+        let cmds = commands_of(&events);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].off, c_at);
+        // The length reaches to the `D` that ended the command.
+        assert_eq!(cmds[0].len, c.len() as u64);
+        // Without `at_offset` the handshake counts the bytes it was given.
+        let mut r = rig(None);
+        let mut data = r.prompt(1, 1, 0, "/");
+        let c_at = data.len() as u64;
+        data.extend(r.m('C', "1;1;ls"));
+        data.extend(r.prompt(2, 2, 0, "/"));
+        r.out(&data[..10], ms(1));
+        r.out(&data[10..], ms(2));
+        let events = r.events();
+        assert_eq!(commands_of(&events)[0].off, c_at);
+    }
+
+    #[test]
+    fn the_whole_session_played_again_with_the_right_identifier_changes_nothing() {
+        let mut r = rig(None);
+        let session = one_command(&r);
+        r.out(&session, ms(1));
+        let before = r.events();
+        assert_eq!(commands_of(&before).len(), 1);
+        // The host prints a copy of the session (a `script` file, a `tmux` log): the old numbers are not taken.
+        let turn = r.out(&session, ms(2));
+        assert_eq!(turn.terminal, b"$ hi\r\n$ ");
+        let after = r.events();
+        assert_eq!(commands_of(&after).len(), 0);
+        assert!(warnings_of(&after) >= 1);
+        // The session goes on with the next number, as if nothing had happened.
+        let mut next = r.m('C', "2;2;id");
+        next.extend(r.prompt(3, 3, 0, "/home"));
+        r.out(&next, ms(3));
+        let events = r.events();
+        let cmds = commands_of(&events);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].text.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn a_long_mark_in_small_reads_costs_no_more_than_in_one_read() {
+        // The events and the terminal output of a mark of `size` bytes that comes in reads of `read` bytes, and how the
+        // cost of one read changes from the start of the mark to its end: the median of the first quarter of the
+        // batches of 256 reads, and of the last quarter. A run that looks at the whole mark again on each read costs
+        // more per read the longer the mark is. The medians are not moved by a stop of the process (a container with a
+        // quarter of a CPU stops it for whole periods), which a total time is.
+        let feed = |size: usize, read: usize| {
+            let mut r = rig(None);
+            let mut data = r.prompt(1, 1, 0, "/");
+            data.extend(r.m('C', &format!("1;1;{}", "a".repeat(size))));
+            data.extend(r.prompt(2, 2, 0, "/"));
+            let mut shown = Vec::new();
+            let mut batches = Vec::new();
+            let mut started = Instant::now();
+            for (i, chunk) in data.chunks(read).enumerate() {
+                shown.extend(r.out(chunk, ms(i as u64 % 1000)).terminal);
+                if i % 256 == 255 {
+                    batches.push(started.elapsed().as_secs_f64());
+                    started = Instant::now();
+                }
+            }
+            let median = |part: &[f64]| {
+                let mut part = part.to_vec();
+                part.sort_by(f64::total_cmp);
+                part.get(part.len() / 2).copied().unwrap_or(0.0)
+            };
+            let quarter = (batches.len() / 4).max(1);
+            let first = median(batches.get(..quarter).unwrap_or(&[]));
+            let last = median(
+                batches
+                    .get(batches.len().saturating_sub(quarter + 1)..batches.len().saturating_sub(1))
+                    .unwrap_or(&[]),
+            );
+            (shown, r.events(), last / first.max(1e-9), batches.len())
+        };
+        let (shown, events, _, _) = feed(200_000, 16);
+        assert_eq!(shown, b"$ $ ");
+        let cmds = commands_of(&events);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].text.as_deref().map(str::len), Some(64 * 1024));
+        assert_eq!(warnings_of(&events), 1, "the text was cut");
+        // The cost of a read at the end of the mark against one at its start (reads of 16 bytes and of 1).
+        for read in [16, 1] {
+            let (_, _, ratio, batches) = feed(200_000, read);
+            assert!(batches >= 8, "reads of {read}: only {batches} batches");
+            assert!(
+                ratio < 3.0,
+                "reads of {read}: a read costs {ratio:.1} times as much at the end as at the start"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_over_272_kb_is_dropped_without_a_trace_and_the_output_after_it_is_shown() {
+        let mut r = rig(None);
+        let mut data = b"before ".to_vec();
+        data.extend(r.m('C', &format!("1;1;{}", "a".repeat(300_000))));
+        data.extend_from_slice(b"after");
+        let mut shown = Vec::new();
+        for chunk in data.chunks(1000) {
+            shown.extend(r.out(chunk, ms(1)).terminal);
+        }
+        assert_eq!(shown, b"before after");
+        let events = r.events();
+        assert_eq!((commands_of(&events).len(), warnings_of(&events)), (0, 1));
+        // Null control: a mark that fits (text of 64 KB, four times as long after `%q`) is taken.
+        let mut r = rig(None);
+        let text = "\\001".repeat(64 * 1024);
+        let data = r.m('C', &format!("1;1;$'{text}'"));
+        assert!(data.len() < MAX_MARK);
+        assert!(r.out(&data, ms(1)).terminal.is_empty());
+        assert_eq!(warnings_of(&r.events()), 0);
+    }
+
+    #[test]
+    fn a_mark_that_is_too_late_is_dropped_with_the_rest_of_it() {
+        let mut r = rig(None);
+        let mark = r.m('C', "1;1;ls");
+        let mut turn = r.out(b"x", ms(1));
+        assert_eq!(turn.terminal, b"x");
+        turn = r.out(&mark[..mark.len() - 3], ms(10));
+        assert!(turn.terminal.is_empty());
+        assert_eq!(r.h.marks.deadline(), Some(r.at(ms(10) + MARK_TIME)));
+        // Before the time nothing comes out; at the time the mark is dropped and says so.
+        assert!(r.tick(ms(10) + MARK_TIME - ms(1)).terminal.is_empty());
+        assert!(r.events().is_empty());
+        assert!(r.tick(ms(10) + MARK_TIME).terminal.is_empty());
+        assert_eq!(warnings_of(&r.events()), 1);
+        // The end of it comes late: swallowed, and the output after it is shown.
+        let mut late = mark[mark.len() - 3..].to_vec();
+        late.extend_from_slice(b"after");
+        let turn = r.out(&late, s(6));
+        assert_eq!(turn.terminal, b"after");
+        assert!(commands_of(&r.events()).is_empty());
+        // Null control: the same mark that ends in time is taken.
+        let mut r = rig(None);
+        let mark = r.m('C', "1;1;ls");
+        r.out(&mark[..mark.len() - 3], ms(10));
+        r.tick(ms(4000));
+        let turn = r.out(&mark[mark.len() - 3..], ms(4900));
+        assert!(turn.terminal.is_empty());
+        assert_eq!(warnings_of(&r.events()), 0);
+    }
+
+    #[test]
+    fn the_output_that_ends_in_a_mark_drops_it_and_says_so() {
+        let mut r = rig(None);
+        let mark = r.m('C', "1;1;ls");
+        r.out(&mark[..mark.len() - 2], ms(1));
+        let mut turn = Turn::default();
+        r.h.end(&mut turn);
+        assert!(turn.terminal.is_empty());
+        assert_eq!(warnings_of(&r.events()), 1);
+    }
+
+    #[test]
+    fn a_mark_that_an_escape_breaks_off_is_ordinary_output_and_the_next_mark_is_taken() {
+        // `ESC` and something that is not `\` inside the body: not a mark. What follows is scanned again.
+        let total = format!("\x1b]133;A;{};;1;1\x1bXtail", rig(None).mark).len()
+            + rig(None).m('B', "1").len()
+            + 3;
+        for at in 0..=total {
+            let mut r2 = rig(None);
+            let mut first = format!("\x1b]133;A;{};;1;1", r2.mark).into_bytes();
+            first.extend_from_slice(b"\x1bXtail");
+            let mut data = first.clone();
+            data.extend(r2.m('B', "1"));
+            data.extend_from_slice(b"end");
+            let (a, b) = data.split_at(at);
+            let mut shown = r2.out(a, ms(1)).terminal;
+            shown.extend(r2.out(b, ms(2)).terminal);
+            shown.extend(r2.tick(ms(200)).terminal);
+            let mut want = first.clone();
+            want.extend_from_slice(b"end");
+            assert_eq!(shown, want, "split at {at}");
+            // The `B` after it was a mark.
+            assert_eq!(r2.events().len(), 0, "a lone B makes no event, at {at}");
+        }
+    }
+
+    #[test]
+    fn a_mark_that_ends_with_st_is_a_mark_too() {
+        let mut r = rig(None);
+        let mut data = format!("\x1b]133;B;{};;1\x1b\\", r.mark).into_bytes();
+        data.extend_from_slice(b"rest");
+        assert_eq!(r.out(&data, ms(1)).terminal, b"rest");
+    }
+
+    #[test]
+    fn conn_and_nomarks_reach_the_timeline() {
+        let mut r = rig(None);
+        let conn = format!("\x1b]7711;{};CONN;10.0.0.1 5000 10.0.0.2 22\x07", r.mark).into_bytes();
+        assert!(r.out(&conn, ms(1)).terminal.is_empty());
+        let events = r.events();
+        assert!(matches!(events.as_slice(), [(_, Rec::Conn(c))] if c.server_port == 22));
+        let mut r = rig(None);
+        let no = format!("\x1b]7711;{};NOMARKS;ps1\x07", r.mark).into_bytes();
+        assert!(r.out(&no, ms(1)).terminal.is_empty());
+        let (events, coverage) = r.h.finish(0, r.at(ms(2)));
+        assert!(events.is_empty());
+        assert!(matches!(coverage, Coverage::None { reason } if reason.contains("PS1")));
+        // The marks of the first kind keep their limit of 64 bytes.
+        let mut r = rig(None);
+        let mut long = format!("\x1b]7711;{};UP{}", r.mark, "x".repeat(70)).into_bytes();
+        long.push(BEL);
+        assert_eq!(r.out(&long, ms(1)).terminal, long);
+    }
+
+    #[test]
+    fn the_enter_of_the_user_starts_a_command_the_shell_did_not_announce_and_no_key_is_kept() {
+        let mut r = rig(None);
+        r.handshake();
+        r.out(&r.prompt(1, 1, 0, "/"), ms(300));
+        // The user types a password-like text and Enter; only the Enter counts.
+        let mut turn = Turn::default();
+        r.h.input(b"hunter2-secret\r", r.at(ms(5)), &mut turn);
+        assert_eq!(turn.host, b"hunter2-secret\r");
+        // bash before 4.4: the text comes before the next `D`.
+        let mut next = r.m('T', "2;1;id");
+        next.extend(r.prompt(2, 2, 0, "/"));
+        r.out(&next, ms(10));
+        let events = r.events();
+        let cmds = commands_of(&events);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].start_source, StartSource::Enter);
+        assert_eq!(cmds[0].start, (std::time::UNIX_EPOCH + ms(5)).into());
+        assert_eq!(cmds[0].text.as_deref(), Some("id"));
+        let all = format!("{events:?}");
+        assert!(!all.contains("hunter2") && !all.contains("secret"));
+    }
+
+    #[test]
+    fn the_end_tells_how_far_the_marks_reach() {
+        // Marks stop in the middle (the user changed `PS1`): lines entered after the last mark show in the coverage.
+        let mut r = rig(None);
+        r.handshake();
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;PS1=x"));
+        r.out(&data, ms(300));
+        let mut turn = Turn::default();
+        r.h.input(b"ls\r", r.at(ms(5)), &mut turn);
+        r.h.input(b"id\r", r.at(ms(6)), &mut turn);
+        let (events, coverage) = r.h.finish(99, r.at(ms(7)));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(commands_of(&events).len(), 1);
+        assert_eq!(commands_of(&events)[0].status, None);
+        // Null control: a session that ends at a prompt is complete.
+        let mut r = rig(None);
+        r.out(&one_command(&r), ms(1));
+        assert_eq!(r.h.finish(99, r.at(ms(7))).1, Coverage::Full);
+        assert_eq!(r.h.redactions(), 0);
+    }
+
+    fn rig_up() -> Rig {
+        let mut r = rig(None);
+        r.handshake();
+        let up = r.up();
+        r.out(&up, ms(300));
+        r.out(&r.prompt(1, 1, 0, "/home"), ms(400));
+        r
+    }
+
+    /// What the outer shell (at prompt `n`) and a shell of `shsu` under the name `id` print: `C` of `shsu`, the request,
+    /// the inner prompt 1 and then commands up to the inner prompt `upto` (1 to 3).
+    fn shsu_part(r: &Rig, id: &str, n: u64, upto: u64) -> Vec<u8> {
+        let mut data = r.m('C', &format!("{n};{n};shsu"));
+        data.extend(r.req(id));
+        data.extend(r.prompt_in(id, 1, 1, 0, "/root"));
+        if upto >= 2 {
+            data.extend(r.m_in(id, 'C', "1;1;whoami"));
+            data.extend(r.prompt_in(id, 2, 2, 0, "/root"));
+        }
+        if upto >= 3 {
+            data.extend(r.m_in(id, 'C', "2;2;id"));
+            data.extend(r.prompt_in(id, 3, 3, 0, "/root"));
+        }
+        data
+    }
+
+    /// The whole session of `shsu`: the part up to the inner prompt 3, and with `end` the `END` and the outer prompt
+    /// `n + 1`.
+    fn shsu_session(r: &Rig, id: &str, n: u64, end: bool) -> Vec<u8> {
+        let mut data = shsu_part(r, id, n, 3);
+        if end {
+            data.extend(r.end(id));
+            data.extend(r.prompt(n + 1, n + 1, 0, "/home"));
+        }
+        data
+    }
+
+    /// The outer shell runs `count` plain commands from prompt `from` on.
+    fn plain_commands(r: &Rig, from: u64, count: u64) -> Vec<u8> {
+        let mut data = Vec::new();
+        for n in from..from + count {
+            data.extend(r.m('C', &format!("{n};{n};cmd{n}")));
+            data.extend(r.prompt(n + 1, n + 1, 0, "/home"));
+        }
+        data
+    }
+
+    fn levels_and_texts(events: &Taken) -> Vec<(u8, String)> {
+        commands_of(events)
+            .iter()
+            .map(|c| (c.level, c.text.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    fn warn_texts(events: &Taken) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Rec::Warn(w) => Some(w.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shell_of_shsu_is_a_level_and_its_end_closes_it() {
+        let mut r = rig_up();
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+        let events = r.events();
+        assert_eq!(
+            levels_and_texts(&events),
+            [
+                (1, "whoami".to_string()),
+                (1, "id".to_string()),
+                (0, "shsu".to_string())
+            ],
+            "{events:?}"
+        );
+        assert!(warn_texts(&events).is_empty());
+        // A request before the prompt is up opens no level (null control for the number of levels above).
+        let mut r = rig(None);
+        let req = r.req(&b2(1));
+        r.out(&req, ms(1));
+        r.out(&r.prompt(1, 1, 0, "/"), ms(2));
+        r.out(&r.m('C', "1;1;ls"), ms(3));
+        r.out(&r.prompt(2, 2, 0, "/"), ms(4));
+        assert_eq!(commands_of(&r.events())[0].level, 0);
+    }
+
+    #[test]
+    fn a_copy_of_a_session_with_shsu_makes_no_entry_and_the_real_session_goes_on() {
+        for with_end in [true, false] {
+            let mut r = rig_up();
+            r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+            let before = r.events();
+            assert_eq!(
+                commands_of(&before).len(),
+                3,
+                "the real session: {before:?}"
+            );
+            // The host prints a copy of the session with the right identifier, whole or cut off before `END`.
+            r.out(&shsu_session(&r, &b2(1), 1, with_end), ms(600));
+            let after = r.events();
+            assert_eq!(
+                commands_of(&after).len(),
+                0,
+                "with_end {with_end}: {after:?}"
+            );
+            assert!(warnings_of(&after) >= 1, "with_end {with_end}");
+            // The real session goes on with the right numbers and levels: a second `shsu` with a new identifier.
+            r.out(&shsu_session(&r, &b2(2), 2, true), ms(700));
+            let events = r.events();
+            assert_eq!(
+                levels_and_texts(&events),
+                [
+                    (1, "whoami".to_string()),
+                    (1, "id".to_string()),
+                    (0, "shsu".to_string())
+                ],
+                "with_end {with_end}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_cut_off_before_end_whose_last_number_is_one_of_the_outer_shell_loses_nothing_after_it()
+     {
+        // The outer shell is at prompt 2. The inner shell of the copy ends at its prompt 2 (the current number of the
+        // outer shell) or at its prompt 3 (the next one). Without a name on the marks the copy could not be told from the
+        // outer shell, and what followed was swallowed.
+        for upto in [2, 3] {
+            let mut r = rig_up();
+            r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+            r.events();
+            r.out(&shsu_part(&r, &b2(1), 1, upto), ms(600));
+            let copy = r.events();
+            assert_eq!(commands_of(&copy).len(), 0, "upto {upto}: {copy:?}");
+            r.out(&plain_commands(&r, 2, 3), ms(700));
+            let events = r.events();
+            assert_eq!(
+                levels_and_texts(&events),
+                [
+                    (0, "cmd2".to_string()),
+                    (0, "cmd3".to_string()),
+                    (0, "cmd4".to_string())
+                ],
+                "upto {upto}: {events:?}"
+            );
+            assert!(warn_texts(&events).is_empty(), "{:?}", warn_texts(&events));
+        }
+    }
+
+    #[test]
+    fn a_copy_with_the_end_of_an_earlier_shsu_does_not_close_the_inner_shell_that_runs() {
+        let mut r = rig_up();
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+        r.events();
+        // The second `shsu` runs: its inner shell has said its first prompt and one command.
+        let mut data = r.m('C', "2;2;shsu");
+        data.extend(r.req(&b2(2)));
+        data.extend(r.prompt_in(&b2(2), 1, 1, 0, "/root"));
+        data.extend(r.m_in(&b2(2), 'C', "1;1;date"));
+        r.out(&data, ms(600));
+        // A copy of the first session is printed, with its `END`.
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(650));
+        assert_eq!(commands_of(&r.events()).len(), 0);
+        // The inner shell stays open: its next prompt closes `date` at level 1, its `END` and the outer prompt the rest.
+        let mut data = r.prompt_in(&b2(2), 2, 2, 0, "/root");
+        data.extend(r.end(&b2(2)));
+        data.extend(r.prompt(3, 3, 0, "/home"));
+        r.out(&data, ms(700));
+        let events = r.events();
+        assert_eq!(
+            levels_and_texts(&events),
+            [(1, "date".to_string()), (0, "shsu".to_string())],
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn two_real_shsu_one_after_the_other_both_get_their_level() {
+        let mut r = rig_up();
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+        r.out(&shsu_session(&r, &b2(2), 2, true), ms(600));
+        let events = r.events();
+        let levels: Vec<u8> = commands_of(&events).iter().map(|c| c.level).collect();
+        assert_eq!(levels, [1, 1, 0, 1, 1, 0], "{events:?}");
+        assert_eq!(warnings_of(&events), 0);
+    }
+
+    #[test]
+    fn the_end_of_a_shell_needs_its_own_identifier() {
+        let mut r = rig_up();
+        let mut data = r.m('C', "1;1;shsu");
+        data.extend(r.req(&b2(1)));
+        data.extend(r.prompt_in(&b2(1), 1, 1, 0, "/root"));
+        data.extend(r.m_in(&b2(1), 'C', "1;1;whoami"));
+        r.out(&data, ms(500));
+        // An `END` with another identifier, or with none, does nothing but warn.
+        let other = r.end(&b2(7));
+        r.out(&other, ms(510));
+        let bare = format!("\x1b]7711;{};END\x07", r.mark).into_bytes();
+        r.out(&bare, ms(520));
+        let events = r.events();
+        assert_eq!(commands_of(&events).len(), 0, "{events:?}");
+        assert_eq!(warnings_of(&events), 2, "{events:?}");
+        // Null control: the inner shell is still open, and its own `END` closes it.
+        let mut data = r.prompt_in(&b2(1), 2, 2, 0, "/root");
+        data.extend(r.end(&b2(1)));
+        data.extend(r.prompt(2, 2, 0, "/home"));
+        r.out(&data, ms(600));
+        let events = r.events();
+        assert_eq!(
+            levels_and_texts(&events),
+            [(1, "whoami".to_string()), (0, "shsu".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_end_of_another_shell_does_not_close_the_request_that_is_open() {
+        let mut r = worded();
+        r.key(b"hunter2", s(3));
+        let other = r.end(&b2(7));
+        assert_eq!(r.out(&other, s(4)), Turn::default());
+        assert_eq!(stage(&r), "word", "still waiting for its `OK`");
+        // Null control: the `END` of its own shell closes it and clears what was typed.
+        let own = r.end(&b2(1));
+        assert_eq!(r.out(&own, s(5)).host, [0x15]);
+        assert_eq!(stage(&r), "closed");
+    }
+
+    #[test]
+    fn a_host_cannot_fill_the_memory_with_requests() {
+        let mut r = rig_up();
+        r.out(&r.m('C', "1;1;shsu"), ms(410));
+        // 1024 different identifiers are all taken (null control: no warning, a level each time).
+        for n in 0..1024u32 {
+            let id = format!("{n:032x}");
+            let mut data = r.req(&id);
+            data.extend(r.end(&id));
+            r.out(&data, ms(420));
+        }
+        let taken = r.events();
+        assert!(warn_texts(&taken).is_empty(), "{:?}", warn_texts(&taken));
+        // The next one, new as it is, opens no level and is told; the marks of that shell find no level.
+        let id = format!("{:032x}", 5000);
+        let mut data = r.req(&id);
+        data.extend(r.prompt_in(&id, 1, 1, 0, "/root"));
+        data.extend(r.m_in(&id, 'C', "1;1;whoami"));
+        data.extend(r.prompt_in(&id, 2, 2, 0, "/root"));
+        r.out(&data, ms(430));
+        let events = r.events();
+        let texts = warn_texts(&events);
+        assert_eq!(
+            texts.iter().filter(|t| t.contains("requests")).count(),
+            1,
+            "{texts:?}"
+        );
+        assert!(commands_of(&events).is_empty(), "{events:?}");
+    }
+
+    /// Speed: output without a mark takes the fast path; a large mark in small reads is linear. Numbers for the report:
+    /// `cargo test --release perf -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, run by hand"]
+    fn perf_numbers() {
+        let mut r = rig(None);
+        let block: Vec<u8> = (0..65_536u32)
+            .map(|i| match i % 97 {
+                0 => b'\n',
+                1 => 0x1b,
+                2 => b'[',
+                _ => b'a' + (i % 26) as u8,
+            })
+            .collect();
+        let started = Instant::now();
+        let mut total = 0usize;
+        for _ in 0..4096 {
+            total += r.out(&block, ms(1)).terminal.len();
+        }
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "plain output: {} MB in {secs:.3} s = {:.0} MB/s",
+            total >> 20,
+            (total >> 20) as f64 / secs
+        );
+        for (size, read) in [
+            (100_000usize, 16usize),
+            (200_000, 16),
+            (400_000, 16),
+            (200_000, 4096),
+            (200_000, 1),
+        ] {
+            let mut r = rig(None);
+            let mut data = r.prompt(1, 1, 0, "/");
+            data.extend(r.m('C', &format!("1;1;{}", "a".repeat(size))));
+            data.extend(r.prompt(2, 2, 0, "/"));
+            let started = Instant::now();
+            for chunk in data.chunks(read) {
+                r.out(chunk, ms(1));
+            }
+            println!(
+                "mark of {size} bytes in reads of {read}: {:.4} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
 }

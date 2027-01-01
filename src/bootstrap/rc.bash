@@ -34,7 +34,7 @@ __shld_no() {
     builtin exit 1
 }
 # `shsu` and `shsu -u NAME`: a shell as root, or as NAME, through `sudo`, with the prompt, the colours and the modes of this
-# one. The tool is told first (REQ, with a new identifier of readiness: not a secret, B2) and last (END, which closes the
+# one. The tool is told first (REQ, with a new identifier of readiness: not a secret, B2) and last (END;B2, which closes the
 # request when `sudo` is gone, whatever the reason). The text for the shell comes from the tool (src/bootstrap), the
 # identifier is put into it here. `sudo -H` gives root its own HOME, so root writes no line into the history of this user.
 # Without a start file of the host in the way: a function read here, before any of them runs, and the programs by
@@ -56,7 +56,7 @@ shsu() {
         "builtin" command sudo -H bash --norc -c "$__shld_p" shsu "${SSHIELD_SESSION-}" "${SSH_CONNECTION-}"
     fi
     __shld_k=$?
-    builtin printf '\033]7711;%s;END\a' "$__shld_m"
+    builtin printf '\033]7711;%s;END;%s\a' "$__shld_m" "$__shld_b"
     builtin return "$__shld_k"
 }
 # Prompt, colours and readline are a function that is read before any start file runs, so that no alias of the host
