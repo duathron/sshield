@@ -12,7 +12,7 @@ pub mod event;
 pub mod verify;
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -69,6 +69,9 @@ const RAW: &str = "stream.raw";
 const IDX: &str = "stream.idx";
 const EVENTS: &str = "events.jsonl";
 const RESERVE: &str = "reserve";
+/// How long the writer waits for a reader (`ls`, `verify`) that holds its shared lock in the moment between the making
+/// of `events.jsonl` and the lock of the writer. A reader must never stop a session from starting.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests;
@@ -224,6 +227,22 @@ fn new_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Take the exclusive lock of `events.jsonl`. It is a new file, so the only one that can hold it is a reader that opened it
+/// in the moment since it was made: wait for that reader for `wait` at most (it lets go at once).
+fn lock_events(file: &File, wait: Duration) -> io::Result<()> {
+    let end = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
 /// Which file of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -240,6 +259,17 @@ fn injected(kind: Kind) -> bool {
 
 #[cfg(not(test))]
 fn injected(_kind: Kind) -> bool {
+    false
+}
+
+/// Whether a test wants the cut back after a failed write to fail as well (a disk that is full to the last byte).
+#[cfg(test)]
+fn cut_injected() -> bool {
+    tests::cut_fails()
+}
+
+#[cfg(not(test))]
+fn cut_injected() -> bool {
     false
 }
 
@@ -345,7 +375,7 @@ impl Recorder {
         };
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let events = new_file(&dir.join(EVENTS))?;
-        events.try_lock()?;
+        lock_events(&events, LOCK_WAIT)?;
         let raw = new_file(&dir.join(RAW))?;
         let idx = new_file(&dir.join(IDX))?;
         let mut reserve = new_file(&dir.join(RESERVE))?;
@@ -429,7 +459,7 @@ impl Recorder {
 
     /// Cut a file back to the last good place after a failed write. `false` when that fails too.
     fn cut_back(&mut self, kind: Kind, len: u64) -> bool {
-        self.file(kind).set_len(len).is_ok()
+        !cut_injected() && self.file(kind).set_len(len).is_ok()
     }
 
     /// Give the held-back bytes to the disk: the last lines need them. Called at the first failed write and before the

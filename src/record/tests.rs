@@ -1327,6 +1327,14 @@ thread_local! {
     static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static CUT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn cut_fails() -> bool {
+    CUT_FAILS.with(std::cell::Cell::get)
+}
+
 pub(super) fn fault_hits(kind: Kind) -> bool {
     FAULT.with(|cell| {
         let Some(mut fault) = cell.get().filter(|f| f.kind == kind) else {
@@ -2058,4 +2066,106 @@ fn the_tail_of_a_long_last_line_that_looks_like_a_seal_is_not_taken_for_one() {
     .unwrap();
     fs::write(dir.join(EVENTS), format!("{start}\n{long}\n{short}\n")).unwrap();
     assert_eq!(state_of(&dir), State::Sealed);
+}
+
+#[test]
+fn a_reader_that_holds_the_new_events_file_for_a_moment_does_not_stop_the_session_and_one_that_never_lets_go_does()
+ {
+    let base = Base::new();
+    fs::create_dir_all(&base.0).unwrap();
+    let path = base.0.join("events.jsonl");
+    let writer = new_file(&path).unwrap();
+    // The reader (ls, verify) takes its shared lock in the moment after the file was made, and lets go.
+    let reader = File::open(&path).unwrap();
+    reader.lock_shared().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        // Let go when the writer is waiting (it says so by the channel of its first try being over).
+        let _ = rx.recv();
+        drop(reader);
+    });
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = tx.send(());
+    });
+    assert!(lock_events(&writer, Duration::from_secs(30)).is_ok());
+    holder.join().unwrap();
+    release.join().unwrap();
+    // Null control: a reader that never lets go gives the error, after the time given, not a hang.
+    let base = Base::new();
+    fs::create_dir_all(&base.0).unwrap();
+    let path = base.0.join("events.jsonl");
+    let writer = new_file(&path).unwrap();
+    let reader = File::open(&path).unwrap();
+    reader.lock_shared().unwrap();
+    let error = lock_events(&writer, Duration::from_millis(20)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(reader);
+    assert!(lock_events(&writer, Duration::from_millis(20)).is_ok());
+}
+
+/// A full disk that also fails the cut back leaves a part of the block after the bytes that the seal covers. That is
+/// honest loss, counted in the seal: `incomplete`, never `altered`. Any byte beyond what the seal says was dropped, or a
+/// record without a write error, stays `altered`.
+#[test]
+fn a_part_of_a_block_that_a_full_disk_left_behind_is_incomplete_not_altered() {
+    let base = Base::new();
+    CUT_FAILS.with(|cell| cell.set(true));
+    let (dir, sealed, sizes) = session_with(&base, disk_full(Kind::Raw, 0, usize::MAX), lim());
+    CUT_FAILS.with(|cell| cell.set(false));
+    assert!(
+        sizes[0] > 0,
+        "the half block stayed in stream.raw: {sizes:?}"
+    );
+    assert!(sealed.errors >= 1 && sealed.dropped >= sizes[0]);
+    assert_eq!(report_of(&dir).verdict, inc(sealed.dropped, sealed.errors));
+    // More than the seal says was dropped is altered: the bytes that are there must be ones that were counted as lost.
+    let raw = dir.join(RAW);
+    let mut file = OpenOptions::new().append(true).open(&raw).unwrap();
+    file.write_all(&vec![b'x'; usize::try_from(sealed.dropped).unwrap()])
+        .unwrap();
+    assert!(
+        matches!(report_of(&dir).verdict, Verdict::Altered(ref place) if place.contains("stream.raw has")),
+        "{:?}",
+        report_of(&dir).verdict
+    );
+    // Null control: the same disk with a cut back that works leaves nothing behind, and the record is incomplete.
+    let base = Base::new();
+    let (dir, sealed, sizes) = session_with(&base, disk_full(Kind::Raw, 0, usize::MAX), lim());
+    assert_eq!(sizes[0], 0);
+    assert_eq!(report_of(&dir).verdict, inc(sealed.dropped, sealed.errors));
+    // Bytes that were dropped because of the size limit are no write error: a byte too many stays altered.
+    let base = Base::new();
+    let (dir, sealed, _) = session_with(
+        &base,
+        None,
+        Limits {
+            raw_max: 5,
+            ..lim()
+        },
+    );
+    assert!(sealed.dropped > 0 && sealed.errors == 0, "{sealed:?}");
+    OpenOptions::new()
+        .append(true)
+        .open(dir.join(RAW))
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    assert!(matches!(
+        report_of(&dir).verdict,
+        Verdict::Altered(ref place) if place.contains("stream.raw has")
+    ));
+    // And a record with no write error that has one byte too many is altered.
+    let base = Base::new();
+    let (dir, _, _) = session_with(&base, None, lim());
+    OpenOptions::new()
+        .append(true)
+        .open(dir.join(RAW))
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    assert!(matches!(
+        report_of(&dir).verdict,
+        Verdict::Altered(ref place) if place.contains("stream.raw has")
+    ));
 }
