@@ -243,6 +243,11 @@ fn injected(_kind: Kind) -> bool {
     false
 }
 
+/// Whether a failed write says that the disk (or the quota) has no room, and not that this file is the trouble.
+fn lacks_space(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
 /// What `seal` returns. `seal` is the hash of the seal line, or `None` when it could not be written; then `reason` says
 /// why, and the session is `unsealed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +300,8 @@ pub struct Recorder {
     events_len: u64,
     events_dead: bool,
     events_full: bool,
+    /// A write failed for lack of space: the room that was held back is for a warning, the end and the seal only.
+    no_space: bool,
     n: u64,
     prev: [u8; 32],
     warns: u32,
@@ -371,6 +378,7 @@ impl Recorder {
             events_len: 0,
             events_dead: false,
             events_full: false,
+            no_space: false,
             n: 0,
             prev: [0; 32],
             warns: 0,
@@ -436,6 +444,15 @@ impl Recorder {
         }
     }
 
+    /// A write failed: the room that was held back goes to the disk now (the warning about it and the last lines need
+    /// it). After a lack of space nothing but a warning, the end and the seal may use it (see `event`).
+    fn failed(&mut self, error: &io::Error) {
+        self.release_reserve();
+        if lacks_space(error) {
+            self.no_space = true;
+        }
+    }
+
     /// Hand the bytes of the output to the record. Never fails: what cannot be written is counted.
     pub fn output(&mut self, data: &[u8], now: Instant) {
         self.total += data.len() as u64;
@@ -490,7 +507,7 @@ impl Recorder {
                 }
                 Err(e) => {
                     self.errors += 1;
-                    self.release_reserve();
+                    self.failed(&e);
                     // A cut back that fails too leaves a partial block; `verify` then reports the size.
                     let _ = self.cut_back(Kind::Raw, self.raw_written);
                     stop = Some(format!("stream.raw stopped: write failed ({e})"));
@@ -531,7 +548,7 @@ impl Recorder {
             }
             Err(e) => {
                 self.errors += 1;
-                self.release_reserve();
+                self.failed(&e);
                 let _ = self.cut_back(Kind::Idx, self.idx_written);
                 self.idx_stopped = true;
                 self.warn(
@@ -600,6 +617,11 @@ impl Recorder {
             other => other,
         };
         let last_two = matches!(event, Event::End(_) | Event::Seal(_));
+        if self.no_space && !last_two && !matches!(event, Event::Warn(_)) {
+            // The room that was held back is for the last lines: this line is counted, not written.
+            self.errors += 1;
+            return;
+        }
         let room = if last_two {
             self.limits.events_max + self.limits.reserve
         } else {
@@ -644,7 +666,7 @@ impl Recorder {
         bytes.push(b'\n');
         if let Err(e) = self.write(Kind::Events, &bytes) {
             self.errors += 1;
-            self.release_reserve();
+            self.failed(&e);
             if !self.cut_back(Kind::Events, self.events_len) {
                 self.events_dead = true;
             }

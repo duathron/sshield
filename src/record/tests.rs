@@ -1406,6 +1406,65 @@ fn enospc_in_the_raw_data_the_block_is_cut_back_counted_and_the_seal_says_incomp
     no_partial_line(&dir);
 }
 
+/// After the disk said "no space", the room that was held back is for the warning, the end and the seal: the lines of
+/// later commands must not use it up. The lines are counted as not written.
+#[test]
+fn after_a_full_disk_the_room_held_back_is_for_the_last_lines_and_no_command_uses_it() {
+    for kind in [Kind::Raw, Kind::Idx, Kind::Events] {
+        let base = Base::new();
+        let mut r = rec_with(&base, lim());
+        let t0 = r.started;
+        r.event(start_event(), SystemTime::now());
+        FAULT.with(|cell| cell.set(disk_full(kind, 0, 1)));
+        r.output(b"first block", t0);
+        r.tick(t0 + Duration::from_secs(1));
+        r.event(cmd_event(0, "first"), SystemTime::now());
+        FAULT.with(|cell| cell.set(None));
+        // Far more than the room held back (16 KB in these tests): in a real full disk all of it would be gone.
+        for i in 1..200 {
+            r.event(cmd_event(i, &"c".repeat(400)), SystemTime::now());
+        }
+        let dir = r.dir().to_path_buf();
+        let sealed = r.seal(end_event());
+        assert!(sealed.seal.is_some(), "{kind:?}: {sealed:?}");
+        let cmds = lines_of(&dir).iter().filter(|l| l["type"] == "cmd").count();
+        assert!(
+            cmds <= 1,
+            "{kind:?}: {cmds} command lines after the failure"
+        );
+        assert!(sealed.errors >= 199 - 1, "{kind:?}: {sealed:?}");
+        let k = kinds(&dir);
+        assert_eq!(&k[k.len() - 2..], ["end", "seal"], "{kind:?}");
+        assert_eq!(
+            report_of(&dir).verdict,
+            inc(sealed.dropped, sealed.errors),
+            "{kind:?}"
+        );
+    }
+    // Null control: without the failure every line is written.
+    let base = Base::new();
+    let mut r = rec_with(&base, lim());
+    r.event(start_event(), SystemTime::now());
+    for i in 0..200 {
+        r.event(cmd_event(i, &"c".repeat(400)), SystemTime::now());
+    }
+    let dir = r.dir().to_path_buf();
+    assert_eq!(r.seal(end_event()).errors, 0);
+    assert_eq!(
+        lines_of(&dir).iter().filter(|l| l["type"] == "cmd").count(),
+        200
+    );
+}
+
+#[test]
+fn only_a_lack_of_space_or_of_quota_closes_the_room_held_back() {
+    let os = io::Error::from_raw_os_error;
+    assert!(lacks_space(&os(libc::ENOSPC)) && lacks_space(&os(libc::EDQUOT)));
+    // Null control: a file that is too large (`ulimit -f`), an I/O error and an error without a number are other faults.
+    assert!(!lacks_space(&os(libc::EFBIG)) && !lacks_space(&os(libc::EIO)));
+    assert!(!lacks_space(&io::Error::other("no number")));
+}
+
 #[test]
 fn enospc_in_the_index_is_cut_back_and_counted_and_the_stream_is_complete() {
     let base = Base::new();
@@ -1414,12 +1473,12 @@ fn enospc_in_the_index_is_cut_back_and_counted_and_the_stream_is_complete() {
     assert_eq!(fs::read(dir.join(RAW)).unwrap(), b"first blocksecond block");
     assert_eq!(
         (sealed.dropped, sealed.errors),
-        (0, 1),
-        "stopped at the first failure"
+        (0, 3),
+        "the index stopped at the first failure; the two command lines after a lack of space are counted, not written"
     );
-    assert_eq!(report_of(&dir).verdict, inc(0, 1));
+    assert_eq!(report_of(&dir).verdict, inc(0, 3));
     assert_eq!(state_of(&dir), State::Incomplete);
-    assert_eq!(lines_of(&dir).pop().unwrap()["write_errors"], 1);
+    assert_eq!(lines_of(&dir).pop().unwrap()["write_errors"], 3);
 }
 
 #[test]
@@ -1427,16 +1486,17 @@ fn enospc_in_an_event_mid_line_the_line_is_cut_back_and_the_chain_stays_intact()
     let base = Base::new();
     // The start went in before the fault; the next event fails once.
     let (dir, sealed, _) = session_with(&base, disk_full(Kind::Events, 0, 1), lim());
-    assert_eq!(sealed.errors, 1);
+    // The first command line fails; after a lack of space the second is counted and not written.
+    assert_eq!(sealed.errors, 2);
     assert!(sealed.seal.is_some());
     no_partial_line(&dir);
     let k = kinds(&dir);
     assert_eq!(
         k.iter().filter(|k| *k == "cmd").count(),
-        1,
-        "one of the two commands was lost: {k:?}"
+        0,
+        "both commands were lost: {k:?}"
     );
-    assert_eq!(report_of(&dir).verdict, inc(0, 1));
+    assert_eq!(report_of(&dir).verdict, inc(0, 2));
     assert_eq!(state_of(&dir), State::Incomplete);
 }
 

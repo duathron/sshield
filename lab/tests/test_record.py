@@ -704,6 +704,9 @@ def test_a_disk_that_fills_up_during_the_login_and_the_session_does_not_end_the_
                 assert s.expect(b"flood-42", 60), s.received[-200:]
                 during = s.received
                 assert b"no space" not in during.lower() and b"record" not in during.split(b"recording")[-1]
+                # Many more commands after the disk said no: none of them may use up the room held back for the seal.
+                s.type(b"".join(b"echo c%d\r" % n for n in range(300)) + b"echo last-$((6*7))\r")
+                assert s.expect(b"last-42", 60), s.received[-200:]
                 s.type(b"exit\r")
                 assert s.end(20) == ("exited", 0), s.received[-200:]
             finally:
@@ -713,6 +716,8 @@ def test_a_disk_that_fills_up_during_the_login_and_the_session_does_not_end_the_
         assert seal["type"] == "seal", kinds(events)
         assert seal["dropped_bytes"] > 0, seal
         assert events[0]["type"] == "start"
+        assert events[-2]["type"] == "end", kinds(events)
+        assert (directory / "events.jsonl").read_bytes().endswith(b"\n")
 
 
 # --- a session that falls back to plain ssh goes on in the same record
