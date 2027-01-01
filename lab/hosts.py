@@ -662,10 +662,6 @@ HOST_TMP = "/tmp"  # noqa: S108  # in the host: the folder that the session goes
 # The one warning that a session in this lab has: the way in is `docker exec ... sshd -i`, so `SSH_CONNECTION` holds no
 # address and the tool says that it ignored the connection mark. Every other warning is a fault of the record.
 ALLOWED_WARNS = ("a connection mark with an address or port that does not fit was ignored",)
-# Seen on bash 4.2 when the host has a history file already (every login but the first of a lab host): the first mark
-# of the session does not fit the count of the history and is ignored. The timeline is whole. A fault of the tool that
-# is not fixed yet (LOW): allowed here for the start from the Enter key only, so that it does not hide anything else.
-WARN_OLD_BASH = "a mark with a number that was not expected was ignored"
 EXIT_TEXTS = ("exit 0", None)  # the shell is gone before bash 4.2 writes the line of `exit` into its history
 
 
@@ -725,8 +721,7 @@ def timeline_problems(events: list[dict], wants: list[Want], start_source: str, 
         problems.append(
             f"end: timeline {end.get('timeline')!r}, commands {end.get('commands')!r}, want full, {len(cmds)}"
         )
-    allowed = (*ALLOWED_WARNS, WARN_OLD_BASH) if start_source == "enter" else ALLOWED_WARNS
-    problems += [f"warning: {e['text']!r}" for e in events if e["type"] == "warn" and e["text"] not in allowed]
+    problems += [f"warning: {e['text']!r}" for e in events if e["type"] == "warn" and e["text"] not in ALLOWED_WARNS]
     return problems
 
 

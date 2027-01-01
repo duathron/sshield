@@ -113,16 +113,15 @@ def test_a_missing_or_an_extra_command_is_one_problem_that_names_the_texts():
     assert "5 commands in the record, want 4" in problems(extra)[0]
 
 
-def test_the_warning_of_bash_4_2_is_allowed_for_the_start_from_the_enter_key_only_and_only_once_it_is_that_text():
+def test_the_warning_of_a_mark_with_a_number_that_was_not_expected_is_a_problem_also_for_bash_4_2():
+    # It was allowed for the start from the Enter key (bash 4.2, a second login); the fault is fixed, so it is no more.
     old = good("enter")
-    old.insert(2, {"n": 2, "type": "warn", "text": hosts.WARN_OLD_BASH})
+    old.insert(2, {"n": 2, "type": "warn", "text": "a mark with a number that was not expected was ignored"})
     for i, e in enumerate(old):
         e["n"] = i
-    assert problems(old, start_source="enter") == []
-    # null controls: the same line with the start from a mark, and another text with the start from the Enter key
-    assert any("warning" in p for p in problems(old, start_source="mark") if "start_source" not in p)
-    other = changed(old, 2, text="something broke")
-    assert any("warning" in p for p in problems(other, start_source="enter"))
+    assert any("warning" in p for p in problems(old, start_source="enter"))
+    # Null control: the record without the warning is good.
+    assert problems(good("enter"), start_source="enter") == []
 
 
 def test_the_events_must_be_numbered_from_0_and_run_from_start_to_end_and_seal():
