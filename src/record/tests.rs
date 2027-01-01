@@ -749,6 +749,60 @@ fn the_events_stop_at_their_limit_with_room_left_for_the_last_two_lines() {
     assert_eq!(seal["write_errors"], sealed.errors);
 }
 
+#[test]
+fn a_start_line_lost_to_a_full_disk_is_incomplete_and_one_that_was_removed_is_altered() {
+    // The disk is full before the start line: the seal is honest and says how many lines were not written.
+    let base = Base::new();
+    let limits = Limits {
+        events_max: 0,
+        ..lim()
+    };
+    let mut r = rec_with(&base, limits);
+    r.event(start_event(), SystemTime::now());
+    let dir = r.dir().to_path_buf();
+    let sealed = r.seal(end_event());
+    assert!(sealed.seal.is_some() && sealed.errors > 0, "{sealed:?}");
+    assert_eq!(kinds(&dir)[0], "warn");
+    assert_eq!(report_of(&dir).verdict, inc(0, sealed.errors));
+    assert_eq!(state_of(&dir), State::Incomplete);
+    // Null control: a start line that somebody removed from an intact record is altered (the numbering breaks).
+    let (ok, _) = full_session(&base);
+    assert_eq!(report_of(&ok).verdict, Verdict::Intact);
+    let text = fs::read_to_string(ok.join(EVENTS)).unwrap();
+    let without: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
+    fs::write(ok.join(EVENTS), without).unwrap();
+    assert!(matches!(report_of(&ok).verdict, Verdict::Altered(_)));
+    // Null control: a first line that is not a start, in a record whose seal says that nothing failed.
+    let mut r = rec_with(&base, lim());
+    r.event(
+        Event::Warn(Warn {
+            text: "first".into(),
+        }),
+        SystemTime::now(),
+    );
+    let dir = r.dir().to_path_buf();
+    let sealed = r.seal(end_event());
+    assert_eq!(sealed.errors, 0);
+    assert_eq!(
+        report_of(&dir).verdict,
+        Verdict::Altered("events.jsonl line 1 is not the start".into())
+    );
+    // Null control: without a seal nothing vouches for the missing start line either.
+    let mut r = rec_with(&base, lim());
+    r.event(
+        Event::Warn(Warn {
+            text: "first".into(),
+        }),
+        SystemTime::now(),
+    );
+    let dir = r.dir().to_path_buf();
+    drop(r);
+    assert_eq!(
+        report_of(&dir).verdict,
+        Verdict::Altered("events.jsonl line 1 is not the start".into())
+    );
+}
+
 // ---------------------------------------------------------------- the lock and the states
 
 #[test]

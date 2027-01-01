@@ -289,6 +289,9 @@ struct Scan {
     /// `stream` events: line number, offset, hash.
     streams: Vec<(u64, u64, String)>,
     torn: bool,
+    /// The first line is not a `start` event. Honest only when the seal says that a line could not be written (the
+    /// disk was full before the start line): `report_as` decides.
+    no_start: bool,
 }
 
 pub(super) fn report_as(path: &Path, uid: u32) -> io::Result<Report> {
@@ -327,8 +330,12 @@ pub(super) fn report_as(path: &Path, uid: u32) -> io::Result<Report> {
     if scan.torn && scan.seal.is_some() {
         return altered("events.jsonl: data after the seal".into());
     }
-    let raw = open_file(&dir, c"stream.raw", uid)?;
     let sealed = scan.seal.as_ref().map(|(fields, _)| fields);
+    // A record without its start line is the disk's doing only when the seal counts a line that was not written.
+    if scan.no_start && sealed.is_none_or(|fields| fields.write_errors == 0) {
+        return altered("events.jsonl line 1 is not the start".into());
+    }
+    let raw = open_file(&dir, c"stream.raw", uid)?;
     if let Err(place) = check_raw(raw, &scan.streams, sealed)? {
         return altered(place);
     }
@@ -375,6 +382,7 @@ fn scan_lines(events: File) -> io::Result<Result<Scan, String>> {
         seal: None,
         streams: Vec::new(),
         torn: false,
+        no_start: false,
     };
     loop {
         let mut buf = Vec::new();
@@ -412,7 +420,7 @@ fn scan_lines(events: File) -> io::Result<Result<Scan, String>> {
         }
         let kind = obj.get("type").and_then(Value::as_str);
         if n == 0 && kind != Some("start") {
-            return Ok(Err("events.jsonl line 1 is not the start".into()));
+            scan.no_start = true;
         }
         let hash = sha(&buf);
         match kind {
