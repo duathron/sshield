@@ -17,6 +17,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -675,6 +676,8 @@ def tmux_line_edit(case: Case, work: Path, extra: str = "") -> str:
         return shot.stdout
     finally:
         subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=20, check=False)
+        # The socket of the server of this call (`-L` puts it in the socket directory of the user, which stays).
+        Path(tempfile.gettempdir(), f"tmux-{os.geteuid()}", sock).unlink(missing_ok=True)
 
 
 @pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
