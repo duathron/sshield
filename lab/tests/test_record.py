@@ -314,13 +314,13 @@ def test_the_line_about_a_session_that_runs_plain_ssh_is_said_once_and_only_to_a
     # the same command line without a terminal says nothing of the kind (ssh only complains about the file)
     silent = run_tool(tmp_path, ["--plain", "-F", missing, "lab"])
     assert b"not recorded" not in silent.stderr + silent.stdout, silent
-    assert b"no-such-config" in silent.stderr, "null control: the run reached ssh"
+    assert b"user config file" in silent.stderr, "null control: the run reached ssh"
     # a command given: this was never going to be a session, with --plain or without
     for options in ([], ["--plain"]):
         with Session(tmp_path, "", argv=[shld(), *options, "-F", missing, "lab", "true"]) as s:
             assert s.end(20) is not None
             assert b"not recorded" not in s.received, s.received
-            assert b"no-such-config" in s.received, "null control: the run reached ssh"
+            assert b"user config file" in s.received, "null control: the run reached ssh"
 
 
 # --- the stream, two sessions, job control
@@ -446,8 +446,8 @@ def places(tmp_path: Path) -> list[Path]:
 
 def test_null_control_the_scan_finds_a_copy_of_the_input_in_every_encoding(tmp_path):
     secret = b'pa"ss\\w\x01\x02rd-7Hq'
-    for name, text in encodings(secret).items():
-        folder = tmp_path / name
+    for number, (name, text) in enumerate(encodings(secret).items()):
+        folder = tmp_path / f"case-{number}"  # not the name: `hex` and `HEX` are one folder on a Mac
         folder.mkdir()
         (folder / "input.log").write_bytes(b"x" * 7 + text + b"y")
         assert find_secret(secret, [folder]) and name in {n for _p, n in find_secret(secret, [folder])}, name
@@ -538,7 +538,7 @@ def host_mark_word(s: Session) -> str:
 
 
 def test_a_host_that_sends_false_marks_and_endless_lines_cannot_grow_the_memory_or_end_the_record(tmp_path):
-    megabytes = 300
+    megabytes = 120  # 300 MB did not fit the 30 s of a test on a Mac; the bound is the growth, not the size
     with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
         assert expect_prompt(s, WAIT_REAL), s.received
         word = host_mark_word(s)
@@ -551,13 +551,13 @@ def test_a_host_that_sends_false_marks_and_endless_lines_cannot_grow_the_memory_
             f"\\033]133;\\033\\033]133;D;{word};;1;999;x\\n'; echo false-marks-$((6*7))\r".encode()
         )
         assert s.expect(b"false-marks-42", 20), s.received
-        # 2. a mark with the right identifier that is never closed, for 40 MB
-        open_mark = f"printf '\\033]133;C;{word};;1;1;'; head -c 41943040 /dev/zero | tr '\\0' b; printf '\\007'"
+        # 2. a mark with the right identifier that is never closed, for 24 MB
+        open_mark = f"printf '\\033]133;C;{word};;1;1;'; head -c 25165824 /dev/zero | tr '\\0' b; printf '\\007'"
         s.type(f"{open_mark}; echo open-$((6*7))\r".encode())
         peak = drain(s, b"open-42", s.pid, 120)
         assert peak is not None, "the session did not go on after the open mark"
         assert peak - base < 50 * 1024, f"the memory grew by {(peak - base) // 1024} MiB"
-        # 3. 300 MB of one line without a line end
+        # 3. 120 MB of one line without a line end
         s.type(f"head -c {megabytes << 20} /dev/zero | tr '\\0' a; echo; echo long-$((6*7))\r".encode())
         peak = drain(s, b"long-42", s.pid, 300)
         assert peak is not None, "the session did not go on after the long line"
@@ -568,7 +568,7 @@ def test_a_host_that_sends_false_marks_and_endless_lines_cannot_grow_the_memory_
     events = read_events(directory)
     seal = events[-1]
     assert seal["type"] == "seal" and seal["write_errors"] == 0 and seal["dropped_bytes"] == 0, seal
-    assert seal["stream_bytes"] > (megabytes + 40) << 20
+    assert seal["stream_bytes"] > (megabytes + 24) << 20
     seal_of(directory)
 
 

@@ -539,6 +539,9 @@ def test_started_in_the_background_it_stops_at_the_terminal_and_fg_brings_the_se
 # --- rules 8 and 10: all output, a slow terminal, and Ctrl-C during a flood
 
 
+STATUS_LINE = b"shld  lab  case default  recording\r\n"
+
+
 def _identical(got: bytes, expected: bytes) -> bool:
     return got == expected
 
@@ -565,7 +568,8 @@ def test_all_output_arrives_also_what_ssh_wrote_just_before_it_ended_and_a_termi
             if not got and s.status(0, read_terminal=False) and not s.pump(0.3):
                 break
         assert s.result == ("exited", 0), s.result
-        assert _identical(s.received, burst_data(size)), (len(s.received), size)
+        # the line before the session is the tool's own, the rest is what ssh wrote, byte for byte
+        assert _identical(s.received.removeprefix(STATUS_LINE), burst_data(size)), (len(s.received), size)
 
 
 def test_ctrl_c_gets_through_while_a_flood_cannot_be_written_to_the_terminal(tmp_path):
