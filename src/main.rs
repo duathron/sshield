@@ -51,17 +51,17 @@ fn main() -> ExitCode {
         }
         Plan::PassThrough => {
             let note = args::plain_only(&args, tty, term.as_deref()).then_some("--plain");
-            pass_through(&args, note, tty[2])
+            pass_through(&args, note)
         }
-        Plan::Session(request) => session(&args, &request, tty[2]),
+        Plan::Session(request) => session(&args, &request),
     }
 }
 
 /// Become `ssh`, with the arguments the user gave (the own `--plain` taken out). Does not return when that works.
-/// `not_recorded` is why a session of our own was not made, when one would have been: the user is told, if stderr is a
-/// terminal (nothing is said into a pipe).
-fn pass_through(args: &[OsString], not_recorded: Option<&str>, stderr_tty: bool) -> ExitCode {
-    if let (Some(why), true) = (not_recorded, stderr_tty) {
+/// `not_recorded` is why a session of our own was not made, when one would have been: the user is told. Both ways to here (a session of our own that was not made, `--plain`) need all three of stdin, stdout and
+/// stderr to be terminals, so nothing is ever said into a pipe.
+fn pass_through(args: &[OsString], not_recorded: Option<&str>) -> ExitCode {
+    if let Some(why) = not_recorded {
         say(&format!("shld: not recorded ({why})"));
     }
     let ssh = match ssh::find() {
@@ -84,7 +84,7 @@ fn pass_through(args: &[OsString], not_recorded: Option<&str>, stderr_tty: bool)
 
 /// An interactive session: `ssh -t` in a PTY of its own, unless the configuration of `ssh` says that the user asked for
 /// something else.
-fn session(args: &[OsString], request: &Request, stderr_tty: bool) -> ExitCode {
+fn session(args: &[OsString], request: &Request) -> ExitCode {
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
         Err(message) => return fail(&message),
@@ -98,7 +98,7 @@ fn session(args: &[OsString], request: &Request, stderr_tty: bool) -> ExitCode {
         // Own options that promise something on the host cannot be kept by `ssh` run as it is.
         Err(why) => match args::refusal(&request.modes) {
             Some(message) => refused(&message),
-            None => pass_through(args, Some(why), stderr_tty),
+            None => pass_through(args, Some(why)),
         },
         Ok(escape) => run_session(&ssh, request, escape, output.as_deref()),
     }

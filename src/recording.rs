@@ -85,8 +85,8 @@ impl<H: Marked> Hook for Tap<'_, H> {
     }
 
     fn end(&mut self, turn: &mut Turn) {
+        // What the end adds stays in the reader until `Record::finish` takes it, in order, with the rest.
         self.inner.end(turn);
-        self.pass_on();
     }
 }
 

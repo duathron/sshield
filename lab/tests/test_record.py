@@ -315,10 +315,12 @@ def test_the_line_about_a_session_that_runs_plain_ssh_is_said_once_and_only_to_a
     silent = run_tool(tmp_path, ["--plain", "-F", missing, "lab"])
     assert b"not recorded" not in silent.stderr + silent.stdout, silent
     assert b"no-such-config" in silent.stderr, "null control: the run reached ssh"
-    # a command given: this was never going to be a session
-    with Session(tmp_path, "", argv=[shld(), "-F", missing, "lab", "true"]) as s:
-        assert s.end(20) is not None
-        assert b"not recorded" not in s.received, s.received
+    # a command given: this was never going to be a session, with --plain or without
+    for options in ([], ["--plain"]):
+        with Session(tmp_path, "", argv=[shld(), *options, "-F", missing, "lab", "true"]) as s:
+            assert s.end(20) is not None
+            assert b"not recorded" not in s.received, s.received
+            assert b"no-such-config" in s.received, "null control: the run reached ssh"
 
 
 # --- the stream, two sessions, job control
