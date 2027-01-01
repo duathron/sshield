@@ -1827,3 +1827,61 @@ fn a_last_line_that_is_longer_than_the_tail_is_an_error_and_not_a_state() {
     );
     assert!(state_as(&dir, me()).is_err());
 }
+
+/// A reader that counts what is taken from it.
+struct Counting<R>(R, std::rc::Rc<std::cell::Cell<usize>>);
+
+impl<R: std::io::Read> std::io::Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.set(self.1.get() + n);
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_first_line_that_never_ends_is_not_read_past_its_limit() {
+    let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+    let reader = Counting(std::io::Cursor::new(vec![b'a'; 100_000]), taken.clone());
+    assert!(verify::first_line_of(reader, 100).unwrap().is_none());
+    assert!(taken.get() <= 101, "{} bytes were taken", taken.get());
+    // Null control: a line that ends is read, and what follows it is not needed.
+    let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut data = b"{\"type\":\"start\"}\n".to_vec();
+    data.extend(vec![b'z'; 100_000]);
+    let reader = Counting(std::io::Cursor::new(data), taken.clone());
+    assert!(verify::first_line_of(reader, 100).unwrap().is_some());
+    assert!(taken.get() <= 101, "{} bytes were taken", taken.get());
+}
+
+#[test]
+fn the_tail_of_a_long_last_line_that_looks_like_a_seal_is_not_taken_for_one() {
+    let base = Base::new();
+    // The last TAIL bytes of the file are a whole, valid seal line; what comes before them on the same line is not.
+    let mut seal = seal_object(1);
+    seal["pad"] = "".into();
+    let bare = serde_json::to_string(&seal).unwrap().len();
+    let wanted = usize::try_from(verify::TAIL).unwrap() - 1; // the line end is the last byte of the tail
+    seal["pad"] = "x".repeat(wanted - bare).into();
+    let object = serde_json::to_string(&seal).unwrap();
+    assert_eq!(object.len(), wanted);
+    let dir = base.0.join("forged-tail");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let start = serde_json::to_string(&plain(0, "start")).unwrap();
+    fs::write(dir.join(EVENTS), format!("{start}\nGARBAGE{object}\n")).unwrap();
+    for file in [RAW, IDX] {
+        fs::write(dir.join(file), b"").unwrap();
+    }
+    for file in [EVENTS, RAW, IDX] {
+        fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(state_as(&dir, me()).is_err(), "a forged tail is no seal");
+    // Null control: a seal line of an ordinary size, after a long line that the tail cuts, is a seal.
+    let short = serde_json::to_string(&seal_object(2)).unwrap();
+    let long = serde_json::to_string(
+        &serde_json::json!({"n": 1, "type": "note", "text": "x".repeat(70 << 10)}),
+    )
+    .unwrap();
+    fs::write(dir.join(EVENTS), format!("{start}\n{long}\n{short}\n")).unwrap();
+    assert_eq!(state_of(&dir), State::Sealed);
+}

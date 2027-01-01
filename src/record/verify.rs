@@ -27,7 +27,7 @@ const MAX_LINE: usize = 1 << 20;
 /// An empty `events.jsonl` that is younger than this belongs to a session that is just being made.
 const YOUNG: Duration = Duration::from_secs(10);
 /// What `state` reads from the end of the file.
-const TAIL: u64 = 64 << 10;
+pub(super) const TAIL: u64 = 64 << 10;
 /// The most that `verify` reads of `events.jsonl`: the limit of a session and the room for its last two lines.
 const EVENTS_CAP: u64 = Limits::STANDARD.events_max + Limits::STANDARD.reserve;
 /// What `verify` reads of `stream.raw` at most (the limit of a session, plus one block).
@@ -233,8 +233,16 @@ pub(super) fn first_line_within(
     max: usize,
 ) -> io::Result<Option<serde_json::Map<String, Value>>> {
     events.seek(SeekFrom::Start(0))?;
+    first_line_of(events, max)
+}
+
+/// The first line from a reader: at most `max` bytes are taken from it, whatever it holds.
+pub(super) fn first_line_of(
+    from: impl Read,
+    max: usize,
+) -> io::Result<Option<serde_json::Map<String, Value>>> {
     let mut line = Vec::new();
-    BufReader::new((&mut *events).take(max as u64 + 1)).read_until(b'\n', &mut line)?;
+    BufReader::new(from.take(max as u64 + 1)).read_until(b'\n', &mut line)?;
     if line.last() != Some(&b'\n') || line.len() > max {
         return Ok(None);
     }
