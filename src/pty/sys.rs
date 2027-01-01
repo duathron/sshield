@@ -223,6 +223,11 @@ impl Winsize {
             ws_ypixel: 0,
         })
     }
+
+    /// Columns and rows.
+    pub fn size(&self) -> (u16, u16) {
+        (self.0.ws_col, self.0.ws_row)
+    }
 }
 
 pub fn get_winsize(fd: Fd) -> io::Result<Winsize> {

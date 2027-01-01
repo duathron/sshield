@@ -9,6 +9,13 @@
 //! `verify` and `ls` (which know only the directory) can tell a running session from an aborted one.
 
 pub mod event;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by ls and verify, wired in the next task of this part"
+    )
+)]
 pub mod verify;
 
 use std::ffi::OsStr;
@@ -60,6 +67,13 @@ const FREE_EVERY: Duration = Duration::from_secs(5);
 /// Warnings per session (the last one says that there are no more).
 const MAX_WARNS: u32 = 100;
 /// The limit of `stream.idx`, used by `verify` (a block of 64 KB gives a line of at most 40 bytes).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by ls and verify, wired in the next task of this part"
+    )
+)]
 const IDX_MAX: u64 = 64 << 20;
 
 const RAW: &str = "stream.raw";

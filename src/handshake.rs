@@ -884,14 +884,7 @@ impl Handshake {
     }
 }
 
-/// The interface of the timeline for the code that records the session (the next task of this part).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the recording of the session, wired in the next task of this part"
-    )
-)]
+/// The interface of the timeline for the code that records the session (`recording`).
 impl Handshake {
     /// The events of the timeline are kept for `take_events` (a session that is recorded).
     pub fn with_events(mut self, on: bool) -> Handshake {
@@ -900,6 +893,7 @@ impl Handshake {
     }
 
     /// The wall clock at the start of the handshake (`now` of `new`), for the time of the marks. Tests set it.
+    #[cfg(test)]
     pub fn with_clock(mut self, clock: SystemTime) -> Handshake {
         self.clock = clock;
         self
@@ -929,6 +923,10 @@ impl Handshake {
         self.timeline.commands()
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the report of a later part")
+    )]
     pub fn redactions(&self) -> u64 {
         self.timeline.redactions()
     }

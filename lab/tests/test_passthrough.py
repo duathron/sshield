@@ -492,7 +492,7 @@ def test_no_arguments_is_usage_and_exit_2(tmp_path, stub_dir):
     assert calls(tmp_path) == []
 
 
-NOT_YET = ["--case", "--no-record", "--facts", "--no-facts", "--no-filter"]
+NOT_YET = ["--facts", "--no-facts", "--no-filter"]
 SUBCOMMANDS = ["get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify"]
 
 

@@ -8,6 +8,13 @@
 use std::fmt::Write as _;
 
 /// How many lines the result may have.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by ls and verify, wired in the next task of this part"
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lines {
     /// One line: line break and tab are made visible as well (a field of a table).
@@ -21,6 +28,13 @@ pub enum Lines {
 /// The list of the spec is the part from U+200B to U+200F, U+202A to U+202E, U+2066 to U+2069 and U+FEFF; the rest is
 /// what the start file cleans from the prompt in addition (the soft hyphen, the Arabic letter mark, the Mongolian vowel
 /// separator, the line and paragraph separators, the word joiner and shapes, the interlinear annotations and the tags).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by ls and verify, wired in the next task of this part"
+    )
+)]
 pub const INVISIBLE: &[(u32, u32)] = &[
     (0x00AD, 0x00AD),
     (0x061C, 0x061C),
@@ -33,6 +47,13 @@ pub const INVISIBLE: &[(u32, u32)] = &[
     (0xE0000, 0xE007F),
 ];
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by ls and verify, wired in the next task of this part"
+    )
+)]
 fn is_invisible(c: char) -> bool {
     let code = u32::from(c);
     INVISIBLE.iter().any(|(a, b)| (*a..=*b).contains(&code))
@@ -40,6 +61,13 @@ fn is_invisible(c: char) -> bool {
 
 /// The text with every character that could act on a terminal or hide something shown as `\x..` or `\u{..}`: C0 and C1
 /// controls (also DEL), and the characters of `INVISIBLE`. Line break and tab stay with `Lines::Many`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by ls and verify, wired in the next task of this part"
+    )
+)]
 pub fn sanitize(text: &str, lines: Lines) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {

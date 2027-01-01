@@ -3,34 +3,14 @@ mod bootstrap;
 mod handshake;
 mod login;
 mod pty;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the session by the next task of this part"
-    )
-)]
 mod record;
+mod recording;
 mod runtime_dir;
 mod ssh;
 #[cfg(test)]
 mod testdir;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the recording of the session, wired in the next task of this part"
-    )
-)]
 mod text;
 mod theme;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the recording of the session, wired in the next task of this part"
-    )
-)]
 mod timeline;
 
 use std::ffi::{CString, OsStr, OsString};
@@ -40,10 +20,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use args::{Outcome, Plan, Request};
+use args::{Plan, Request};
 use handshake::{Handshake, Hook, Next, Passthrough};
 use login::LoginError;
 use pty::Ending;
+use recording::{Closed, Record, Tap};
 use runtime_dir::RuntimeDir;
 
 /// The exit status of a failure of the tool itself, the one `ssh` uses for its own errors.
@@ -68,13 +49,21 @@ fn main() -> ExitCode {
             eprintln!("{text}");
             ExitCode::from(REFUSED)
         }
-        Plan::PassThrough => pass_through(&args),
-        Plan::Session(request) => session(&args, &request),
+        Plan::PassThrough => {
+            let note = args::plain_only(&args, tty, term.as_deref()).then_some("--plain");
+            pass_through(&args, note, tty[2])
+        }
+        Plan::Session(request) => session(&args, &request, tty[2]),
     }
 }
 
 /// Become `ssh`, with the arguments the user gave (the own `--plain` taken out). Does not return when that works.
-fn pass_through(args: &[OsString]) -> ExitCode {
+/// `not_recorded` is why a session of our own was not made, when one would have been: the user is told, if stderr is a
+/// terminal (nothing is said into a pipe).
+fn pass_through(args: &[OsString], not_recorded: Option<&str>, stderr_tty: bool) -> ExitCode {
+    if let (Some(why), true) = (not_recorded, stderr_tty) {
+        eprintln!("shld: not recorded ({why})");
+    }
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
         Err(message) => return fail(&message),
@@ -95,20 +84,23 @@ fn pass_through(args: &[OsString]) -> ExitCode {
 
 /// An interactive session: `ssh -t` in a PTY of its own, unless the configuration of `ssh` says that the user asked for
 /// something else.
-fn session(args: &[OsString], request: &Request) -> ExitCode {
+fn session(args: &[OsString], request: &Request, stderr_tty: bool) -> ExitCode {
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
         Err(message) => return fail(&message),
     };
-    let outcome = ssh::configuration(&ssh, &request.ssh_args, &request.host)
-        .map_or(Outcome::PassThrough, |output| args::read_config(&output));
-    match outcome {
+    let output = ssh::configuration(&ssh, &request.ssh_args, &request.host);
+    let verdict = match &output {
+        Some(output) => args::config_verdict(output),
+        None => Err(args::CONFIG_FAILED),
+    };
+    match verdict {
         // Own options that promise something on the host cannot be kept by `ssh` run as it is.
-        Outcome::PassThrough => match args::refusal(&request.modes) {
+        Err(why) => match args::refusal(&request.modes) {
             Some(message) => refused(&message),
-            None => pass_through(args),
+            None => pass_through(args, Some(why), stderr_tty),
         },
-        Outcome::Session { escape } => run_session(&ssh, request, escape),
+        Ok(escape) => run_session(&ssh, request, escape, output.as_deref()),
     }
 }
 
@@ -118,12 +110,39 @@ fn refused(message: &str) -> ExitCode {
 }
 
 /// Log in on the user's terminal, then run the session over that connection, and leave nothing behind.
-fn run_session(ssh: &Path, request: &Request, escape: Option<u8>) -> ExitCode {
-    match shared_session(ssh, request, escape) {
+fn run_session(
+    ssh: &Path,
+    request: &Request,
+    escape: Option<u8>,
+    config: Option<&[u8]>,
+) -> ExitCode {
+    // The record is sealed inside `shared_session`: a signal that ended the session ends the tool only after that.
+    match shared_session(ssh, request, escape, config) {
         Ok(Finished::Ending(ending)) => pty::end_like(ending),
         Ok(Finished::Refused(message)) => refused(&message),
         Err(message) => fail(&message),
     }
+}
+
+/// The record of the session, made before anything else (and so before the login); `None` with `--no-record`.
+fn record_of(request: &Request) -> Result<Option<Record>, String> {
+    if request.record {
+        Record::open(request).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The line before the session: what is shown, and whether it is kept.
+fn status_line(request: &Request) -> String {
+    let host = request.host.to_string_lossy();
+    let host = host.rsplit('@').next().unwrap_or("");
+    let state = if request.record {
+        "recording"
+    } else {
+        "not recorded (--no-record)"
+    };
+    format!("shld  {host}  case {}  {state}", request.case)
 }
 
 /// How the session part of the run ended.
@@ -133,21 +152,99 @@ enum Finished {
     Refused(String),
 }
 
-fn shared_session(ssh: &Path, request: &Request, escape: Option<u8>) -> Result<Finished, String> {
+/// How far a run came, for the end of the record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// Nothing worth a session: the record was made, the login did not start.
+    Nothing,
+    /// The login ended without a shared connection.
+    LoginFailed,
+    /// The shared connection was there.
+    Connected,
+}
+
+fn shared_session(
+    ssh: &Path,
+    request: &Request,
+    escape: Option<u8>,
+    config: Option<&[u8]>,
+) -> Result<Finished, String> {
     let own = |e: std::io::Error| format!("shld: {e}");
     // The memory of the tool and of every program it starts for the session holds text of it: no core file, whatever a
     // signal does by default. The children inherit the limit; the hard limit stays. First of all.
     let _ = pty::sys::forbid_core_file();
     // First, so that no signal ends the tool while there is something to remove. Dropped after the directory.
     let _signals = pty::Signals::install().map_err(own)?;
+    // The record before the login (no record, no login). It is sealed on every way out from here on, a signal that
+    // ended the session included: the signal ends the tool after this function.
+    let mut record = match record_of(request) {
+        Ok(record) => record,
+        Err(message) => return Ok(Finished::Refused(message)),
+    };
+    let mut reached = Reached::Nothing;
+    let result = run_recorded(ssh, request, escape, config, &mut record, &mut reached);
+    let closed = record.map(|record| {
+        let status = match &result {
+            Ok(Finished::Ending(Ending::Exit(code))) => Some(*code),
+            _ => None,
+        };
+        let reason = if reached == Reached::LoginFailed {
+            Some(record::event::LOGIN_FAILED)
+        } else {
+            refusal_reason(&result)
+        };
+        record.seal(status, reason)
+    });
+    // Task 5 makes the receipt from `closed`; until then the user hears only that the record is not whole.
+    if let Some(problem) = closed.as_ref().and_then(Closed::problem) {
+        eprintln!("shld: {problem}");
+    }
+    result
+}
+
+/// Why no session ran, for the end of the record; `None` when one did or the login failed (that has its own reason).
+fn refusal_reason(result: &Result<Finished, String>) -> Option<&'static str> {
+    match result {
+        Ok(Finished::Refused(_)) => Some("no session was opened"),
+        Err(_) => Some("the tool failed"),
+        Ok(Finished::Ending(_)) => None,
+    }
+}
+
+/// Everything from the directory of the runtime to the end of the session.
+fn run_recorded(
+    ssh: &Path,
+    request: &Request,
+    escape: Option<u8>,
+    config: Option<&[u8]>,
+    record: &mut Option<Record>,
+    reached: &mut Reached,
+) -> Result<Finished, String> {
+    let own = |e: std::io::Error| format!("shld: {e}");
     let dir = RuntimeDir::create()
         .map_err(|e| format!("shld: cannot create a directory in /tmp: {e}"))?;
     if let Some(sig) = pty::killed() {
         return Ok(Finished::Ending(Ending::Signal(sig)));
     }
+    let depth = theme::depth(
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
+    let bootstrap = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth).map_err(own)?;
+    if let Some(record) = record.as_mut() {
+        record.start(
+            request,
+            &recording::config_user(config),
+            Some(&bootstrap.payload),
+        );
+    }
+    *reached = Reached::LoginFailed;
     let result = match login::open(ssh, request, &dir) {
         // Asked to end during the login: `run` starts nothing then, and returns that signal.
-        Ok(Ending::Exit(0)) => session_over(ssh, request, &dir, escape).map_err(own),
+        Ok(Ending::Exit(0)) => {
+            *reached = Reached::Connected;
+            session_over(ssh, request, &dir, escape, &bootstrap, record).map_err(own)
+        }
         Ok(ending) => Ok(Finished::Ending(ending)),
         Err(LoginError::Run(e)) => Err(format!("shld: cannot run ssh: {e}")),
         Err(LoginError::Gone) => {
@@ -179,22 +276,27 @@ fn session_over(
     request: &Request,
     dir: &RuntimeDir,
     escape: Option<u8>,
+    bootstrap: &bootstrap::Bootstrap,
+    record: &mut Option<Record>,
 ) -> std::io::Result<Finished> {
-    let depth = theme::depth(
-        std::env::var_os("COLORTERM").as_deref(),
-        std::env::var_os("NO_COLOR").as_deref(),
-    );
-    let bootstrap = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth)?;
-    let mut handshake = Handshake::new(&bootstrap, request.modes.promise(), Instant::now())
-        .with_tmux(request.modes.tmux.is_some());
-    let first = session_run(
+    let mut handshake = Handshake::new(bootstrap, request.modes.promise(), Instant::now())
+        .with_tmux(request.modes.tmux.is_some())
+        .with_events(record.is_some());
+    eprintln!("{}", status_line(request));
+    let first = hooked(
         ssh,
         request,
         dir,
         escape,
         Some(&bootstrap.command),
         &mut handshake,
-    )?;
+        record,
+    );
+    // The output of the first session is over, whatever its result: what the timeline holds open ends here.
+    if let Some(record) = record.as_mut() {
+        record.finish(&mut handshake);
+    }
+    let first = first?;
     // Asked to end: the signal decides, whatever the handshake wanted.
     if pty::killed().is_some() {
         return Ok(Finished::Ending(first));
@@ -204,19 +306,47 @@ fn session_over(
         Next::Refused(message) => Ok(Finished::Refused(message)),
         Next::PlainSession(line) => {
             eprintln!("{line}");
-            let second = session_run(ssh, request, dir, escape, None, &mut Passthrough)?;
+            if let Some(record) = record.as_mut() {
+                record.warn(&format!("the session went on as a plain session: {line}"));
+            }
+            let second = hooked(ssh, request, dir, escape, None, &mut Passthrough, record)?;
             Ok(Finished::Ending(second))
         }
     }
 }
 
+/// One session whose output goes to the record (if there is one) before the reader of the marks sees it.
+fn hooked<H: recording::Marked>(
+    ssh: &Path,
+    request: &Request,
+    dir: &RuntimeDir,
+    escape: Option<u8>,
+    command: Option<&OsString>,
+    hook: &mut H,
+    record: &mut Option<Record>,
+) -> std::io::Result<Ending> {
+    match record {
+        Some(record) => {
+            let fds = record.fds();
+            let mut tap = Tap {
+                recorder: &mut record.recorder,
+                inner: hook,
+            };
+            session_run(ssh, request, dir, escape, command, &fds, &mut tap)
+        }
+        None => session_run(ssh, request, dir, escape, command, &[], hook),
+    }
+}
+
 /// One session over the shared connection: with `command` it is the start command, without it the shell of the user.
+/// `record` are the files of the record, which the monitor must not keep.
 fn session_run(
     ssh: &Path,
     request: &Request,
     dir: &RuntimeDir,
     escape: Option<u8>,
     command: Option<&OsString>,
+    record: &[pty::sys::Fd],
     hook: &mut dyn Hook,
 ) -> std::io::Result<Ending> {
     let mut words: Vec<&OsStr> = vec![ssh.as_os_str(), OsStr::new("-S"), dir.socket().as_os_str()];
@@ -242,6 +372,7 @@ fn session_run(
         term,
         escape,
         Some(&on_death),
+        record,
         hook,
     )
 }

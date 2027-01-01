@@ -621,14 +621,14 @@ def test_null_control_the_scan_finds_a_file_that_does_hold_the_text(tmp_path):
 def test_messages_are_english_start_with_shld_and_go_to_stderr(tmp_path):
     env = {"PATH": _path_with_stub(tmp_path), "STUB_DIR": str(tmp_path)}  # the stand-in writes its calls there
     refused = subprocess.run(  # noqa: S603
-        [shld(), "--case", "x", "lab"],
+        [shld(), "--facts", "lab"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         env=env,
         timeout=20,
         check=False,
     )
-    assert (refused.returncode, refused.stdout, refused.stderr) == (2, b"", b"shld: --case is not available yet\n")
+    assert (refused.returncode, refused.stdout, refused.stderr) == (2, b"", b"shld: --facts is not available yet\n")
     # without a terminal the tool becomes ssh: the status is that of ssh and the tool adds no message of its own
     silent = subprocess.run(  # noqa: S603
         [shld(), "-F", str(tmp_path / "config"), "lab"],
