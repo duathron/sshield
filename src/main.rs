@@ -15,7 +15,23 @@ mod runtime_dir;
 mod ssh;
 #[cfg(test)]
 mod testdir;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the recording of the session, wired in the next task of this part"
+    )
+)]
+mod text;
 mod theme;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the recording of the session, wired in the next task of this part"
+    )
+)]
+mod timeline;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::IsTerminal;

@@ -1,0 +1,1146 @@
+//! The timeline: the marks of the shell, with their place in `stream.raw` and their time, become the events of the
+//! record (`cmd`, `conn`, `warn`).
+//!
+//! Every mark carries `M` (checked by the reader in `handshake`) and the command number `\#` of its shell. The timeline
+//! takes a number only if it is the expected one: the current one (a prompt drawn again) or the next (the command ran).
+//! A mark with another number is text that the host printed again (a copy of an earlier session, a `script` file) and
+//! changes nothing; it is counted in a `warn`. A shell that `shsu` starts is a level of its own with its own count.
+//!
+//! What a typed key is never reaches this module: `enter` gets the place and the time of an Enter, nothing else.
+
+use std::net::IpAddr;
+use std::time::SystemTime;
+
+use crate::record::event::{Cmd, Conn, Coverage, Event, Stamp, StartSource, TextSource, Warn};
+use crate::text;
+
+/// The levels at most: the shell of the login and three shells of `shsu`.
+pub const MAX_LEVELS: usize = 4;
+/// The longest text of a command that is written, in bytes.
+pub const MAX_TEXT: usize = 64 * 1024;
+/// How many warnings of the timeline are written; one more says that the rest is not.
+const MAX_WARNS: u32 = 20;
+/// What stands in the place of the text of a command that starts with a space.
+pub const HIDDEN: &str = "[hidden: leading space]";
+
+/// One mark: the command number of its shell and what it says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub seq: u64,
+    pub kind: Kind,
+}
+
+/// What a mark says. `hist` is the history number (`\!` in a prompt, the number that `history 1` prints in `Start` and
+/// `Text`); `None` when the shell did not know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `A`: the prompt.
+    Prompt { hist: Option<u64> },
+    /// `P`: a line of a command that goes on.
+    More,
+    /// `B`: the end of the prompt, the user types.
+    Input,
+    /// `C`: the command starts (bash 4.4 and later); the text as the history has it.
+    Start { hist: Option<u64>, text: Vec<u8> },
+    /// `T`: the text of the command that the next `D` closes (bash before 4.4).
+    Text { hist: Option<u64>, text: Vec<u8> },
+    /// `D`: the command is done; the status and the directory the shell is in now.
+    Done { status: Option<u8>, dir: Vec<u8> },
+}
+
+/// Where a command of a level begins.
+struct Started {
+    off: u64,
+    time: SystemTime,
+    text: Option<(Option<u64>, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// After `D` or `A`: the prompt is drawn.
+    Prompt,
+    /// After `B`: the user types.
+    Editing,
+    /// After `C`: the command runs.
+    Running,
+}
+
+/// The state of one shell.
+struct Level {
+    /// The number of the current prompt; `None` until the first mark.
+    cur: Option<u64>,
+    /// `\!` of the last `A`.
+    prompt_hist: Option<u64>,
+    phase: Phase,
+    /// A `P` came since the last `D`, `A` or `C`: the command goes on over more lines.
+    more: bool,
+    /// The first Enter after the last `B` of a prompt.
+    first_enter: Option<(u64, SystemTime)>,
+    /// From `C`.
+    started: Option<Started>,
+    /// From `T`.
+    text: Option<(Option<u64>, Vec<u8>)>,
+    /// The directory the shell was in when the command began (from the last `D`).
+    dir: Option<String>,
+}
+
+impl Level {
+    fn new() -> Level {
+        Level {
+            cur: None,
+            prompt_hist: None,
+            phase: Phase::Prompt,
+            more: false,
+            first_enter: None,
+            started: None,
+            text: None,
+            dir: None,
+        }
+    }
+
+    /// Does the mark have a number that this level takes?
+    fn fits(&self, mark: &Mark) -> bool {
+        let Some(cur) = self.cur else {
+            return !matches!(mark.kind, Kind::Text { .. });
+        };
+        let next = cur.checked_add(1) == Some(mark.seq);
+        match mark.kind {
+            Kind::Done { .. } | Kind::Prompt { .. } | Kind::Text { .. } => mark.seq == cur || next,
+            Kind::More | Kind::Input | Kind::Start { .. } => mark.seq == cur,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.started.is_some() || self.first_enter.is_some()
+    }
+}
+
+/// A command that is about to become an event.
+struct Pending {
+    off: u64,
+    time: SystemTime,
+    source: StartSource,
+    text: Option<(Option<u64>, Vec<u8>)>,
+}
+
+pub struct Timeline {
+    levels: Vec<Level>,
+    /// Commands written so far, over all levels: the `nr` of the next one is this plus one.
+    emitted: u64,
+    /// An `A` was taken at least once.
+    prompt_seen: bool,
+    /// The reason that the shell gave for having no marks.
+    no_marks: Option<String>,
+    /// The time of the last mark that was taken.
+    last_mark: Option<SystemTime>,
+    /// Enters since the last mark that was taken (the Enter that starts a command is not counted).
+    enters: u64,
+    conn_seen: bool,
+    warns: u32,
+    redactions: u64,
+}
+
+impl Default for Timeline {
+    fn default() -> Timeline {
+        Timeline::new()
+    }
+}
+
+/// The `CONN` of the host: `SSH_CONNECTION` is four words, two addresses and two ports.
+fn parse_conn(text: &[u8]) -> Option<Conn> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut words = text.split(' ');
+    let client_ip: IpAddr = words.next()?.parse().ok()?;
+    let client_port: u16 = words.next()?.parse().ok()?;
+    let server_ip: IpAddr = words.next()?.parse().ok()?;
+    let server_port: u16 = words.next()?.parse().ok()?;
+    if words.next().is_some() {
+        return None;
+    }
+    Some(Conn {
+        client_ip: client_ip.to_string(),
+        client_port,
+        server_ip: server_ip.to_string(),
+        server_port,
+    })
+}
+
+impl Timeline {
+    pub fn new() -> Timeline {
+        Timeline {
+            levels: vec![Level::new()],
+            emitted: 0,
+            prompt_seen: false,
+            no_marks: None,
+            last_mark: None,
+            enters: 0,
+            conn_seen: false,
+            warns: 0,
+            redactions: 0,
+        }
+    }
+
+    /// The commands that were written.
+    pub fn commands(&self) -> u64 {
+        self.emitted
+    }
+
+    /// The places where `redact` replaced something in the text of a command.
+    pub fn redactions(&self) -> u64 {
+        self.redactions
+    }
+
+    /// A warning as an event; after the limit one last line says that the rest is not written.
+    pub fn warn(&mut self, text: &str) -> Vec<Event> {
+        self.warns = self.warns.saturating_add(1);
+        match self.warns.cmp(&MAX_WARNS) {
+            std::cmp::Ordering::Less => vec![Event::Warn(Warn {
+                text: text.to_string(),
+            })],
+            std::cmp::Ordering::Equal => vec![
+                Event::Warn(Warn {
+                    text: text.to_string(),
+                }),
+                Event::Warn(Warn {
+                    text: "more warnings of the timeline are not written".to_string(),
+                }),
+            ],
+            std::cmp::Ordering::Greater => Vec::new(),
+        }
+    }
+
+    /// The shell says it cannot set marks (`NOMARKS`): the reason is a short code.
+    pub fn no_marks(&mut self, reason: &str) {
+        if self.no_marks.is_none() {
+            self.no_marks = Some(reason.to_string());
+        }
+    }
+
+    /// `OSC 7711;M;CONN;<SSH_CONNECTION>`: the connection as the host sees it, once.
+    pub fn conn(&mut self, text: &[u8]) -> Vec<Event> {
+        if self.conn_seen {
+            return self.warn("a second connection mark was ignored");
+        }
+        match parse_conn(text) {
+            Some(conn) => {
+                self.conn_seen = true;
+                vec![Event::Conn(conn)]
+            }
+            None => {
+                self.warn("a connection mark with an address or port that does not fit was ignored")
+            }
+        }
+    }
+
+    /// An Enter of the user: the place in `stream.raw` and the time. Nothing else of the key.
+    pub fn enter(&mut self, off: u64, now: SystemTime) {
+        if let Some(level) = self.levels.last_mut()
+            && level.phase == Phase::Editing
+            && level.first_enter.is_none()
+        {
+            level.first_enter = Some((off, now));
+        } else {
+            self.enters = self.enters.saturating_add(1);
+        }
+    }
+
+    /// `shsu` starts a shell: a level of its own. Not more than `MAX_LEVELS`.
+    pub fn open_level(&mut self) -> Vec<Event> {
+        if self.levels.len() >= MAX_LEVELS {
+            return self.warn("a request for one more shell was ignored: too many levels");
+        }
+        self.levels.push(Level::new());
+        Vec::new()
+    }
+
+    /// The shell of the innermost level is gone (`END`): its open command ends without a status.
+    pub fn close_level(&mut self, off: u64, now: SystemTime) -> Vec<Event> {
+        if self.levels.len() <= 1 {
+            return Vec::new();
+        }
+        self.close_top(off, now)
+    }
+
+    fn close_top(&mut self, off: u64, now: SystemTime) -> Vec<Event> {
+        let level = self.levels.len().saturating_sub(1);
+        let mut events = Vec::new();
+        let cwd = self.levels.get(level).and_then(|l| l.dir.clone());
+        if let Some(pending) = self.levels.get_mut(level).and_then(take_pending) {
+            events = self.command(level, pending, None, None, off, cwd);
+        }
+        if level > 0 {
+            self.levels.pop();
+        }
+        let _ = now;
+        events
+    }
+
+    /// The level that takes the mark: the innermost that it fits; a shell that has not said anything yet yields to an
+    /// outer shell whose next prompt this is.
+    fn route(&self, mark: &Mark) -> Option<usize> {
+        let top = self.levels.len().checked_sub(1)?;
+        if top > 0
+            && self.levels.get(top).is_some_and(|l| l.cur.is_none())
+            && matches!(mark.kind, Kind::Done { .. } | Kind::Prompt { .. })
+        {
+            for k in (0..top).rev() {
+                if self
+                    .levels
+                    .get(k)
+                    .and_then(|l| l.cur)
+                    .and_then(|c| c.checked_add(1))
+                    == Some(mark.seq)
+                {
+                    return Some(k);
+                }
+            }
+        }
+        (0..=top)
+            .rev()
+            .find(|k| self.levels.get(*k).is_some_and(|l| l.fits(mark)))
+    }
+
+    /// One mark at `off` (the place of its first byte in `stream.raw`) and the time it arrived.
+    pub fn mark(&mut self, mark: Mark, off: u64, now: SystemTime) -> Vec<Event> {
+        let Some(k) = self.route(&mark) else {
+            return self.warn("a mark with a number that was not expected was ignored");
+        };
+        let mut events = Vec::new();
+        while self.levels.len() > k + 1 {
+            events.extend(self.close_top(off, now));
+        }
+        let silent = self.levels.get(k).is_some_and(|l| {
+            l.cur.is_some_and(|c| c == mark.seq) && matches!(mark.kind, Kind::Text { .. })
+        });
+        if silent {
+            return events;
+        }
+        self.last_mark = Some(now);
+        self.enters = 0;
+        events.extend(self.apply(k, mark, off, now));
+        events
+    }
+
+    fn apply(&mut self, k: usize, mark: Mark, off: u64, now: SystemTime) -> Vec<Event> {
+        let mut events = Vec::new();
+        let Some(level) = self.levels.get_mut(k) else {
+            return events;
+        };
+        let next = level
+            .cur
+            .is_some_and(|c| c.checked_add(1) == Some(mark.seq));
+        if level.cur.is_none() {
+            level.cur = Some(mark.seq);
+        }
+        match mark.kind {
+            Kind::Done { status, dir } => {
+                let pending = if next {
+                    let taken = take_pending(level);
+                    Some(taken.unwrap_or_else(|| Pending {
+                        off,
+                        time: now,
+                        source: StartSource::Enter,
+                        text: level.text.take(),
+                    }))
+                } else {
+                    None
+                };
+                let before = level.dir.clone();
+                level.cur = Some(mark.seq);
+                level.phase = Phase::Prompt;
+                level.more = false;
+                level.first_enter = None;
+                level.started = None;
+                level.text = None;
+                let dir_text = String::from_utf8_lossy(&dir).into_owned();
+                let lossy = std::str::from_utf8(&dir).is_err();
+                level.dir = (!dir.is_empty()).then_some(dir_text);
+                if let Some(pending) = pending {
+                    events.extend(self.command(k, pending, status, Some(now), off, before));
+                }
+                if lossy {
+                    events.extend(self.warn("a directory that is not valid UTF-8 was written with replacement characters"));
+                }
+            }
+            Kind::Prompt { hist } => {
+                if next {
+                    // The `D` of the command was lost: the command ran, its status is not known.
+                    let pending = take_pending(level).unwrap_or(Pending {
+                        off,
+                        time: now,
+                        source: StartSource::Enter,
+                        text: level.text.take(),
+                    });
+                    let before = level.dir.clone();
+                    level.cur = Some(mark.seq);
+                    level.first_enter = None;
+                    level.started = None;
+                    level.text = None;
+                    events.extend(self.command(k, pending, None, None, off, before));
+                }
+                let Some(level) = self.levels.get_mut(k) else {
+                    return events;
+                };
+                level.prompt_hist = hist;
+                level.phase = Phase::Prompt;
+                level.more = false;
+                self.prompt_seen = true;
+            }
+            Kind::More => {
+                level.more = true;
+            }
+            Kind::Input => {
+                if !level.more {
+                    level.first_enter = None;
+                }
+                level.phase = Phase::Editing;
+            }
+            Kind::Start { hist, text } => {
+                if level.started.is_some() {
+                    return self.warn("a second start of the same command was ignored");
+                }
+                level.started = Some(Started {
+                    off,
+                    time: now,
+                    text: Some((hist, text)),
+                });
+                level.phase = Phase::Running;
+                level.first_enter = None;
+                level.more = false;
+            }
+            Kind::Text { hist, text } => {
+                level.text = Some((hist, text));
+            }
+        }
+        events
+    }
+
+    /// The events of one command: the `cmd` and the warnings about its text.
+    fn command(
+        &mut self,
+        level: usize,
+        pending: Pending,
+        status: Option<u8>,
+        end: Option<SystemTime>,
+        off_end: u64,
+        cwd: Option<String>,
+    ) -> Vec<Event> {
+        let prompt_hist = self.levels.get(level).and_then(|l| l.prompt_hist);
+        let mut warnings: Vec<String> = Vec::new();
+        let text = match pending.text {
+            Some((Some(hist), bytes)) if Some(hist) == prompt_hist => {
+                let (text, note) = self.text_of(&bytes);
+                warnings.extend(note);
+                Some(text)
+            }
+            _ => None,
+        };
+        self.emitted += 1;
+        let cmd = Cmd {
+            nr: self.emitted,
+            text_source: if text.is_some() {
+                TextSource::History
+            } else {
+                TextSource::None
+            },
+            text,
+            start: pending.time.into(),
+            end: end.map(Stamp::from),
+            start_source: pending.source,
+            status,
+            cwd,
+            off: pending.off,
+            len: off_end.saturating_sub(pending.off),
+            level: u8::try_from(level).unwrap_or(u8::MAX),
+        };
+        let mut events = vec![Event::Cmd(cmd)];
+        for w in warnings {
+            events.extend(self.warn(&w));
+        }
+        events
+    }
+
+    /// The text of a command as it is written: hidden when it starts with a space, else redacted and cut at 64 KB.
+    fn text_of(&mut self, bytes: &[u8]) -> (String, Option<String>) {
+        if bytes.first() == Some(&b' ') {
+            return (HIDDEN.to_string(), None);
+        }
+        let lossy = std::str::from_utf8(bytes).is_err();
+        let full = String::from_utf8_lossy(bytes);
+        let (mut redacted, hits) = text::redact(&full);
+        self.redactions = self.redactions.saturating_add(hits as u64);
+        let mut note = lossy.then(|| "the text of a command that is not valid UTF-8 was written with replacement characters".to_string());
+        if redacted.len() > MAX_TEXT {
+            let mut cut = MAX_TEXT;
+            while !redacted.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            redacted.truncate(cut);
+            note = Some("the text of a command was cut at 64 KB".to_string());
+        }
+        (redacted, note)
+    }
+
+    /// The end of the session at `off` in `stream.raw`: what is open ends without a status, and the timeline says how far
+    /// it can be trusted.
+    pub fn finish(&mut self, off: u64, now: SystemTime) -> (Vec<Event>, Coverage) {
+        let open = self.levels.iter().any(Level::is_open);
+        let mut events = Vec::new();
+        while !self.levels.is_empty() {
+            let level = self.levels.len() - 1;
+            let cwd = self.levels.get(level).and_then(|l| l.dir.clone());
+            if let Some(pending) = self.levels.get_mut(level).and_then(take_pending) {
+                events.extend(self.command(level, pending, None, None, off, cwd));
+            }
+            self.levels.pop();
+        }
+        self.levels.push(Level::new());
+        let _ = now;
+        let coverage = if !self.prompt_seen {
+            Coverage::None {
+                reason: match self.no_marks.as_deref() {
+                    Some("ps1") => "PS1 is read-only, the shell cannot set marks".to_string(),
+                    Some("ps0") => "PS0 is read-only, the shell cannot set marks".to_string(),
+                    Some(other) => format!("the shell cannot set marks ({other})"),
+                    None => "no marks came from the host".to_string(),
+                },
+            }
+        } else if open && self.enters > 0 {
+            Coverage::Gap {
+                since: self.last_mark.unwrap_or(now).into(),
+                enters: self.enters,
+            }
+        } else {
+            Coverage::Full
+        };
+        (events, coverage)
+    }
+}
+
+/// The command that a level has open: one that `C` started, or one that an Enter started.
+fn take_pending(level: &mut Level) -> Option<Pending> {
+    let text = level.text.take();
+    if let Some(started) = level.started.take() {
+        level.first_enter = None;
+        return Some(Pending {
+            off: started.off,
+            time: started.time,
+            source: StartSource::Mark,
+            text: started.text.or(text),
+        });
+    }
+    let (off, time) = level.first_enter.take()?;
+    Some(Pending {
+        off,
+        time,
+        source: StartSource::Enter,
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn t(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn mark(seq: u64, kind: Kind) -> Mark {
+        Mark { seq, kind }
+    }
+
+    fn a(seq: u64, hist: u64) -> Mark {
+        mark(seq, Kind::Prompt { hist: Some(hist) })
+    }
+
+    fn b(seq: u64) -> Mark {
+        mark(seq, Kind::Input)
+    }
+
+    fn c(seq: u64, hist: u64, text: &str) -> Mark {
+        mark(
+            seq,
+            Kind::Start {
+                hist: Some(hist),
+                text: text.as_bytes().to_vec(),
+            },
+        )
+    }
+
+    fn d(seq: u64, status: u8, dir: &str) -> Mark {
+        mark(
+            seq,
+            Kind::Done {
+                status: Some(status),
+                dir: dir.as_bytes().to_vec(),
+            },
+        )
+    }
+
+    fn cmd_list(events: &[Event]) -> Vec<&Cmd> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Cmd(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn warns(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Warn(_)))
+            .count()
+    }
+
+    /// A shell of bash 4.4 or later at work: the marks of a prompt (`D`, `A`, `B`) and a command (`C`).
+    struct Shell {
+        tl: Timeline,
+        events: Vec<Event>,
+        off: u64,
+        clock: u64,
+    }
+
+    impl Shell {
+        fn new() -> Shell {
+            let mut s = Shell {
+                tl: Timeline::new(),
+                events: Vec::new(),
+                off: 0,
+                clock: 100,
+            };
+            s.send(d(1, 0, "/home/u"));
+            s.send(a(1, 1));
+            s.send(b(1));
+            s
+        }
+
+        fn send(&mut self, m: Mark) {
+            self.off += 10;
+            self.clock += 1;
+            let events = self.tl.mark(m, self.off, t(self.clock));
+            self.events.extend(events);
+        }
+
+        /// The user types a command and Enter; `C` comes; the command runs and `D` with the next prompt.
+        fn run(&mut self, seq: u64, hist: u64, text: &str, status: u8, dir: &str) {
+            self.tl.enter(self.off, t(self.clock + 1));
+            self.send(c(seq, hist, text));
+            self.send(d(seq + 1, status, dir));
+            self.send(a(seq + 1, hist + 1));
+            self.send(b(seq + 1));
+        }
+    }
+
+    #[test]
+    fn a_valid_mark_is_taken_and_gives_a_command() {
+        let mut s = Shell::new();
+        s.run(1, 1, "echo hi", 0, "/home/u");
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].nr, 1);
+        assert_eq!(cmds[0].text.as_deref(), Some("echo hi"));
+        assert_eq!(cmds[0].text_source, TextSource::History);
+        assert_eq!(cmds[0].status, Some(0));
+        assert_eq!(cmds[0].start_source, StartSource::Mark);
+        assert_eq!(cmds[0].cwd.as_deref(), Some("/home/u"));
+        assert_eq!(cmds[0].level, 0);
+        assert_eq!(warns(&all), 0);
+        assert!(cmds[0].len > 0 && cmds[0].off > 0);
+    }
+
+    #[test]
+    fn the_number_rule_c_then_d_with_the_next_number_closes_the_command() {
+        // Null control of the three rows below: the valid sequence 1, (C 1), D 2 gives exactly one command.
+        let mut s = Shell::new();
+        s.run(1, 1, "true", 0, "/");
+        assert_eq!(cmd_list(&s.events).len(), 1);
+        // D with the same number as the prompt gives no command, only a directory.
+        let mut s = Shell::new();
+        s.send(d(1, 0, "/tmp"));
+        assert_eq!(cmd_list(&s.events).len(), 0);
+        s.run(1, 1, "pwd", 0, "/tmp");
+        assert_eq!(cmd_list(&s.events)[0].cwd.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn a_mark_with_an_old_or_a_far_number_changes_nothing_and_warns() {
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        s.run(2, 2, "two", 0, "/");
+        let before = cmd_list(&s.events).len();
+        assert_eq!(before, 2);
+        // A copy of an earlier part of the session: C 1, D 2 (old numbers).
+        s.tl.enter(s.off, t(500));
+        let mut added = Vec::new();
+        added.extend(s.tl.mark(c(1, 1, "echo forged"), 900, t(501)));
+        added.extend(s.tl.mark(d(2, 0, "/x"), 910, t(502)));
+        added.extend(s.tl.mark(c(9, 9, "far"), 920, t(503)));
+        added.extend(s.tl.mark(d(9, 0, "/y"), 930, t(504)));
+        assert_eq!(cmd_list(&added).len(), 0);
+        assert_eq!(warns(&added), 4);
+        // The real next command is still the next one, with its own text and directory.
+        s.run(3, 3, "three", 0, "/");
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[2].text.as_deref(), Some("three"));
+        assert_eq!(cmds[2].cwd.as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn the_warnings_of_a_flood_of_wrong_marks_are_capped() {
+        let mut s = Shell::new();
+        let mut warnings = 0;
+        for i in 0..1000 {
+            warnings += warns(&s.tl.mark(d(50 + i, 0, "/"), 1, t(1)));
+        }
+        assert_eq!(warnings, MAX_WARNS as usize + 1);
+    }
+
+    #[test]
+    fn text_of_the_history_belongs_to_the_command_only_if_the_numbers_agree() {
+        // Null control: same number, text is written.
+        let mut s = Shell::new();
+        s.run(1, 1, "echo a", 0, "/");
+        assert_eq!(cmd_list(&s.events)[0].text.as_deref(), Some("echo a"));
+        // A command that the history did not keep (ignoredups): `history 1` still says 1, the prompt said 2.
+        let mut s = Shell::new();
+        s.run(1, 1, "echo a", 0, "/");
+        s.tl.enter(s.off, t(300));
+        s.send(c(2, 1, "echo a"));
+        s.send(d(3, 0, "/"));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[1].text, None);
+        assert_eq!(cmds[1].text_source, TextSource::None);
+        // No number at all: the text is not known.
+        let mut s = Shell::new();
+        s.tl.enter(0, t(300));
+        s.send(mark(
+            1,
+            Kind::Start {
+                hist: None,
+                text: b"x".to_vec(),
+            },
+        ));
+        s.send(d(2, 0, "/"));
+        assert_eq!(cmd_list(&s.events)[0].text, None);
+    }
+
+    #[test]
+    fn text_before_d_belongs_to_the_command_d_closes_bash_before_4_4() {
+        let mut s = Shell::new();
+        // The user types and presses Enter; nothing comes until the next prompt: T (new number), D, A, B.
+        s.tl.enter(s.off, t(300));
+        s.send(mark(
+            2,
+            Kind::Text {
+                hist: Some(1),
+                text: b"ls -l".to_vec(),
+            },
+        ));
+        s.send(d(2, 0, "/srv"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].text.as_deref(), Some("ls -l"));
+        assert_eq!(cmds[0].start_source, StartSource::Enter);
+        assert_eq!(cmds[0].start, t(300).into());
+        // T with the current number (empty Enter, prompt drawn again) is ignored without a warning.
+        let before = s.tl.commands();
+        let events = s.tl.mark(
+            mark(
+                2,
+                Kind::Text {
+                    hist: Some(1),
+                    text: b"ls -l".to_vec(),
+                },
+            ),
+            999,
+            t(400),
+        );
+        assert!(events.is_empty());
+        assert_eq!(s.tl.commands(), before);
+        // And the next command does not pick that text up.
+        s.tl.enter(s.off, t(410));
+        s.send(mark(
+            3,
+            Kind::Text {
+                hist: Some(2),
+                text: b"id".to_vec(),
+            },
+        ));
+        s.send(d(3, 0, "/srv"));
+        let all = s.events.clone();
+        assert_eq!(cmds_of(&all)[1].text.as_deref(), Some("id"));
+    }
+
+    fn cmds_of(events: &[Event]) -> Vec<&Cmd> {
+        cmd_list(events)
+    }
+
+    #[test]
+    fn an_empty_enter_and_a_prompt_drawn_again_give_no_command() {
+        let mut s = Shell::new();
+        // Empty Enter: first Enter is noted, then D, A, B with the same number.
+        s.tl.enter(s.off, t(200));
+        s.send(d(1, 0, "/home/u"));
+        s.send(a(1, 1));
+        s.send(b(1));
+        // Ctrl-L, Tab listing, a new size: the marks again.
+        for _ in 0..3 {
+            s.send(d(1, 0, "/home/u"));
+            s.send(a(1, 1));
+            s.send(b(1));
+        }
+        assert_eq!(cmd_list(&s.events).len(), 0);
+        assert_eq!(warns(&s.events), 0);
+        // Null control: a real command still gives one.
+        s.run(1, 1, "id", 0, "/home/u");
+        assert_eq!(cmd_list(&s.events).len(), 1);
+    }
+
+    #[test]
+    fn ctrl_c_at_the_prompt_gives_no_command_and_ctrl_c_in_a_command_gives_its_status() {
+        let mut s = Shell::new();
+        s.send(d(1, 130, "/home/u"));
+        s.send(a(1, 1));
+        s.send(b(1));
+        assert_eq!(cmd_list(&s.events).len(), 0);
+        s.run(1, 1, "sleep 100", 130, "/home/u");
+        assert_eq!(cmd_list(&s.events)[0].status, Some(130));
+    }
+
+    #[test]
+    fn a_command_that_the_shell_did_not_announce_is_found_by_the_enter() {
+        // `C` is missing (bash before 4.4, or PS0 was changed): the first Enter after `B` starts the command.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        s.send(d(2, 3, "/"));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].start_source, StartSource::Enter);
+        assert_eq!(cmds[0].start, t(300).into());
+        assert_eq!(cmds[0].status, Some(3));
+        assert_eq!(cmds[0].text, None);
+    }
+
+    #[test]
+    fn a_command_over_more_lines_starts_at_the_first_enter() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(mark(1, Kind::More));
+        s.send(b(1));
+        s.tl.enter(s.off, t(305));
+        s.send(mark(1, Kind::More));
+        s.send(b(1));
+        s.send(d(2, 0, "/"));
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all)[0].start, t(300).into());
+    }
+
+    #[test]
+    fn the_directory_is_where_the_command_began() {
+        let mut s = Shell::new();
+        s.run(1, 1, "cd /etc", 0, "/etc");
+        s.run(2, 2, "ls", 0, "/etc");
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds[0].cwd.as_deref(), Some("/home/u"));
+        assert_eq!(cmds[1].cwd.as_deref(), Some("/etc"));
+    }
+
+    #[test]
+    fn a_directory_that_is_not_utf8_is_written_with_a_warning() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "cd x"));
+        s.send(mark(
+            2,
+            Kind::Done {
+                status: Some(0),
+                dir: b"/home/caf\xe9".to_vec(),
+            },
+        ));
+        assert_eq!(warns(&s.events), 1);
+        s.run(2, 2, "ls", 0, "/home/café");
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all)[1].cwd.as_deref(), Some("/home/caf\u{fffd}"));
+    }
+
+    #[test]
+    fn the_text_is_redacted_hidden_or_cut() {
+        let mut s = Shell::new();
+        s.run(1, 1, "mysql -pSECRET db", 0, "/");
+        s.run(2, 2, " export TOKEN=abc", 0, "/");
+        let long = format!("echo {}", "a".repeat(70_000));
+        s.run(3, 3, &long, 0, "/");
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(
+            cmds[0].text.as_deref(),
+            Some("mysql -p[redacted:mysql-password] db")
+        );
+        assert_eq!(cmds[1].text.as_deref(), Some(HIDDEN));
+        assert_eq!(cmds[2].text.as_deref().map(str::len), Some(MAX_TEXT));
+        assert_eq!(s.tl.redactions(), 1);
+        assert_eq!(warns(&all), 1);
+        // Null control: the same text without the secret stays.
+        let mut s = Shell::new();
+        s.run(1, 1, "mysql -u root db", 0, "/");
+        assert_eq!(
+            cmd_list(&s.events)[0].text.as_deref(),
+            Some("mysql -u root db")
+        );
+    }
+
+    #[test]
+    fn a_text_that_is_not_utf8_is_written_with_a_warning() {
+        let mut s = Shell::new();
+        s.tl.enter(0, t(300));
+        s.send(mark(
+            1,
+            Kind::Start {
+                hist: Some(1),
+                text: b"echo caf\xe9".to_vec(),
+            },
+        ));
+        s.send(d(2, 0, "/"));
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all)[0].text.as_deref(), Some("echo caf\u{fffd}"));
+        assert_eq!(warns(&all), 1);
+    }
+
+    #[test]
+    fn the_end_in_the_middle_of_a_command_leaves_no_status() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "exit"));
+        let start = s.off;
+        let (events, coverage) = s.tl.finish(start + 50, t(400));
+        let cmds = cmd_list(&events);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].status, None);
+        assert_eq!(cmds[0].end, None);
+        assert_eq!(cmds[0].text.as_deref(), Some("exit"));
+        assert_eq!((cmds[0].off, cmds[0].len), (start, 50));
+        assert_eq!(coverage, Coverage::Full);
+    }
+
+    #[test]
+    fn the_coverage_says_none_gap_or_full() {
+        // None: no mark at all, or only `NOMARKS`.
+        let mut tl = Timeline::new();
+        assert!(matches!(tl.finish(0, t(1)).1, Coverage::None { .. }));
+        let mut tl = Timeline::new();
+        tl.no_marks("ps1");
+        match tl.finish(0, t(1)).1 {
+            Coverage::None { reason } => assert!(reason.contains("PS1")),
+            other => panic!("{other:?}"),
+        }
+        // Gap: the marks stop (PS1 was changed), lines are entered after that.
+        let mut s = Shell::new();
+        s.run(1, 1, "PS1='$ '", 0, "/");
+        s.tl.enter(s.off, t(500));
+        s.send(c(2, 2, "echo x"));
+        s.tl.enter(s.off, t(510));
+        s.tl.enter(s.off, t(520));
+        match s.tl.finish(s.off, t(600)).1 {
+            Coverage::Gap { since, enters } => {
+                assert_eq!(enters, 2);
+                assert_eq!(since, t(s.clock).into());
+            }
+            other => panic!("{other:?}"),
+        }
+        // Full: the same session without the lines after the last mark (null control).
+        let mut s = Shell::new();
+        s.run(1, 1, "PS1='$ '", 0, "/");
+        s.tl.enter(s.off, t(500));
+        s.send(c(2, 2, "exit"));
+        assert_eq!(s.tl.finish(s.off, t(600)).1, Coverage::Full);
+        // A normal end at the prompt is full as well.
+        let mut s = Shell::new();
+        s.run(1, 1, "id", 0, "/");
+        assert_eq!(s.tl.finish(s.off, t(600)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_gap_is_found_on_a_shell_without_c_as_well() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(500));
+        s.tl.enter(s.off, t(501));
+        s.tl.enter(s.off, t(502));
+        assert!(matches!(
+            s.tl.finish(s.off, t(600)).1,
+            Coverage::Gap { enters: 2, .. }
+        ));
+    }
+
+    // --- levels
+
+    #[test]
+    fn a_shell_of_shsu_is_a_level_of_its_own() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "shsu"));
+        assert!(s.tl.open_level().is_empty());
+        // The inner shell counts from 1 as well.
+        s.send(d(1, 0, "/root"));
+        s.send(a(1, 1));
+        s.send(b(1));
+        s.tl.enter(s.off, t(310));
+        s.send(c(1, 1, "whoami"));
+        s.send(d(2, 0, "/root"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        let closed = s.tl.close_level(s.off, t(320));
+        assert!(closed.is_empty());
+        // Back in the outer shell: its next prompt closes `shsu`.
+        s.send(d(2, 0, "/home/u"));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            (cmds[0].text.as_deref(), cmds[0].level, cmds[0].nr),
+            (Some("whoami"), 1, 1)
+        );
+        assert_eq!(
+            (cmds[1].text.as_deref(), cmds[1].level, cmds[1].nr),
+            (Some("shsu"), 0, 2)
+        );
+    }
+
+    #[test]
+    fn the_next_prompt_of_the_outer_shell_closes_the_level_without_an_end() {
+        // The numbers of the two shells differ (the outer shell is at 5, the inner one counts from 1): an `END` that is
+        // lost does not matter. With equal numbers the prompt would look like the next one of the inner shell.
+        let mut s = Shell::new();
+        for n in 1..5 {
+            s.run(n, n, "true", 0, "/home/u");
+        }
+        s.events.clear();
+        s.tl.enter(s.off, t(300));
+        s.send(c(5, 5, "shsu"));
+        assert!(s.tl.open_level().is_empty());
+        s.send(d(1, 0, "/root"));
+        s.send(a(1, 1));
+        s.send(b(1));
+        s.tl.enter(s.off, t(310));
+        s.send(c(1, 1, "exit"));
+        s.send(d(6, 0, "/home/u"));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!((cmds[0].level, cmds[0].status), (1, None));
+        assert_eq!((cmds[1].level, cmds[1].status), (0, Some(0)));
+    }
+
+    #[test]
+    fn a_forged_request_opens_no_more_than_four_levels() {
+        let mut tl = Timeline::new();
+        let mut warnings = 0;
+        for _ in 0..5 {
+            warnings += warns(&tl.open_level());
+        }
+        assert_eq!(warnings, 2);
+        // Null control: four levels in all are allowed.
+        let mut tl = Timeline::new();
+        assert_eq!((0..3).map(|_| warns(&tl.open_level())).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn a_forged_end_does_not_close_the_first_level() {
+        let mut s = Shell::new();
+        assert!(s.tl.close_level(5, t(1)).is_empty());
+        s.run(1, 1, "id", 0, "/");
+        assert_eq!(cmd_list(&s.events).len(), 1);
+    }
+
+    #[test]
+    fn a_replay_of_the_whole_session_in_the_same_session_changes_nothing() {
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        s.run(2, 2, "two", 0, "/");
+        s.run(3, 3, "three", 0, "/");
+        let recorded = cmd_list(&s.events).len();
+        assert_eq!(recorded, 3);
+        let (off, clock) = (s.off, s.clock);
+        // The host prints the whole session again (`cat typescript`), marks with a valid M and all.
+        let mut replay = Vec::new();
+        let script = [
+            d(1, 0, "/home/u"),
+            a(1, 1),
+            b(1),
+            c(1, 1, "one"),
+            d(2, 0, "/"),
+            a(2, 2),
+            b(2),
+            c(2, 2, "two"),
+            d(3, 0, "/"),
+            a(3, 3),
+            b(3),
+            c(3, 3, "three"),
+            d(4, 0, "/"),
+        ];
+        for (i, m) in script.into_iter().enumerate() {
+            replay.extend(s.tl.mark(m, off + i as u64, t(clock + 10)));
+        }
+        // Of the 13 marks, those with the current number (4 after the three commands) are the prompt of the end: none.
+        assert_eq!(cmd_list(&replay).len(), 0);
+        assert!(warns(&replay) >= 1);
+        // The session goes on as if nothing happened.
+        s.run(4, 4, "four", 0, "/");
+        assert_eq!(cmd_list(&s.events).len(), 4);
+    }
+
+    #[test]
+    fn a_connection_mark_is_taken_once_and_only_with_addresses_and_ports() {
+        let mut tl = Timeline::new();
+        let ok = tl.conn(b"10.0.0.1 5000 10.0.0.2 22");
+        assert_eq!(
+            ok,
+            vec![Event::Conn(Conn {
+                client_ip: "10.0.0.1".into(),
+                client_port: 5000,
+                server_ip: "10.0.0.2".into(),
+                server_port: 22
+            })]
+        );
+        assert_eq!(warns(&tl.conn(b"10.0.0.1 5000 10.0.0.2 22")), 1);
+        for bad in [
+            &b"10.0.0.1 5000 10.0.0.2"[..],
+            b"10.0.0.1 5000 10.0.0.2 22 x",
+            b"a 5000 10.0.0.2 22",
+            b"10.0.0.1 99999 10.0.0.2 22",
+            b"10.0.0.1 5000 10.0.0.2 22\n",
+            b"\xff",
+        ] {
+            let mut tl = Timeline::new();
+            assert_eq!(warns(&tl.conn(bad)), 1, "{bad:?}");
+        }
+        let mut tl = Timeline::new();
+        assert!(matches!(
+            tl.conn(b"::1 5000 fe80::1 22").as_slice(),
+            [Event::Conn(_)]
+        ));
+    }
+
+    #[test]
+    fn a_tab_of_typing_never_reaches_the_events() {
+        // `enter` takes a place and a time, nothing else: what the user typed has no way in.
+        let mut s = Shell::new();
+        s.run(1, 1, "echo a", 0, "/");
+        let json = serde_json::to_string(&s.events).unwrap_or_default();
+        assert!(!json.contains("typed"));
+    }
+}
