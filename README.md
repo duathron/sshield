@@ -314,8 +314,9 @@ work is over and the customer's rules say so.
     shld verify SESSION        checks the record; SESSION is the ID, a unique beginning of it (4 characters or more), or `last`
 
 `STATE` is `running` (the session is open), `sealed`, `login failed`, `unsealed` (the tool ended without sealing, for
-example after a kill) or `incomplete` (sealed, but bytes were dropped or a write failed). `verify` prints one line and
-ends with status 0 for `sealed, intact`, 1 for `altered: PLACE`, 3 for `unsealed (ended abruptly), chain intact`, 4 for
+example after a kill) or `incomplete` (sealed, but bytes were dropped or a write failed). `verify` prints the verdict on the first
+line, then `session ID` (the record that it checked: `last` and a beginning of a name are written out) and, when it has one,
+`seal HASH`. It ends with status 0 for `sealed, intact`, 1 for `altered: PLACE`, 3 for `unsealed (ended abruptly), chain intact`, 4 for
 `sealed, incomplete: ...` and 2 when it cannot check (a session that is still running, or a name that does not fit).
 
 **What the seal proves and what it does not.** Each line of `events.jsonl` holds the hash of the line before it, and the

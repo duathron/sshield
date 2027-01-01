@@ -381,7 +381,16 @@ pub fn verification(store: &Path, word: &std::ffi::OsStr) -> Outcome {
         Err(message) => return Outcome::refused(message),
     };
     match verify::report(&session.dir) {
-        Ok(report) => verdict_outcome(&report),
+        Ok(report) => {
+            let mut outcome = verdict_outcome(&report);
+            // The word may have been `last` or a beginning: the line says which record was checked. Not for a refusal.
+            if outcome.code != 2 {
+                outcome
+                    .out
+                    .insert(1, format!("session {}", one(&session.id)));
+            }
+            outcome
+        }
         Err(e) => Outcome::refused(format!(
             "shld: cannot read the record of {}: {}",
             one(&session.id),
@@ -1057,10 +1066,25 @@ mod tests {
         let outcome = verification(&store.path(), &name);
         assert_eq!(outcome.code, 0);
         assert_eq!(outcome.out[0], "sealed, intact");
-        assert_eq!(outcome.out.len(), 2, "{outcome:?}");
+        // the name of the session that was checked: the same word gives another session under `last`
+        assert_eq!(
+            outcome.out[1],
+            format!("session {}", name.to_string_lossy())
+        );
+        assert_eq!(outcome.out.len(), 3, "{outcome:?}");
         assert!(
-            outcome.out[1].starts_with("seal ") && hex64(&outcome.out[1][5..]),
+            outcome.out[2].starts_with("seal ") && hex64(&outcome.out[2][5..]),
             "{outcome:?}"
+        );
+        // a beginning of the name and `last` print the whole name
+        let begin = verification(
+            &store.path(),
+            std::ffi::OsStr::new(&name.to_string_lossy()[..8]),
+        );
+        assert_eq!(begin, outcome);
+        assert_eq!(
+            verification(&store.path(), std::ffi::OsStr::new("last")),
+            outcome
         );
         assert!(outcome.err.is_empty());
         // the seal is the hash that the writer returned, and the same for the same record
@@ -1073,7 +1097,11 @@ mod tests {
         let changed = verification(&store.path(), &name);
         assert_eq!(changed.code, 1, "{changed:?}");
         assert!(changed.out[0].starts_with("altered: "), "{changed:?}");
-        assert_eq!(changed.out.len(), 1);
+        assert_eq!(
+            changed.out[1],
+            format!("session {}", name.to_string_lossy())
+        );
+        assert_eq!(changed.out.len(), 2, "{changed:?}");
     }
 
     #[test]
