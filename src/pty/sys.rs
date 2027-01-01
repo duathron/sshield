@@ -573,6 +573,24 @@ pub fn unlink_at(dir: Fd, name: &CStr) -> io::Result<()> {
     check(unsafe { libc::unlinkat(dir, name.as_ptr(), 0) }).map(|_| ())
 }
 
+/// Set the file creation mask of the whole process. For a test in a child process only.
+#[cfg(test)]
+pub fn umask(mask: u32) {
+    // SAFETY: no precondition; cannot fail.
+    unsafe { libc::umask(libc::mode_t::try_from(mask).unwrap_or(0o077)) };
+}
+
+/// The bytes that a user without privileges can still write on the file system of the open file `fd`.
+pub fn free_bytes(fd: Fd) -> io::Result<u64> {
+    // SAFETY: an all-zero `statvfs` is a valid value of the type (plain integers).
+    let mut stat: libc::statvfs = unsafe { zeroed() };
+    // SAFETY: `stat` is a live, writable `statvfs`.
+    check(unsafe { libc::fstatvfs(fd, &mut stat) })?;
+    // The field types differ between the systems (32 or 64 bits), so the conversions are written as `as`.
+    #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
 // --- signals
 
 pub const SIGHUP: c_int = libc::SIGHUP;
