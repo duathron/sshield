@@ -187,7 +187,8 @@ def slow_host(base: Path, type_at: float | None) -> Slow:
     )
     with real_run(base, force) as lb, Session(base, "", argv=argv_for("shld", lb)) as s:
         began = time.monotonic()  # the tool started a moment before this: its hold of 5 s runs from its start
-        assert wait_for(lambda: runs(command_runs) == 1, 20), "the host did not begin its delay"
+        # the terminal is read while waiting (the tool sets it after its line is written: a reader is needed on macOS)
+        assert wait_for(lambda: (s.pump(0.02), runs(command_runs) == 1)[1], 20), "the host did not begin its delay"
         t0 = time.monotonic()
         no_answer = None
         screen_at_plain, plain = "", False
@@ -495,7 +496,7 @@ def typed_ahead(tmp_path: Path, count: int, *, client: str = "shld", force: str 
         Session(tmp_path, "", argv=argv_for(client, lb)) as s,
     ):
         # Keys typed before the tool has taken the terminal (cooked, 1 KB) are lost to any program: wait for it.
-        assert wait_for(lambda: is_raw(s.mode()), 10), "the terminal was not taken"
+        assert wait_for(lambda: (s.pump(0.02), is_raw(s.mode()))[1], 10), "the terminal was not taken"
         type_pumping(s, typed_lines(count) + b"echo DONE-$((6*7))\r")
         s.expect(b"DONE-42", wait)
         time.sleep(0.3)

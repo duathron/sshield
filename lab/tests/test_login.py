@@ -295,7 +295,10 @@ def test_a_signal_cuts_the_wait_for_check_short_but_not_the_wait_for_exit(tmp_pa
 
 def test_a_hanging_exit_is_given_up_after_two_seconds(tmp_path):
     with Session(tmp_path, "exit", 0, env_extra={"STUB_SOCKET": "1", "STUB_EXIT_HANG": "40"}) as s:
-        assert wait_for(lambda: (tmp_path / "exit-called").exists(), 15), "the connection was not ended"
+        # the terminal is read while waiting (the tool sets it after its line is written: a reader is needed on macOS)
+        assert wait_for(lambda: (s.pump(0.02), (tmp_path / "exit-called").exists())[1], 15), (
+            "the connection was not ended"
+        )
         called = mtime_of(tmp_path / "exit-called")
         assert s.end(15) == ("exited", 0)
         waited = time.time() - called
