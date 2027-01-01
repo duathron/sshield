@@ -30,7 +30,7 @@ import pytest
 from helpers import alive, below, process_table, wait_for
 from real_lab import argv_for
 from test_handshake import run as stub_run
-from test_handshake_lab import WAIT_REAL, container_only, expect_prompt, real_run
+from test_handshake_lab import IN_CONTAINER, WAIT_REAL, container_only, expect_prompt, real_run
 from test_session import Session, shld
 
 LOGIN_FAILED = "login failed"
@@ -493,15 +493,36 @@ def test_null_control_the_scan_finds_a_copy_of_the_input_in_every_encoding(tmp_p
     assert find_secret(secret, [clean]) == []
 
 
+SUDO_USER_NAME = "worker"
+
+
+@pytest.fixture
+def sudo_account():
+    """The account `worker` and its sudoers file: made by the test, gone at its end, after a failure too. Only in the
+    container: anywhere else the fixture refuses to touch the accounts."""
+    assert IN_CONTAINER, "this changes the accounts of the machine: container only"
+    sudoers = Path("/etc/sudoers.d") / SUDO_USER_NAME
+
+    def remove():
+        sudoers.unlink(missing_ok=True)
+        subprocess.run(["userdel", "-r", "-f", SUDO_USER_NAME], capture_output=True, timeout=30, check=False)  # noqa: S603, S607
+
+    remove()  # what an earlier run that was killed may have left
+    try:
+        yield sudoers
+    finally:
+        remove()
+
+
 @container_only
-def test_a_password_for_sudo_and_a_passphrase_are_in_no_file_of_ours(tmp_path):
+def test_a_password_for_sudo_and_a_passphrase_are_in_no_file_of_ours(tmp_path, sudo_account):
     password = b'S3"c\\ret\x01\x02-xyzzy'
     with real_run(tmp_path, None) as lb:
-        subprocess.run(["useradd", "-m", "-s", "/bin/bash", "worker"], check=True, timeout=30)  # noqa: S603, S607
+        subprocess.run(["useradd", "-m", "-s", "/bin/bash", SUDO_USER_NAME], check=True, timeout=30)  # noqa: S603, S607
         subprocess.run(["chpasswd"], input=b"worker:" + password + b"\n", check=True, timeout=30)  # noqa: S603, S607
-        Path("/etc/sudoers.d").mkdir(exist_ok=True)
-        Path("/etc/sudoers.d/worker").write_text("worker ALL=(ALL) ALL\n")
-        Path("/etc/sudoers.d/worker").chmod(0o440)
+        sudo_account.parent.mkdir(exist_ok=True)
+        sudo_account.write_text("worker ALL=(ALL) ALL\n")
+        sudo_account.chmod(0o440)
         # the passphrase of the key is typed at the login: the terminal, not the tool
         argv = [shld(), "-F", str(lb.config_locked), lb.host]
         with Session(tmp_path, "", argv=argv) as s:
