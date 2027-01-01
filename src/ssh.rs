@@ -605,6 +605,28 @@ echo "OpenSSH_$g" >&2"#,
     }
 
     #[test]
+    fn a_call_that_waits_sleeps_and_does_not_spin() {
+        let (dir, hanging) = stand_in("sleeps", "exec sleep 60");
+        let (dir2, holding) = stand_in("sleeps-holding", "sleep 60 &\nexit 0");
+        let _fork = forking();
+        let limit = Duration::from_millis(800);
+        for (program, what) in [(&hanging, "a hanging ssh"), (&holding, "a held pipe")] {
+            let before = sys::thread_cpu_micros();
+            let started = Instant::now();
+            let _ = version_within(program, limit);
+            let used = sys::thread_cpu_micros() - before;
+            assert!(started.elapsed() >= limit, "{what}: the wait was cut short");
+            // Spinning would use all of the 800 ms; the tool looks every 5 ms and needs a few hundred microseconds each time.
+            assert!(
+                used < 300_000,
+                "{what}: {used} microseconds of processor time"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
     fn the_calls_of_ssh_start_no_thread() {
         // The tool is single-threaded (`pty/sys.rs` says why); the reading of the output polls.
         let source = include_str!("ssh.rs");

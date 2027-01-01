@@ -834,6 +834,17 @@ pub fn test_pty(ws: &Winsize) -> (OwnedFd, OwnedFd) {
     openpty(&Termios(cooked), ws).unwrap()
 }
 
+/// The processor time that the calling thread has used so far, in microseconds. For the tests: a wait that should sleep
+/// must not spin.
+#[cfg(test)]
+pub fn thread_cpu_micros() -> u64 {
+    // SAFETY: timespec is a plain C struct; all zero bytes are a valid value that clock_gettime overwrites.
+    let mut now: libc::timespec = unsafe { zeroed() };
+    // SAFETY: `now` is a valid timespec for clock_gettime to fill in.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    (now.tv_sec as u64) * 1_000_000 + (now.tv_nsec as u64) / 1_000
+}
+
 /// The process ends by SIGALRM after `seconds`. The timer stays through `exec`.
 pub fn alarm_after(seconds: u32) {
     let _ = set_default(libc::SIGALRM);
