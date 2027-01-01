@@ -6,9 +6,12 @@
 #
 # Order: macOS first (cargo build, then run.py with --target ssh and --target shld, J2 with 50 runs, matrix.py and
 # screens.py with --server loopback), then the container (docker build, the Linux binary by lab/build-linux.sh, the
-# same runs with --server inetd, --network none, source mounted read-only). Never both at the same time. The names of
-# the steps and their order are in lab/result.py (STEPS). The screens step on the Mac needs tmux, vim and less: the
-# preflight refuses without them and names the tool.
+# same runs with --server inetd, --network none, source mounted read-only). Never both at the same time. Then the host
+# lab (lab/hostlab.py): the images (hosts-build, the only step besides the Linux build that uses the network), the real
+# systems (hosts, H1) and what a session leaves on the host (residue, R1) beside each other, each with fewer workers,
+# and at last the login time (latency, L1), which measures time and runs alone. The names of the steps and their order
+# are in lab/result.py (STEPS). The screens step on the Mac needs tmux, vim and less: the preflight refuses without them
+# and names the tool. The host lab needs docker; its data goes to `sshield-hosts` in $TMPDIR.
 # Refuses to start with uncommitted changes (modified, staged or untracked files; ignored files do not count)
 # and with less than 50 GiB free. It takes the tree hash before the first step; if the tree is not clean and the
 # same after the last step, it writes no result and exits 1. If the CPU wait script exists it runs first; it is looked up at
@@ -83,7 +86,8 @@ if [ "$preflight_only" = 1 ]; then
     exit 0
 fi
 
-trap 'echo "full.sh: interrupted" >&2; exit 130' INT TERM
+bg_pids=""
+trap 'kill $bg_pids 2>/dev/null; echo "full.sh: interrupted" >&2; exit 130' INT TERM
 
 # The hash of the tree that the steps test, taken before the first step; the result records this one.
 tree_before=$("$py" -I lab/result.py tree)
@@ -98,17 +102,21 @@ failed=0
 # this list. A name that is not in it stops the run before the step starts.
 step_names=$("$py" -I lab/result.py steps)
 
-run_step() {
-    name=$1
-    shift
+check_step_name() {
     case "
 $step_names
 " in
     *"
-$name
+$1
 "*) ;;
-    *) die "step $name is not in the list of lab/result.py" ;;
+    *) die "step $1 is not in the list of lab/result.py" ;;
     esac
+}
+
+run_step() {
+    name=$1
+    shift
+    check_step_name "$name"
     echo "full.sh: step $name"
     start=$(date +%s)
     code=0
@@ -116,6 +124,36 @@ $name
     echo "full.sh: step $name exit $code, $(($(date +%s) - start)) s"
     echo "$name:$code:$rundir/$name.log" >>"$rundir/steps.txt"
     [ "$code" -eq 0 ] || failed=1
+}
+
+# A step that runs beside the next ones; `await_steps` waits for them and records them in the order it is given.
+start_step() {
+    name=$1
+    shift
+    check_step_name "$name"
+    echo "full.sh: step $name (beside the next)"
+    (
+        start=$(date +%s)
+        code=0
+        "$@" >"$rundir/$name.log" 2>&1 || code=$?
+        echo "$code $(($(date +%s) - start))" >"$rundir/$name.result"
+    ) &
+    bg_pids="$bg_pids $!"
+}
+
+await_steps() {
+    for pid in $bg_pids; do
+        wait "$pid" || true
+    done
+    bg_pids=""
+    for name in "$@"; do
+        code=1
+        secs=0
+        read -r code secs <"$rundir/$name.result" || true
+        echo "full.sh: step $name exit $code, $secs s"
+        echo "$name:$code:$rundir/$name.log" >>"$rundir/steps.txt"
+        [ "$code" -eq 0 ] || failed=1
+    done
 }
 
 docker_run() {
@@ -138,6 +176,11 @@ run_step linux-matrix docker_run python3 lab/matrix.py --server inetd
 run_step linux-shld-run docker_run python3 lab/run.py --server inetd --target shld
 run_step linux-shld-repeat docker_run python3 lab/run.py --server inetd --target shld --repeat 50
 run_step linux-screens docker_run python3 lab/screens.py --server inetd --target shld
+run_step hosts-build "$py" lab/hosts.py --build-only
+start_step hosts "$py" lab/hosts.py --parallel 3
+start_step residue "$py" lab/residue.py --parallel 2
+await_steps hosts residue
+run_step latency "$py" lab/latency.py
 
 # The steps ran for minutes: a commit, `git add` or edit in that time means the result would describe a tree that no
 # step tested.

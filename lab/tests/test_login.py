@@ -127,7 +127,7 @@ def test_a_failed_login_ends_as_ssh_does_and_leaves_nothing(tmp_path):
 
 
 @pytest.mark.timeout(100)
-def test_after_sigkill_the_lock_is_free_and_the_background_ssh_ends_by_itself(tmp_path):
+def test_after_sigkill_the_lock_is_free_and_the_background_ssh_is_ended_by_the_monitor(tmp_path):
     with lab(KIND, force_command=SLEEP) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
         assert s.expect(b"UP"), s.received
         [directory] = noted(s)
@@ -137,7 +137,16 @@ def test_after_sigkill_the_lock_is_free_and_the_background_ssh_ends_by_itself(tm
             s.send(signal.SIGKILL)
             start = time.monotonic()
             assert s.end() == ("signaled", signal.SIGKILL)
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # no child of the tool holds it
+
+            def free() -> bool:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                return True
+
+            # The monitor holds it for a moment more: it ends the shared connection first. Nothing else does.
+            assert wait_for(free, 5), "a child of the tool holds the lock"
         session = lambda: [c for c in mentioning(directory) if "ControlMaster=no" in c]  # noqa: E731
         assert wait_for(lambda: not session(), 5), session()
         session_after = time.monotonic() - start
@@ -146,7 +155,7 @@ def test_after_sigkill_the_lock_is_free_and_the_background_ssh_ends_by_itself(tm
         master_after = time.monotonic() - start
         assert not mentioning(directory), mentioning(directory)
         print(f"after SIGKILL: session ssh gone in {session_after:.1f} s, background ssh in {master_after:.1f} s")
-        assert master_after < 70
+        assert master_after < 5  # the monitor ends it; it used to stay for the 60 s of ControlPersist
 
 
 # --- with the stand-in: a failure at a chosen point

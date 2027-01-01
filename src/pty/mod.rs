@@ -9,6 +9,11 @@
 //! A second pipe goes the other way and carries no data: the monitor does not reap `ssh` until the main process has read
 //! the end and closed it. Until then `ssh` stays a zombie and its pid cannot belong to anyone else, so a signal the main
 //! process sends to it can never hit a stranger.
+//!
+//! The main process says goodbye by writing one byte into that pipe before it closes it. If the pipe ends without the
+//! byte, the main process is gone without having ended the session (SIGKILL, a crash): the monitor then runs what the
+//! caller gave as `on_death`, once `ssh` has ended (the hang-up of the PTY ends it). This module knows nothing about
+//! what that is.
 
 mod escape;
 mod job;
@@ -22,8 +27,10 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::c_int;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::time::Instant;
 
+use crate::handshake::{Hook, Turn};
 use escape::{Action, Escape};
 pub use job::run_job;
 
@@ -36,20 +43,29 @@ pub enum Ending {
 
 /// Run `argv` (`argv[0]` is the program, used as it stands) in a PTY of its own and give it the user's terminal.
 ///
-/// `sink` gets every chunk of output of the program before it goes to the terminal. `escape` is the escape character
-/// (`None`: none). Returns when the program has ended and all its output is on the terminal; the terminal is back in
-/// the mode it was in before. If the tool was asked to end by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that
-/// signal, whatever `ssh` did.
+/// `hook` sees every chunk of output of the program before it goes to the terminal, and every key before it goes to the
+/// program (see `handshake`). `escape` is the escape character (`None`: none). Returns when the program has ended and
+/// all its output is on the terminal; the terminal is back in the mode it was in before. If the tool was asked to end
+/// by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that signal, whatever `ssh` did.
+///
+/// `on_death` is a program to run (`argv[0]` as it stands, standard streams on `/dev/null`, at most `DEATH_LIMIT` seconds)
+/// if this process is gone without having said goodbye. `None`: nothing is run.
 pub fn run(
     argv: &[CString],
     term_name: &str,
     escape: Option<u8>,
-    sink: &mut dyn FnMut(&[u8]),
+    on_death: Option<&[CString]>,
+    hook: &mut dyn Hook,
 ) -> io::Result<Ending> {
     let mut env = environment();
     env.retain(|entry| !entry.as_bytes().starts_with(b"TERM="));
     env.extend(CString::new(format!("TERM={term_name}")));
     let exec = sys::Exec::new(argv, env)?;
+    // Built here, before the fork: the monitor may only call what is async-signal-safe.
+    let death = match on_death {
+        Some(argv) => Some((sys::Exec::new(argv, environment())?, sys::open_null()?)),
+        None => None,
+    };
     let mut term = TermGuard::new(sys::STDIN).map_err(|e| match e.raw_os_error() {
         Some(libc::ENOTTY | libc::ENODEV | libc::EINVAL) => {
             io::Error::new(e.kind(), "standard input is not a terminal")
@@ -106,6 +122,7 @@ pub fn run(
             ev_w: ev_w.as_raw_fd(),
             ack_r: ack_r.as_raw_fd(),
             exec: &exec,
+            death: death.as_ref().map(|(exec, null)| (exec, null.as_raw_fd())),
             original: &wiring.original,
             mask: &mask,
         };
@@ -134,7 +151,8 @@ pub fn run(
         out_q: Queue::new(),
         in_q: Queue::new(),
         escape: Escape::new(escape),
-        sink,
+        hook: Box::new(Borrowed(hook)),
+        turn: Turn::default(),
         event_bytes: Vec::new(),
     };
     state.copy_size();
@@ -160,6 +178,8 @@ struct Child<'a> {
     ev_w: sys::Fd,
     ack_r: sys::Fd,
     exec: &'a sys::Exec,
+    /// What to run if the main process is gone without goodbye, and `/dev/null` for its standard streams.
+    death: Option<(&'a sys::Exec, sys::Fd)>,
     original: &'a Original,
     mask: &'a sys::Mask,
 }
@@ -206,6 +226,22 @@ const EV_STOP: i32 = 1;
 const EV_END: i32 = 2;
 const EV_SIZE: usize = 8;
 
+/// The one byte of goodbye in the pipe from the main process to the monitor.
+const GOODBYE: u8 = b'x';
+/// How long what `on_death` runs may take: it is ended by SIGALRM after that.
+const DEATH_LIMIT: u32 = 5;
+/// After the hang-up of the PTY `ssh` has this long (in steps of `STEP_MS`, 0.5 s) to end before it is killed. It would
+/// end by itself after about 2 s (measured), and nobody is there to see how: the shared connection is ended next.
+const HANGUP_STEPS: u32 = 25;
+const STEP_MS: i32 = 20;
+
+/// Set by the hang-up that comes when the main process is gone and nobody holds the master side of the PTY.
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_hangup(_: c_int) {
+    HUNG_UP.store(true, Ordering::SeqCst);
+}
+
 // async-signal-safe: begin
 
 /// The child of `run_job`, between `fork` and `exec`: every signal back to what `exec` would make of it, the mask and
@@ -237,8 +273,9 @@ fn monitor_body(c: &Child) -> i32 {
         let _ = sys::set_default(sig);
     }
     // Background writes must not stop the monitor: `ssh` has to be able to take the foreground of the PTY. A hang-up
-    // does reach it: if the main process is gone, the monitor and `ssh` go with it.
+    // does reach it: if the main process is gone, the monitor notes it (`HUNG_UP`) and goes on until `ssh` has ended.
     let _ = sys::set_ignored(sys::SIGTTOU);
+    let _ = sys::set_handler(sys::SIGHUP, on_hangup);
     // Nothing blocked: the hang-up that comes when the PTY is closed must reach the monitor, also if the caller blocked
     // SIGHUP. `ssh` gets the mask of the caller back right before its `exec`.
     if sys::unblock_all().is_err() {
@@ -260,26 +297,58 @@ fn monitor_body(c: &Child) -> i32 {
     if ssh == 0 {
         ssh_process(c);
     }
-    if !send_event(c.ev_w, EV_PID, ssh) {
-        return 1;
-    }
+    // A report that cannot be written: the main process is gone. `ssh` ends by the hang-up, and the end is handled below.
+    let mut main_alive = send_event(c.ev_w, EV_PID, ssh);
     loop {
-        match sys::peek_child(ssh) {
-            Ok(sys::Peek::Stopped) => {
+        match wait_for_ssh(ssh) {
+            Ok(None) => {}
+            Ok(Some(sys::Peek::Stopped)) => {
                 let _ = sys::consume_stop(ssh);
-                if !send_event(c.ev_w, EV_STOP, 0) {
-                    return 1;
-                }
+                main_alive = main_alive && send_event(c.ev_w, EV_STOP, 0);
             }
-            Ok(sys::Peek::Ended(status)) => {
-                let _ = send_event(c.ev_w, EV_END, status);
-                wait_for_ack(c.ack_r);
+            Ok(Some(sys::Peek::Ended(status))) => {
+                if main_alive {
+                    let _ = send_event(c.ev_w, EV_END, status);
+                }
+                let goodbye = wait_for_ack(c.ack_r);
                 let _ = sys::reap(ssh);
+                if let (false, Some((exec, null))) = (goodbye, c.death) {
+                    run_on_death(exec, null);
+                }
                 return 0;
             }
             Err(_) => return 1,
         }
     }
+}
+
+/// Wait for a change of state of `ssh`. `None`: a signal came, look again. After the hang-up of the PTY `ssh` has a
+/// limited time to end; then it is killed (it may have ignored the hang-up).
+fn wait_for_ssh(ssh: sys::Pid) -> io::Result<Option<sys::Peek>> {
+    if !HUNG_UP.load(Ordering::SeqCst) {
+        return sys::peek_child_once(ssh);
+    }
+    for _ in 0..HANGUP_STEPS {
+        if let Some(peek) = sys::peek_child_nohang(ssh)? {
+            return Ok(Some(peek));
+        }
+        sys::sleep_ms(STEP_MS);
+    }
+    let _ = sys::kill(ssh, sys::SIGKILL);
+    sys::peek_child(ssh).map(Some)
+}
+
+/// The main process is gone without goodbye and `ssh` has ended: become `exec`, with the standard streams on
+/// `/dev/null` (the terminal may be in use by the shell again) and a time limit. Returns only if that failed.
+fn run_on_death(exec: &sys::Exec, null: sys::Fd) {
+    for fd in 0..3 {
+        if sys::dup2(null, fd).is_err() {
+            return;
+        }
+    }
+    let _ = sys::set_default(sys::SIGPIPE);
+    sys::alarm_after(DEATH_LIMIT);
+    let _ = exec.run();
 }
 
 fn ssh_process(c: &Child) -> ! {
@@ -309,10 +378,22 @@ fn send_event(fd: sys::Fd, kind: i32, value: i32) -> bool {
     sys::write(fd, &msg).is_ok_and(|n| n == EV_SIZE)
 }
 
-/// Wait until the main process has read the end and closed its side: the pipe then reads end-of-file.
-fn wait_for_ack(fd: sys::Fd) {
+/// Wait until the main process has read the end and closed its side: the pipe then reads end-of-file. True if it said
+/// goodbye first.
+fn wait_for_ack(fd: sys::Fd) -> bool {
     let mut b = [0u8; 1];
-    while sys::read(fd, &mut b).is_ok_and(|n| n > 0) {}
+    let mut goodbye = false;
+    while sys::read(fd, &mut b).is_ok_and(|n| n > 0) {
+        goodbye |= b.first() == Some(&GOODBYE);
+    }
+    goodbye
+}
+
+/// The main process says goodbye and closes its side of the pipe to the monitor.
+fn say_goodbye(ack: Option<OwnedFd>) {
+    if let Some(fd) = ack {
+        let _ = sys::write(fd.as_raw_fd(), &[GOODBYE]);
+    }
 }
 
 // async-signal-safe: end
@@ -595,8 +676,35 @@ struct State<'a> {
     out_q: Queue,
     in_q: Queue,
     escape: Escape,
-    sink: &'a mut dyn FnMut(&[u8]),
+    hook: Box<dyn Hook + 'a>,
+    /// What the hook asked for, reused for every call.
+    turn: Turn,
     event_bytes: Vec<u8>,
+}
+
+/// The hook that `run` was given, as a value that `State` owns.
+struct Borrowed<'a>(&'a mut dyn Hook);
+
+impl Hook for Borrowed<'_> {
+    fn output(&mut self, data: &[u8], now: Instant, turn: &mut Turn) {
+        self.0.output(data, now, turn);
+    }
+
+    fn input(&mut self, data: &[u8], now: Instant, turn: &mut Turn) {
+        self.0.input(data, now, turn);
+    }
+
+    fn tick(&mut self, now: Instant, turn: &mut Turn) {
+        self.0.tick(now, turn);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.0.deadline()
+    }
+
+    fn end(&mut self, turn: &mut Turn) {
+        self.0.end(turn);
+    }
 }
 
 impl State<'_> {
@@ -611,9 +719,47 @@ impl State<'_> {
                 return Err(io::Error::other("the session monitor ended unexpectedly"));
             }
             let mut fds = self.pollfds();
-            sys::poll(&mut fds)?;
+            sys::poll(&mut fds, self.timeout())?;
             self.dispatch(&fds, &mut buf)?;
+            self.tick();
         }
+    }
+
+    /// How long `poll` may wait: until the hook wants to be called, rounded up to the next millisecond.
+    fn timeout(&self) -> i32 {
+        let Some(at) = self.hook.deadline() else {
+            return -1;
+        };
+        let wait = at.saturating_duration_since(Instant::now());
+        i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+    }
+
+    /// Time has passed: the hook may have something due.
+    fn tick(&mut self) {
+        if self.hook.deadline().is_some_and(|at| at <= Instant::now()) {
+            let mut turn = std::mem::take(&mut self.turn);
+            self.hook.tick(Instant::now(), &mut turn);
+            self.apply(&mut turn);
+            self.turn = turn;
+        }
+    }
+
+    /// What the hook asked for: output for the terminal, input for `ssh`, and perhaps the end of this session. The end
+    /// is `SIGKILL` for `ssh` (it may have had a signal ignored when the tool started, and it holds nothing that
+    /// is worth saving): its channel closes, and the shared connection stays. The tool does not count as asked to end.
+    fn apply(&mut self, turn: &mut Turn) {
+        if !turn.terminal.is_empty() {
+            self.out_q.push(&turn.terminal);
+        }
+        if !turn.host.is_empty() && self.ended.is_none() {
+            self.in_q.push(&turn.host);
+        }
+        if turn.close
+            && let Some(pid) = self.ssh
+        {
+            let _ = sys::kill(pid, sys::SIGKILL);
+        }
+        turn.clear();
     }
 
     /// Done when `ssh` has ended and everything it wrote is on the terminal: the PTY then reads end-of-file (the monitor
@@ -783,7 +929,7 @@ impl State<'_> {
                 self.ended = Some(value);
                 self.ssh = None;
                 self.in_q.clear();
-                self.ack = None; // closing it lets the monitor reap `ssh` and go
+                say_goodbye(self.ack.take()); // closing it lets the monitor reap `ssh` and go
             }
             _ => {}
         }
@@ -795,15 +941,26 @@ impl State<'_> {
     /// One read of the output of `ssh`.
     fn read_master(&mut self, buf: &mut [u8]) {
         match sys::read_once(self.master.as_raw_fd(), buf) {
-            Ok(Some(0)) => self.master_open = false,
+            Ok(Some(0)) => self.master_gone(),
             Ok(Some(n)) => {
                 let data = buf.get(..n).unwrap_or(&[]);
-                (self.sink)(data);
-                self.out_q.push(data);
+                let mut turn = std::mem::take(&mut self.turn);
+                self.hook.output(data, Instant::now(), &mut turn);
+                self.apply(&mut turn);
+                self.turn = turn;
             }
             Ok(None) => {}
-            Err(_) => self.master_open = false, // EIO: nobody holds the other end any more
+            Err(_) => self.master_gone(), // EIO: nobody holds the other end any more
         }
+    }
+
+    /// The output of `ssh` is over: what the hook held back goes to the terminal.
+    fn master_gone(&mut self) {
+        self.master_open = false;
+        let mut turn = std::mem::take(&mut self.turn);
+        self.hook.end(&mut turn);
+        self.apply(&mut turn);
+        self.turn = turn;
     }
 
     fn read_keyboard(&mut self, buf: &mut [u8]) -> io::Result<()> {
@@ -822,7 +979,12 @@ impl State<'_> {
         let typed = buf.get(..n).unwrap_or(&[]);
         for action in self.escape.feed(typed) {
             match action {
-                Action::Send(bytes) => self.in_q.push(&bytes),
+                Action::Send(bytes) => {
+                    let mut turn = std::mem::take(&mut self.turn);
+                    self.hook.input(&bytes, Instant::now(), &mut turn);
+                    self.apply(&mut turn);
+                    self.turn = turn;
+                }
                 // With SIGTSTP ignored at the start, plain `ssh` does not stop for `~^Z` either.
                 Action::Suspend if self.tstp_ignored() => {}
                 Action::Suspend => {
@@ -883,6 +1045,13 @@ impl State<'_> {
     }
 }
 
+impl Drop for State<'_> {
+    /// Every way out that runs destructors (an error, a panic) says goodbye; only a process that is killed does not.
+    fn drop(&mut self) {
+        say_goodbye(self.ack.take());
+    }
+}
+
 /// How the tool ends, given the first signal that asked it to end and how `ssh` ended: the one place that decides.
 /// SIGTERM and SIGHUP end it by that signal, whatever `ssh` did. SIGINT and SIGQUIT do too once the session runs
 /// (`in_session`); at the login `ssh` ends the same way after Ctrl-C, and its status is kept, unless it is 0.
@@ -940,6 +1109,7 @@ pub fn replace_process(path: &CString, argv: &[CString]) -> io::Error {
 mod tests {
     use super::support::{idle_child, in_child, ok_child, own_descriptors};
     use super::*;
+    use crate::handshake::Passthrough;
 
     fn size() -> sys::Winsize {
         sys::Winsize::unknown()
@@ -1125,8 +1295,7 @@ mod tests {
             }
             KILLED.store(sys::SIGTERM, Ordering::SeqCst);
             let argv = [CString::new("/bin/true").unwrap_or_default()];
-            let mut sink = ignore;
-            let ended = run(&argv, "xterm", None, &mut sink);
+            let ended = run(&argv, "xterm", None, None, &mut Passthrough);
             let back = |sig| sys::disposition(sig).is_ok_and(|d| d.is_default());
             matches!(ended, Ok(Ending::Signal(sys::SIGTERM)))
                 && WAKE_FD.load(Ordering::SeqCst) == -1
@@ -1184,7 +1353,8 @@ mod tests {
             out_q: Queue::new(),
             in_q: Queue::new(),
             escape: Escape::new(None),
-            sink,
+            hook: Box::new(Tap(sink)),
+            turn: Turn::default(),
             event_bytes: Vec::new(),
         };
         (
@@ -1198,6 +1368,26 @@ mod tests {
     }
 
     fn ignore(_: &[u8]) {}
+
+    /// A hook that passes everything and lets a closure see the output first.
+    struct Tap<'a>(&'a mut dyn FnMut(&[u8]));
+
+    impl Hook for Tap<'_> {
+        fn output(&mut self, data: &[u8], _now: Instant, turn: &mut Turn) {
+            (self.0)(data);
+            turn.terminal.extend_from_slice(data);
+        }
+
+        fn input(&mut self, data: &[u8], _now: Instant, turn: &mut Turn) {
+            turn.host.extend_from_slice(data);
+        }
+
+        fn tick(&mut self, _now: Instant, _turn: &mut Turn) {}
+
+        fn deadline(&self) -> Option<Instant> {
+            None
+        }
+    }
 
     /// For each of the five entries: whether it is polled, and for what.
     fn polled(s: &State) -> [(bool, i16); 5] {
@@ -1619,6 +1809,136 @@ mod tests {
     }
 
     #[test]
+    fn a_state_that_is_dropped_says_goodbye_to_the_monitor() {
+        let _own = own_descriptors();
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.ack = Some(w);
+        drop(s);
+        assert!(wait_for_ack(r.as_raw_fd()), "the byte of goodbye was sent");
+        // Null control: a state that has no pipe left says nothing, and the reader sees no goodbye.
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        drop(w);
+        assert!(!wait_for_ack(r.as_raw_fd()));
+    }
+
+    /// A hook that notes that `end` reached it and when it wants to be called.
+    struct Noting {
+        ended: bool,
+        due: Option<Instant>,
+    }
+
+    impl Hook for Noting {
+        fn output(&mut self, _data: &[u8], _now: Instant, _turn: &mut Turn) {}
+        fn input(&mut self, _data: &[u8], _now: Instant, _turn: &mut Turn) {}
+        fn tick(&mut self, _now: Instant, _turn: &mut Turn) {}
+        fn deadline(&self) -> Option<Instant> {
+            self.due
+        }
+        fn end(&mut self, _turn: &mut Turn) {
+            self.ended = true;
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_output_reaches_the_hook_behind_borrowed() {
+        let mut inner = Noting {
+            ended: false,
+            due: None,
+        };
+        let mut turn = Turn::default();
+        Borrowed(&mut inner).end(&mut turn);
+        assert!(inner.ended);
+    }
+
+    #[test]
+    fn the_poll_waits_for_the_deadline_of_the_hook_and_for_ever_without_one() {
+        let _own = own_descriptors();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.hook = Box::new(Noting {
+            ended: false,
+            due: None,
+        });
+        assert_eq!(s.timeout(), -1, "no deadline: wait until something comes");
+        s.hook = Box::new(Noting {
+            ended: false,
+            due: Some(Instant::now() + std::time::Duration::from_secs(5)),
+        });
+        let wait = s.timeout();
+        assert!(
+            (4000..=5000).contains(&wait),
+            "a deadline in 5 s: wait that long, not {wait} ms"
+        );
+        s.hook = Box::new(Noting {
+            ended: false,
+            due: Some(Instant::now() - std::time::Duration::from_secs(1)),
+        });
+        assert_eq!(s.timeout(), 0, "a deadline that has passed: do not wait");
+    }
+
+    #[test]
+    fn input_typed_after_ssh_has_ended_is_not_queued_and_before_it_is() {
+        let _own = own_descriptors();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        let mut turn = Turn::default();
+        turn.host.extend_from_slice(b"early");
+        s.apply(&mut turn);
+        assert_eq!(s.in_q.len(), 5, "null control: while ssh runs it is queued");
+        s.in_q.consume(5);
+        s.ended = Some(0);
+        let mut turn = Turn::default();
+        turn.host.extend_from_slice(b"late");
+        s.apply(&mut turn);
+        assert!(s.in_q.is_empty(), "after the end nothing is queued");
+    }
+
+    /// `wait_for_ssh` after a hang-up, for a child that ends after `life_ms` (0: at once; None: never). Returns how
+    /// it ended and how long the wait took. In a child process: `HUNG_UP` belongs to the process.
+    fn after_hangup(life_ms: Option<i32>) -> (sys::Ended, u128) {
+        HUNG_UP.store(true, Ordering::SeqCst);
+        let pid = sys::fork().unwrap();
+        if pid == 0 {
+            match life_ms {
+                Some(ms) => sys::sleep_ms(ms),
+                None => loop {
+                    sys::sleep_ms(1000);
+                },
+            }
+            sys::exit_now(0);
+        }
+        let t = Instant::now();
+        let peek = wait_for_ssh(pid).unwrap().unwrap();
+        let took = t.elapsed().as_millis();
+        let sys::Peek::Ended(status) = peek else {
+            panic!("stopped");
+        };
+        let _ = sys::reap(pid);
+        (sys::decode(status), took)
+    }
+
+    #[test]
+    fn after_a_hang_up_ssh_gets_its_time_to_end_and_is_not_waited_for_longer() {
+        // Ends at once: found at the first look, no sleeping (the limit is 500 ms).
+        ok_child(in_child(|| {
+            let (ended, took) = after_hangup(Some(0));
+            ended == sys::Ended::Exit(0) && took < 300
+        }));
+        // Needs a moment (200 ms): it gets it, and is not killed.
+        ok_child(in_child(|| {
+            let (ended, took) = after_hangup(Some(200));
+            ended == sys::Ended::Exit(0) && (150..450).contains(&took)
+        }));
+        // Never ends: killed once the time is over, not before.
+        ok_child(in_child(|| {
+            let (ended, took) = after_hangup(None);
+            ended == sys::Ended::Signal(sys::SIGKILL) && (450..3000).contains(&took)
+        }));
+    }
+
+    #[test]
     fn the_end_of_ssh_is_noted_typed_input_is_dropped_and_the_monitor_is_let_go() {
         let _own = own_descriptors();
         let (_r, w) = sys::pipe_cloexec().unwrap();
@@ -1741,8 +2061,7 @@ mod tests {
                 return false;
             }
             let argv = [CString::new("/bin/true").unwrap_or_default()];
-            let mut sink = ignore;
-            run(&argv, "xterm", None, &mut sink)
+            run(&argv, "xterm", None, None, &mut Passthrough)
                 .err()
                 .is_some_and(|e| e.to_string() == "standard input is not a terminal")
         }));
@@ -1781,12 +2100,69 @@ mod tests {
             flag.store(true, Ordering::SeqCst);
             drop(w);
         });
-        wait_for_ack(r.as_raw_fd());
+        assert!(wait_for_ack(r.as_raw_fd()), "the byte of goodbye was sent");
         assert!(
             closed.load(Ordering::SeqCst),
             "returned before the other side was closed"
         );
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn the_end_of_the_pipe_without_the_byte_of_goodbye_is_no_goodbye() {
+        let _own = own_descriptors();
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        sys::write(w.as_raw_fd(), b"y").unwrap(); // some other byte
+        drop(w);
+        assert!(!wait_for_ack(r.as_raw_fd()));
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        say_goodbye(Some(w));
+        assert!(wait_for_ack(r.as_raw_fd()), "null control: goodbye is seen");
+    }
+
+    #[test]
+    fn a_payload_of_32_kb_is_queued_in_one_go_and_reaches_ssh_whole_in_order() {
+        use crate::bootstrap::{Bootstrap, Id};
+        use crate::handshake::Handshake;
+        let _own = own_descriptors();
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let payload: Vec<u8> = (0..32 * 1024)
+            .map(|i: usize| alphabet[(i * 7 + i / 64) % 64])
+            .collect();
+        let bootstrap = Bootstrap {
+            command: std::ffi::OsString::new(),
+            payload: payload.clone(),
+            decoded_len: 1,
+            ready: Id::random().unwrap(),
+            mark: Id::random().unwrap(),
+        };
+        let mut sink = ignore;
+        let (mut s, rig) = rig(&mut sink);
+        s.hook = Box::new(Handshake::new(&bootstrap, None, Instant::now()));
+        let slave = rig.slave.as_raw_fd();
+        sys::tcsetattr(slave, &sys::tcgetattr(slave).unwrap().raw()).unwrap();
+        let rdy = format!("\x01SHD:{}:RDY\x01", bootstrap.ready.as_str());
+        sys::write(slave, rdy.as_bytes()).unwrap();
+        let mut buf = vec![0u8; 256];
+        s.dispatch(&fds_with(I_MASTER, libc::POLLIN), &mut buf)
+            .unwrap();
+        assert!(s.out_q.is_empty(), "the mark is not shown");
+        assert_eq!(s.in_q.len(), payload.len(), "one go");
+        let mut got = Vec::new();
+        let mut chunk = vec![0u8; 4096];
+        for _ in 0..10_000 {
+            if got.len() == payload.len() {
+                break;
+            }
+            s.dispatch(&fds_with(I_MASTER, libc::POLLOUT), &mut buf)
+                .unwrap();
+            if let Ok(Some(n)) = sys::read_once(slave, &mut chunk) {
+                got.extend_from_slice(&chunk[..n]);
+            }
+        }
+        assert_eq!(got.len(), payload.len());
+        assert!(got == payload, "every byte, in order");
+        assert!(s.in_q.is_empty());
     }
 
     #[test]

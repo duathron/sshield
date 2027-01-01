@@ -82,6 +82,9 @@ jobs:
         run: docker build -t sshield-lab -f lab/Dockerfile lab
       - name: build shld
         run: sh lab/build-linux.sh
+      # The null control of lab/tests/test_session_killed.py: `shld` as it was before a killed tool ended its login.
+      - name: build the null control
+        run: sh lab/build-null-linux.sh
       # The junit count turns a test module that ends the process with exit 0 into a red step. The file list of the
       # shard is made inside the container; a failed list stops the step before pytest could run something else.
       - name: lab tests
@@ -89,7 +92,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 \
-            -e SHLD_BIN=/work/target/linux/shld -e SHARD="$SHARD" sshield-lab sh -c '
+            -e SHLD_BIN=/work/target/linux/shld -e SHARD="$SHARD" \
+            -e SHLD_NULL_BIN=/work/target/linux-null/shld sshield-lab sh -c '
             set -eu
             files=$(python3 -I lab/shard.py "$SHARD")
             python3 -m pytest -p no:cacheprovider --timeout=30 --junitxml=/tmp/junit.xml $files

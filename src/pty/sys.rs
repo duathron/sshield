@@ -149,11 +149,11 @@ fn move_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(owned(moved))
 }
 
-/// Wait without a time limit until one of the descriptors is ready. A signal ends the wait too (0 ready: the caller looks
-/// at its signals and polls again).
-pub fn poll(fds: &mut [libc::pollfd]) -> io::Result<usize> {
+/// Wait until one of the descriptors is ready, at most `timeout_ms` (-1: no limit). A signal ends the wait too (0 ready:
+/// the caller looks at its signals and polls again).
+pub fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<usize> {
     // SAFETY: pointer and length come from one live slice of pollfd.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
     match check(n) {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
         other => other.map(|n| n as usize),
@@ -444,20 +444,40 @@ pub enum Peek {
 /// a zombie, so its pid cannot be given to another process until `reap` is called. The result of an end is a wait
 /// status, the same value `waitpid` would give.
 pub fn peek_child(pid: Pid) -> io::Result<Peek> {
+    loop {
+        if let Some(peek) = peek_child_once(pid)? {
+            return Ok(peek);
+        }
+    }
+}
+
+/// Like `peek_child`, but a signal that interrupts the wait gives `None`, so that the caller can look at what the
+/// signal set.
+pub fn peek_child_once(pid: Pid) -> io::Result<Option<Peek>> {
+    soft(waitid_peek(pid, 0)).map(Option::flatten)
+}
+
+/// Like `peek_child`, but it does not wait: `None` when the child has not changed its state.
+pub fn peek_child_nohang(pid: Pid) -> io::Result<Option<Peek>> {
+    restarting(|| waitid_peek(pid, libc::WNOHANG))
+}
+
+fn waitid_peek(pid: Pid, extra: c_int) -> io::Result<Option<Peek>> {
     // SAFETY: siginfo_t is a plain C struct; all zero bytes are a valid value that waitid overwrites.
     let mut info: libc::siginfo_t = unsafe { zeroed() };
-    restarting(|| {
-        // SAFETY: `info` is a valid siginfo_t for waitid to fill in.
-        check(unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT,
-            )
-        })
+    // SAFETY: `info` is a valid siginfo_t for waitid to fill in.
+    check(unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT | extra,
+        )
     })?;
-    Ok(peek_of(info.si_code, info_status(&info)))
+    if info_pid(&info) != pid {
+        return Ok(None);
+    }
+    Ok(Some(peek_of(info.si_code, info_status(&info))))
 }
 
 /// What a report of `waitid` (`si_code` and `si_status`) says, as a wait status: the exit status is the high byte, a
@@ -561,6 +581,7 @@ pub const SIGQUIT: c_int = libc::SIGQUIT;
 pub const SIGTERM: c_int = libc::SIGTERM;
 pub const SIGTSTP: c_int = libc::SIGTSTP;
 pub const SIGCONT: c_int = libc::SIGCONT;
+pub const SIGKILL: c_int = libc::SIGKILL;
 pub const SIGWINCH: c_int = libc::SIGWINCH;
 pub const SIGTTOU: c_int = libc::SIGTTOU;
 pub const SIGPIPE: c_int = libc::SIGPIPE;
@@ -747,12 +768,22 @@ pub fn test_pty(ws: &Winsize) -> (OwnedFd, OwnedFd) {
     openpty(&Termios(cooked), ws).unwrap()
 }
 
-/// The process ends by SIGALRM after `seconds`, so that a test child that hangs does not stay. For the tests.
-#[cfg(test)]
+/// The process ends by SIGALRM after `seconds`. The timer stays through `exec`.
 pub fn alarm_after(seconds: u32) {
     let _ = set_default(libc::SIGALRM);
     // SAFETY: `alarm` has no precondition.
     unsafe { libc::alarm(seconds) };
+}
+
+/// Wait `ms` milliseconds (a signal ends the wait early).
+pub fn sleep_ms(ms: i32) {
+    let _ = poll(&mut [], ms);
+}
+
+/// `/dev/null`, open for reading and writing, closed on `exec`.
+pub fn open_null() -> io::Result<OwnedFd> {
+    // SAFETY: the path is a NUL-terminated string.
+    check(unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }).map(owned)
 }
 
 /// Wait up to `ms` milliseconds for the child to end (not to stop). Does not reap a child that is still there. For the
@@ -1245,7 +1276,7 @@ mod tests {
         });
         let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
         assert_eq!(
-            poll(&mut fds).unwrap(),
+            poll(&mut fds, -1).unwrap(),
             1,
             "poll came back before anything was ready"
         );
@@ -1259,7 +1290,7 @@ mod tests {
         let (r, _w) = pipe_cloexec().unwrap();
         let signal = interrupt_me_in(100);
         let mut fds = [interest(r.as_raw_fd(), libc::POLLIN)];
-        assert_eq!(poll(&mut fds).unwrap(), 0);
+        assert_eq!(poll(&mut fds, -1).unwrap(), 0);
         signal.join().unwrap();
     }
 
@@ -1279,7 +1310,8 @@ mod tests {
                 // SAFETY: `limit` is a valid `rlimit`; the call only reads it.
                 unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
                 let mut fds = [interest(0, libc::POLLIN); 5];
-                let invalid = poll(&mut fds).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
+                let invalid =
+                    poll(&mut fds, -1).is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL));
                 i32::from(!invalid)
             },
         );

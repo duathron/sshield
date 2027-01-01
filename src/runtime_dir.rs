@@ -19,6 +19,14 @@ const SOCKET: &CStr = c"s";
 /// Younger directories are never touched: another instance may be about to take its lock.
 const LEFTOVER_AGE: Duration = Duration::from_secs(600);
 
+/// `N` random bytes from the system. The one place that asks for them: the names of the directory here and the
+/// identifiers of the start command (`bootstrap`).
+pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub struct RuntimeDir {
     path: PathBuf,
     socket: PathBuf,
@@ -38,8 +46,7 @@ impl RuntimeDir {
     fn create_in(base: &Path, ssh: Option<&Path>) -> io::Result<RuntimeDir> {
         let uid = sys::geteuid();
         remove_leftovers(base, uid, ssh);
-        let mut bytes = [0u8; 4];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let bytes = random_bytes::<4>()?;
         // A name that is taken (one chance in 2^32) is an error like any other: the start fails and the user starts again.
         let path = base.join(format!("sshield-{uid}-{:08x}", u32::from_ne_bytes(bytes)));
         DirBuilder::new().mode(0o700).create(&path)?;

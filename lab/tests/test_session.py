@@ -215,9 +215,16 @@ class Session:
             line = self.reports.take(prefixes)
             if line or time.monotonic() >= end:
                 return line
-            self.reports.poll(0.02)
-            if read_terminal:
-                self.pump(0)
+            # One wait for both: a terminal that has something to read is read at once. (Before, the terminal was read
+            # once per 20 ms, and the tool writes a blocked flood in pieces of 1 KB: the 256 KB that wait at its limit
+            # took 6.8 s to read on a Mac, 260 reads of 26 ms, with the old and the new build alike. That time was the
+            # pace of this loop, and any slower timer made it longer.)
+            wanted = [self.reports.fd, self.master] if read_terminal else [self.reports.fd]
+            ready = select.select(wanted, [], [], 0.02)[0]
+            if self.reports.fd in ready:
+                self.reports.poll(0)
+            if self.master in ready and not self.pump(0):
+                time.sleep(0.005)  # the terminal is at its end (the tool is gone): no spinning until the report comes
 
     def status(self, timeout: float = WAIT, read_terminal: bool = True) -> tuple[str, int] | None:
         """The next change of the tool as the shell sees it: ("stopped", 0), ("exited", code) or ("signaled", sig).
@@ -612,16 +619,16 @@ def test_null_control_the_scan_finds_a_file_that_does_hold_the_text(tmp_path):
 
 
 def test_messages_are_english_start_with_shld_and_go_to_stderr(tmp_path):
-    env = {"PATH": _path_with_stub(tmp_path)}
+    env = {"PATH": _path_with_stub(tmp_path), "STUB_DIR": str(tmp_path)}  # the stand-in writes its calls there
     refused = subprocess.run(  # noqa: S603
-        [shld(), "--tmux", "x", "lab"],
+        [shld(), "--case", "x", "lab"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         env=env,
         timeout=20,
         check=False,
     )
-    assert (refused.returncode, refused.stdout, refused.stderr) == (2, b"", b"shld: --tmux is not available yet\n")
+    assert (refused.returncode, refused.stdout, refused.stderr) == (2, b"", b"shld: --case is not available yet\n")
     # without a terminal the tool becomes ssh: the status is that of ssh and the tool adds no message of its own
     silent = subprocess.run(  # noqa: S603
         [shld(), "-F", str(tmp_path / "config"), "lab"],

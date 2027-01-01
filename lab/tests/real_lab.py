@@ -13,8 +13,13 @@ from server import lab
 from test_session import Session, shld
 
 KIND = os.environ.get("SHIELD_LAB_SERVER") or ("loopback" if sys.platform == "darwin" else "inetd")
-# The lab checks that it is ready with `ssh host true`: a command that was asked for runs as it is.
-SLEEP = 'if [ -n "$SSH_ORIGINAL_COMMAND" ]; then exec sh -c "$SSH_ORIGINAL_COMMAND"; fi; echo UP; exec sleep 300'
+# The lab checks that it is ready with `ssh host true`: a command that was asked for runs as it is. The start command
+# of the tool (`exec sh -c '...'`) is not run: nobody answers it, and the session is this program, as it is with plain
+# `ssh` (the tool lets the keyboard go after 5 s). Tests that need the bash that the tool starts do not use it.
+SLEEP = (
+    'case "$SSH_ORIGINAL_COMMAND" in "" | "exec sh -c "*) echo UP; exec sleep 300;; esac; '
+    'exec sh -c "$SSH_ORIGINAL_COMMAND"'
+)
 
 
 def argv_for(client: str, lb) -> list[str]:

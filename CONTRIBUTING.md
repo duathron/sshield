@@ -32,6 +32,35 @@ Container (Linux, `sshd -i`, no network, source mounted read-only):
 CI runs the same steps in the jobs `linux-lab` and `macos-lab`, next to `rust`, `linux-tests` and `macos-tests`; the
 single required check `check` is red unless all five jobs ended with `success`.
 
+### Host lab: real systems as hosts
+
+The host lab runs `shld` against real Linux systems, each in a container without a network: Debian 12 and 13, Ubuntu
+22.04 and 24.04, AlmaLinux 8 and 9, CentOS 7 (from its vault), Kali, and Alpine (no bash). Python 3.12+, standard
+library only. It needs `docker`, `tmux` on this machine, `ssh` and `target/debug/shld` (`cargo build --locked`). The
+client runs on this machine in a pane of a private `tmux` server; the way in is `docker exec ... sshd -i`, so no port is
+open. Keys are made for each run in a directory under `/tmp`; none is in the repository or in an image.
+
+    python3 lab/hosts.py --build-only      # the images: the only step that uses the network (about 2 min in all)
+    python3 lab/hosts.py --parallel 3      # H1: the checks of every mode on every system, then the null controls
+    python3 lab/residue.py --parallel 2    # R1: what a session leaves on the host, ssh against shld, per way to end
+    python3 lab/latency.py                 # L1: the login time against plain ssh, with a round trip added
+
+- Modes: `hostlab.MODES` is the one list (`plain`, `--ir`, `--no-history`, `--tmux`). `--modes plain,ir` and `--hosts
+  debian13,centos7` choose a part. `plain` runs on all systems and both accounts (`lab` and `root`); the other modes
+  run on the systems in `hostlab.MODE_HOSTS`. On Alpine `--ir` and `--no-history` end with status 2, and `--tmux` gives a
+  plain session. `shsu` is checked in `plain` mode on the account `lab`, which gets `NOPASSWD` in the container.
+- `residue.py` runs on Debian 13 and CentOS 7. For `--no-history` and `--tmux` the difference to plain `ssh` that the
+  mode is meant to make is named in `EXPECTED` and printed as such: with `--tmux` the `tmux` server and its socket stay on
+  the host (not after `exit`, where only the socket stays), and `--no-history` does not create `~/.bash_history`. A named
+  difference that is not there makes the run red, and one that is not named stays a difference.
+- Time on a Mac with 10 cores, at the worker numbers of `lab/full.sh` (`hosts.py --parallel 3` and `residue.py
+  --parallel 2`, at the same time): `hosts.py` 400 s, `residue.py` 432 s. Building the eight images takes about 2 min.
+  Neither step is near 10 min. `plain` runs on every system and the other modes on `MODE_HOSTS`; if a step ever
+  takes more than 10 min, `residue.py` keeps its two systems and `hosts.py` drops systems from `MODE_HOSTS`.
+- Data goes to `sshield-hosts` in `$TMPDIR`. The scripts stop their containers (`t2-host-*`) when they end or get
+  SIGINT, SIGTERM or SIGHUP; they delete nothing else.
+- After a change of `lab/hostimage/setup.sh` build the images again (`docker build`, as `lab/hostlab.py` does it).
+
 ### Known limit: SIGKILL
 
 The lab cleans up after SIGINT, SIGTERM, an exception and a time limit. Nothing can clean up after its own SIGKILL

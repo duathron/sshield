@@ -60,6 +60,15 @@ pub enum Wait {
     ToTheEnd,
 }
 
+/// The arguments of `ssh` (after the program) for `control`: one list for the call here and for the one a killed tool
+/// leaves to its monitor.
+pub fn control_args(socket: &Path, request: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-F", "/dev/null", "-S"].map(OsString::from).into();
+    args.push(socket.as_os_str().to_owned());
+    args.extend(["-O", request, "--", "shld"].map(OsString::from));
+    args
+}
+
 /// `ssh -S <socket> -O <request>` against a shared connection, with a time limit. No configuration file is read (nothing
 /// of the user's, a `Match exec` for one, runs again), nothing reaches the terminal, and a process group of its own keeps
 /// Ctrl-C and Ctrl-Z of the terminal away from it. True when `ssh` ended with status 0 in time. With
@@ -67,9 +76,7 @@ pub enum Wait {
 /// not: the clean-up after a signal needs the call.
 pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration, wait: Wait) -> bool {
     let spawned = Command::new(ssh)
-        .args(["-F", "/dev/null", "-S"])
-        .arg(socket)
-        .args(["-O", request, "--", "shld"])
+        .args(control_args(socket, request))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

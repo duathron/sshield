@@ -23,7 +23,7 @@ MODE = os.environ["SHIELD_STUB"]
 
 
 @contextmanager
-def fake_lab(kind, force_command=None):
+def fake_lab(kind, force_command=None, sshd_options=()):
     with tempfile.TemporaryDirectory(prefix="shl-stub-") as d:
         p = Path(d)
         yield server.Lab(p, p / "config", p / "config_locked", "s3cretw0rd", "lab")
