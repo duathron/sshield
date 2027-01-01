@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from helpers import session_words, wait_for
+from helpers import alive, process_table, session_words, wait_for
 from test_session import HERE, Session, _path_with_stub, session_up, shld
 
 STUB_C = HERE / "stub_exec.c"
@@ -401,6 +401,62 @@ def test_ssh_dash_G_runs_once_with_the_arguments_of_the_user_before_a_session(tm
     assert [json.loads(line) for line in g_calls(tmp_path)] == [["-p", "22", "-v", "-A", "-G", "--", "web01"]]
     words = session_words(json.loads((tmp_path / "report.json").read_text())["argv"])
     assert words == ["-p", "22", "-v", "-A", "-t", "--", "web01"]
+
+
+# --- rule 2, terminal: `ssh -G` (and the `Match exec` programs of the configuration) behave as they do under a shell
+
+
+def ask_for_the_configuration(tmp_path, client: str, env: dict[str, str]) -> Session:
+    """Plain `ssh -G web01` (the stand-in itself) or `shld web01` (which asks for `-G` first), on a terminal."""
+    path = _path_with_stub(tmp_path)
+    argv = [str(tmp_path / "bin" / "ssh"), "-G", "web01"] if client == "ssh" else [shld(), "web01"]
+    return Session(tmp_path, "exit", 0, argv=argv, env_extra={"PATH": path, **env})
+
+
+def the_pids_of_the_hanging_call(tmp_path) -> list[int]:
+    assert wait_for(lambda: (tmp_path / "g-pids").exists(), 20), "the call of -G did not start"
+    assert wait_for(lambda: len((tmp_path / "g-pids").read_text().split()) == 2, 5)
+    return [int(word) for word in (tmp_path / "g-pids").read_text().split()]
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+def test_ctrl_c_during_ssh_dash_G_ends_it_and_the_programs_it_started_as_it_does_for_plain_ssh(tmp_path, client):
+    with ask_for_the_configuration(tmp_path, client, {"STUB_G_HANG": "25"}) as s:
+        pids = the_pids_of_the_hanging_call(tmp_path)
+        assert all(alive(pid) for pid in pids), "null control: both are there before the key"
+        s.type(b"\x03")
+        assert s.end() is not None, s.received
+        assert wait_for(lambda: not any(alive(pid) for pid in pids), 10), [pid for pid in pids if alive(pid)]
+        if client == "shld":
+            assert s.end() == ("signaled", int(signal.SIGINT))  # the tool ends too, as before the call had a group
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+def test_ctrl_z_during_ssh_dash_G_stops_it_and_the_programs_it_started_as_it_does_for_plain_ssh(tmp_path, client):
+    with ask_for_the_configuration(tmp_path, client, {"STUB_G_HANG": "3"}) as s:
+        pids = the_pids_of_the_hanging_call(tmp_path)
+        s.type(b"\x1a")
+        assert s.status() == ("stopped", 0), s.received
+
+        def states() -> list[str]:
+            table = process_table()
+            return [table[pid][1][:1] if pid in table else "-" for pid in pids]
+
+        assert wait_for(lambda: states() == ["T", "T"], 10), states()
+        s.fg()
+        for pid in pids:  # a shell continues the whole group; the stand-in for the shell only the process it started
+            os.kill(pid, signal.SIGCONT)
+        assert s.end(30) == ("exited", 0), s.received
+
+
+@pytest.mark.parametrize("client", ["ssh", "shld"])
+def test_a_program_of_ssh_dash_G_can_ask_on_the_terminal_as_under_plain_ssh(tmp_path, client):
+    with ask_for_the_configuration(tmp_path, client, {"STUB_G_TTY": "1"}) as s:
+        assert wait_for(lambda: (tmp_path / "g-asking").exists(), 20), "the call of -G did not start"
+        s.type(b"hello\r")
+        assert wait_for(lambda: (tmp_path / "g-tty-line").exists(), 20), s.received
+        assert (tmp_path / "g-tty-line").read_text() == "hello\n"
+        assert s.end(30) == ("exited", 0), s.received
 
 
 def config_file(tmp_path, text: str) -> dict[str, str]:

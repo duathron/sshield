@@ -1,13 +1,14 @@
 //! Finding the real `ssh`, and asking it for the configuration of a session.
 
 use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::pty::killed;
+use crate::pty::{killed, sys};
 use crate::text::{Lines, sanitize};
 
 /// The first executable file called `ssh` in an absolute directory of PATH that is not this program itself (same device
@@ -43,7 +44,10 @@ const CONFIG_MAX: usize = 1 << 20;
 
 /// The output of `ssh -G` for these arguments, or `None` when it failed or did not end, with all of its output, within
 /// ten seconds (`ssh` says why on a real start). The standard input is closed and the error output is dropped: nothing
-/// of it reaches the user.
+/// of it reaches the user. It runs in the group of the tool, as it does when a shell starts `ssh -G`: Ctrl-C ends it and
+/// the `Match exec` programs of the configuration together with the tool, Ctrl-Z stops them together, and a `Match
+/// exec` program that asks the user on the terminal can. (A process of it that holds the output is not ended at the
+/// limit; only `ssh` is.)
 pub fn configuration(ssh: &Path, ssh_args: &[OsString], host: &OsStr) -> Option<Vec<u8>> {
     configuration_within(ssh, ssh_args, host, CONFIG_LIMIT)
 }
@@ -63,6 +67,7 @@ fn configuration_within(
         Capture::Stdout(CONFIG_MAX),
         limit,
         Wait::ToTheEnd,
+        Group::Shared,
     )?;
     (call.success && call.whole).then_some(call.said)
 }
@@ -85,6 +90,7 @@ fn version_within(ssh: &Path, limit: Duration) -> Option<String> {
         Capture::Stderr(VERSION_READ),
         limit,
         Wait::UntilSignal,
+        Group::Own,
     )?;
     if !call.success {
         return None;
@@ -133,6 +139,7 @@ pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration, wait: 
         Capture::Nothing,
         limit,
         wait,
+        Group::Own,
     )
     .is_some_and(|call| call.success)
 }
@@ -151,33 +158,48 @@ enum Capture {
 struct Call {
     /// `ssh` ended with status 0 within the limit.
     success: bool,
-    /// What it wrote on the captured stream, up to the limit of bytes.
+    /// What it wrote on the captured stream: at most one byte more than the limit (which `whole` then says).
     said: Vec<u8>,
     /// The stream came to its end and nothing of it was cut off (no other process of the call holds it any more).
     whole: bool,
 }
 
+/// Which process group a call of `ssh` runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// A group of its own: Ctrl-C and Ctrl-Z of the terminal do not reach it, and the whole group is ended with the call.
+    Own,
+    /// The group of the tool, as a program that a shell started: Ctrl-C and Ctrl-Z of the terminal reach it and the
+    /// programs it starts (`Match exec`), and these may read the terminal. Only `ssh` itself is ended at the limit.
+    Shared,
+}
+
 /// One call of `ssh` with a time limit that holds for the waiting for the process and for the reading of its output.
-/// `ssh` runs in a process group of its own (nothing of the terminal's Ctrl-C and Ctrl-Z reaches it), its standard
-/// input is closed and what is not captured is dropped. When the limit has passed, or a signal that asks the tool to end
-/// cuts the wait short (`Wait::UntilSignal`), the whole group is ended, not only `ssh`: a wrapper script that leaves a
-/// process behind, holding the output, does not hold the tool up. `None` when `ssh` could not be started.
+/// Its standard input is closed and what is not captured is dropped. When the limit has passed, or a signal that asks
+/// the tool to end cuts the wait short (`Wait::UntilSignal`), `ssh` is ended, and with `Group::Own` the whole group of
+/// it: a wrapper script that leaves a process behind, holding the output, does not hold the tool up. `None` when `ssh`
+/// could not be started.
+///
+/// The tool stays single-threaded (see `pty/sys.rs`): the output is read from a non-blocking pipe between looks at the
+/// process, which is not waited for (`peek_child_nohang`) until the end, so that its number, and the number of its
+/// group, cannot be given to another process while the group is signalled.
 fn call(
     ssh: &Path,
     args: &[OsString],
     capture: Capture,
     limit: Duration,
     wait: Wait,
+    group: Group,
 ) -> Option<Call> {
-    use std::io::Read;
-    use std::sync::mpsc::{Receiver, TryRecvError, channel};
     let mut command = Command::new(ssh);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    if group == Group::Own {
+        command.process_group(0);
+    }
     match capture {
         Capture::Nothing => {}
         Capture::Stdout(_) => {
@@ -188,86 +210,94 @@ fn call(
         }
     }
     let mut child = command.spawn().ok()?;
-    let group = i32::try_from(child.id()).unwrap_or(0);
-    let start = Instant::now();
-    // The output is read by a thread of its own: a read on a pipe has no time limit. The thread passes on at most `keep`
-    // bytes (and one more, to see that there was more), reads on to the end so that `ssh` is never held up by a full
-    // pipe, and ends with the pipe. A process of another group that holds the pipe for good keeps the thread waiting;
-    // the tool does not.
-    let (keep, reader): (usize, Option<Box<dyn Read + Send>>) = match capture {
+    let Ok(pid) = sys::Pid::try_from(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let (keep, stream): (usize, Option<OwnedFd>) = match capture {
         Capture::Nothing => (0, None),
-        Capture::Stdout(keep) => (keep, child.stdout.take().map(|p| Box::new(p) as _)),
-        Capture::Stderr(keep) => (keep, child.stderr.take().map(|p| Box::new(p) as _)),
+        Capture::Stdout(keep) => (keep, child.stdout.take().map(OwnedFd::from)),
+        Capture::Stderr(keep) => (keep, child.stderr.take().map(OwnedFd::from)),
     };
-    let chunks: Option<Receiver<Vec<u8>>> = match reader {
-        None => None,
-        Some(mut pipe) => {
-            let (sender, receiver) = channel();
-            let thread = std::thread::Builder::new().spawn(move || {
-                let mut kept = 0usize;
-                let mut buffer = [0u8; 4096];
-                while let Ok(n @ 1..) = pipe.read(&mut buffer) {
-                    if kept <= keep {
-                        let part = n.min(keep + 1 - kept);
-                        kept += part;
-                        if sender.send(buffer[..part].to_vec()).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-            if thread.is_err() {
-                end_group(&mut child, group);
-                return None;
-            }
-            Some(receiver)
-        }
-    };
+    let fd = stream.as_ref().map(AsRawFd::as_raw_fd);
+    if fd.is_some_and(|fd| sys::set_nonblocking(fd).is_err()) {
+        end(&mut child, pid, group);
+        return None;
+    }
+    let start = Instant::now();
     let mut said = Vec::new();
-    let mut status = None;
-    let mut open = chunks.is_some();
+    let mut open = fd.is_some();
+    let mut ended = None;
     let in_time = loop {
-        while let Some(receiver) = chunks.as_ref().filter(|_| open) {
-            match receiver.try_recv() {
-                Ok(part) => said.extend_from_slice(&part),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => open = false,
-            }
+        if let Some(fd) = fd.filter(|_| open) {
+            open = read_some(fd, keep, &mut said);
         }
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(Some(done)) => status = Some(done),
-                Ok(None) => {}
+        if ended.is_none() {
+            match sys::peek_child_nohang(pid) {
+                Ok(Some(sys::Peek::Ended(status))) => ended = Some(status),
+                Ok(Some(sys::Peek::Stopped) | None) => {}
                 Err(_) => break false,
             }
         }
-        if status.is_some() && !open {
+        if ended.is_some() && !open {
             break true;
         }
         let cut_short = wait == Wait::UntilSignal && killed().is_some();
         if start.elapsed() >= limit || cut_short {
             break false;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        match fd.filter(|_| open) {
+            // The end of the output (every holder of the pipe gone) wakes the wait at once; the end of `ssh` is looked
+            // at again after a few milliseconds.
+            Some(fd) => {
+                let _ = sys::poll(&mut [sys::interest(fd, libc::POLLIN)], POLL_MS);
+            }
+            None => sys::sleep_ms(POLL_MS),
+        }
     };
     // Every way out but the one in which `ssh` ended and its output came to the end.
-    if !in_time {
-        end_group(&mut child, group);
+    if in_time {
+        let _ = child.wait();
+    } else {
+        end(&mut child, pid, group);
     }
     let whole = !open && said.len() <= keep;
-    said.truncate(keep);
     Some(Call {
-        success: status.is_some_and(|done| done.success()),
+        success: ended == Some(0),
         said,
         whole,
     })
 }
 
-/// End the process group of a call and the call itself. The group is signalled before `ssh` is waited for: while
-/// a process of the group is alive the number of the group is not given to another one.
-fn end_group(child: &mut std::process::Child, group: i32) {
-    let _ = crate::pty::sys::kill_group(group, crate::pty::sys::SIGKILL);
-    let _ = child.kill();
+/// How long one wait for the output or for the end of `ssh` lasts, at most, in milliseconds.
+const POLL_MS: i32 = 5;
+
+/// Read what the pipe holds now into `said` (at most one byte more than `keep`, which says that there was more) and
+/// throw the rest away, so that a full pipe never holds `ssh` up. False when the pipe has come to its end (or failed).
+fn read_some(fd: sys::Fd, keep: usize, said: &mut Vec<u8>) -> bool {
+    let mut buffer = [0u8; 4096];
+    // A bound, so that a process that writes without end cannot keep the tool from looking at its limit.
+    for _ in 0..256 {
+        match sys::read_once(fd, &mut buffer) {
+            Ok(Some(0)) | Err(_) => return false,
+            Ok(Some(n)) => {
+                let room = (keep + 1).saturating_sub(said.len());
+                said.extend_from_slice(&buffer[..n.min(room)]);
+            }
+            Ok(None) => return true,
+        }
+    }
+    true
+}
+
+/// End a call and reap it. `ssh` has not been waited for yet, so its number (and the number of its group) is still its
+/// own while it is signalled, also when it has ended already and only a process that holds the output is left.
+fn end(child: &mut Child, pid: sys::Pid, group: Group) {
+    let _ = match group {
+        Group::Own => sys::kill_group(pid, sys::SIGKILL),
+        Group::Shared => sys::kill(pid, sys::SIGKILL),
+    };
     let _ = child.wait();
 }
 
@@ -479,7 +509,8 @@ echo $$ > "$(dirname "$0")/script.pid""#;
         // Null control: without the holder the answer comes at once, long before the limit.
         let (dir2, plain) = stand_in("version-no-holder", "echo OpenSSH_9.9 >&2\nexit 0");
         let _fork = forking();
-        let limit = Duration::from_millis(700);
+        // The limit is long enough for a busy machine to start the script: its numbers are written at once.
+        let limit = Duration::from_millis(2500);
         let started = Instant::now();
         let fast = version_within(&plain, Duration::from_secs(20));
         assert_eq!(fast.as_deref(), Some("OpenSSH_9.9"));
@@ -501,13 +532,13 @@ echo $$ > "$(dirname "$0")/script.pid""#;
     }
 
     #[test]
-    fn a_call_that_is_given_up_ends_the_whole_group_of_the_call() {
+    fn a_call_that_is_given_up_ends_the_whole_group_of_the_call_but_the_one_of_ssh_dash_g() {
         let body = format!("{HOLDER}\nsleep 60");
         let (dir, version) = stand_in("group-version", &body);
         let (dir2, control_) = stand_in("group-control", &body);
         let (dir3, configuration_) = stand_in("group-config", &body);
         let _fork = forking();
-        let limit = Duration::from_millis(400);
+        let limit = Duration::from_millis(2500);
         let started = Instant::now();
         assert_eq!(version_within(&version, limit), None);
         assert!(!control(
@@ -522,14 +553,68 @@ echo $$ > "$(dirname "$0")/script.pid""#;
             None
         );
         assert!(started.elapsed() < Duration::from_secs(20));
-        for d in [&dir, &dir2, &dir3] {
+        for d in [&dir, &dir2] {
             let holder = pid_of(d, "holder.pid");
             let script = pid_of(d, "script.pid");
             assert!(holder.is_some_and(gone), "{d:?}: the process left behind");
             assert!(script.is_some_and(gone), "{d:?}: the script");
         }
+        // `ssh -G` runs in the group of the tool (Ctrl-C and the terminal work as with a shell): only `ssh` is ended,
+        // a process that it left behind is not, and the test ends it.
+        assert!(
+            pid_of(&dir3, "script.pid").is_some_and(gone),
+            "the script of ssh -G"
+        );
+        if let Some(holder) = pid_of(&dir3, "holder.pid") {
+            let _ = sys::kill(holder, sys::SIGKILL);
+            assert!(gone(holder));
+        }
         for d in [dir, dir2, dir3] {
             let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The process group of a process, as `ps` says it.
+    fn group_of(pid: &str) -> String {
+        let out = Command::new("ps")
+            .args(["-o", "pgid=", "-p", pid])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn ssh_dash_g_runs_in_the_group_of_the_tool_and_the_other_calls_in_a_group_of_their_own() {
+        // The script says which group it is in (`ps` of its own number); `-G` answers with it on stdout, `-V` on stderr.
+        let (dir, ssh) = stand_in(
+            "groups",
+            r#"g=$(ps -o pgid= -p $$ | tr -d ' ')
+echo "$g"
+echo "OpenSSH_$g" >&2"#,
+        );
+        let _fork = forking();
+        let ours = group_of(&std::process::id().to_string());
+        let limit = Duration::from_secs(20);
+        let said = configuration_within(&ssh, &[], OsStr::new("h"), limit).unwrap();
+        assert_eq!(String::from_utf8_lossy(&said).trim(), ours, "-G: ours");
+        let version = version_within(&ssh, limit).unwrap();
+        let theirs = version.trim_start_matches("OpenSSH_");
+        assert_ne!(theirs, ours, "-V: a group of its own");
+        assert!(theirs.parse::<i32>().is_ok_and(|group| group > 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_calls_of_ssh_start_no_thread() {
+        // The tool is single-threaded (`pty/sys.rs` says why); the reading of the output polls.
+        let source = include_str!("ssh.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            source.contains("std::thread::sleep"),
+            "the text is searched"
+        );
+        for word in ["thread::", "mpsc"] {
+            assert!(!code.contains(word), "{word}");
         }
     }
 
@@ -572,6 +657,8 @@ echo $$ > "$(dirname "$0")/script.pid""#;
 
     #[test]
     fn a_configuration_that_is_longer_than_the_limit_of_bytes_is_no_configuration() {
+        // The limit is a mebibyte (the output of `ssh -G` is a few kilobytes).
+        assert_eq!(CONFIG_MAX, 1024 * 1024);
         let (dir, exact) = stand_in(
             "config-exact",
             &format!("head -c {CONFIG_MAX} /dev/zero | tr '\\0' a"),

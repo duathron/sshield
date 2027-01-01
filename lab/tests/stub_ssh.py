@@ -32,7 +32,9 @@ and `SHELL` are of USER.
 
 A call with `-G` (the tool asks for the configuration before it opens a session) is answered first, in every mode: the
 call is appended to `g-calls` in STUB_DIR, STUB_G_STDERR goes to stderr, the text of the file STUB_G_OUTPUT to stdout,
-and the status is STUB_G_STATUS (default 0).
+and the status is STUB_G_STATUS (default 0). STUB_G_HANG (seconds) first starts a child that sleeps so long and
+waits for it (the pids are written to `g-pids`); STUB_G_TTY first reads a line from /dev/tty (`g-asking` says that
+it waits, the line goes to `g-tty-line`).
 
 The other calls around a session are answered too, in every mode: the login (`-fN`) is appended to `login-calls` and
 does what STUB_LOGIN says (see `login`; by default it ends with status 0), `-O check` ends with STUB_CHECK (default 0),
@@ -53,6 +55,7 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -127,6 +130,16 @@ def answer_g(directory: Path) -> int:
     with (directory / "g-calls").open("a") as calls:
         calls.write(json.dumps(sys.argv[1:]) + "\n")
     sys.stderr.write(os.environ.get("STUB_G_STDERR", ""))
+    if hang := os.environ.get("STUB_G_HANG"):
+        # Like a `Match exec` command of the configuration: a child that lives as long as this call does.
+        child = subprocess.Popen(["sleep", hang])  # noqa: S603, S607
+        (directory / "g-pids").write_text(f"{os.getpid()} {child.pid}\n")
+        child.wait()
+    if os.environ.get("STUB_G_TTY"):
+        # Like a `Match exec` command that asks the user: it reads a line from the terminal itself, not from stdin.
+        (directory / "g-asking").write_text("1")
+        with Path("/dev/tty").open() as tty_in:
+            (directory / "g-tty-line").write_text(tty_in.readline())
     given = os.environ.get("STUB_G_OUTPUT")
     if given:
         sys.stdout.write(Path(given).read_text())
