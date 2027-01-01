@@ -1,5 +1,10 @@
 mod args;
 mod bootstrap;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by the login of a later part")
+)]
+mod case;
 mod clock;
 mod handshake;
 #[cfg_attr(

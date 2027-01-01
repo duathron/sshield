@@ -42,13 +42,13 @@ pub struct Offered {
 }
 
 /// A name as `ssh` writes it in `%H`: printable ASCII without a blank, at most 255 bytes.
-fn is_host(text: &str) -> bool {
+pub(crate) fn is_host(text: &str) -> bool {
     (1..=HOST_MAX).contains(&text.len()) && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 /// A key type as `ssh` names it: letters, digits and `@ . _ -`, at most 64 bytes, and something before the suffix of a
 /// certificate. A type that this tool does not know is a type like the others.
-fn is_type(text: &str) -> bool {
+pub(crate) fn is_type(text: &str) -> bool {
     (1..=TYPE_MAX).contains(&text.len())
         && text
             .bytes()
@@ -57,7 +57,7 @@ fn is_type(text: &str) -> bool {
 }
 
 /// `SHA256:` and 43 characters of base 64 (no padding): what `ssh` prints for `%f` with its default hash.
-fn is_fingerprint(text: &str) -> bool {
+pub(crate) fn is_fingerprint(text: &str) -> bool {
     text.strip_prefix("SHA256:").is_some_and(|hash| {
         hash.len() == PRINT_LEN
             && hash
@@ -237,7 +237,7 @@ fn line_of(host: &OsStr, key_type: &OsStr, print: &OsStr) -> Option<String> {
 }
 
 /// A regular file of `uid` that others cannot write to.
-fn own_regular_file(meta: &Metadata, uid: u32) -> bool {
+pub(crate) fn own_regular_file(meta: &Metadata, uid: u32) -> bool {
     meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0
 }
 
