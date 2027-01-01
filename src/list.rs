@@ -80,6 +80,12 @@ struct Session {
     dir: PathBuf,
 }
 
+/// A character that the name of a session may hold: the one decision for the name that the tool makes (`is_session_id`)
+/// and for the word that names one (`resolve`). No `/`, so that no word is a path.
+fn is_name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')
+}
+
 /// `YYYYMMDDTHHMMSSZ-<host>-<4 hex>`: the shape that the writer gives a session (`SessionId`); anything else in a case
 /// folder (`case.json`, `hosts/`) is not a session.
 fn is_session_id(name: &str) -> bool {
@@ -98,9 +104,7 @@ fn is_session_id(name: &str) -> bool {
         && time[15] == b'Z'
         && head.first() == Some(&b'-')
         && (1..=64).contains(&host.len())
-        && host
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && host.iter().copied().all(is_name_char)
         && tail.first() == Some(&b'-')
         && tail[1..]
             .iter()
@@ -309,13 +313,9 @@ pub fn listing(store: &Path, case: Option<&CaseName>, header: bool) -> Outcome {
 /// Which session a word names: its whole name, the beginning of it (four characters at least), or `last`, the newest of
 /// all cases. The message is for the user.
 fn resolve(store: &Path, word: &std::ffi::OsStr) -> Result<Session, String> {
-    let text = word.to_str().filter(|text| {
-        !text.is_empty()
-            && !text.contains("..")
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    });
+    let text = word
+        .to_str()
+        .filter(|text| !text.is_empty() && text.bytes().all(is_name_char));
     let Some(word) = text else {
         return Err(format!(
             "shld: not the name of a session: {}",
@@ -994,14 +994,13 @@ mod tests {
         assert_eq!(find(one).unwrap().dir, late);
         // too short, unknown, empty, with a slash or two dots, not a name at all
         assert!(find("202").unwrap_err().contains("at least 4 characters"));
+        assert!(find("..").unwrap_err().contains("at least 4 characters"));
         assert!(
             find("2028")
                 .unwrap_err()
                 .contains("no session begins with 2028")
         );
-        for bad in [
-            "", "a/b", "../x", "..", "a..b", "/etc", "x y", "a\u{1b}b", "\n",
-        ] {
+        for bad in ["", "a/b", "../x", "/etc", "x y", "a\u{1b}b", "\n", "a/../b"] {
             let message = find(bad).unwrap_err();
             assert!(
                 message.starts_with("shld: not the name of a session: "),
@@ -1014,6 +1013,46 @@ mod tests {
         }
         // Null control: the same kind of word that fits is found.
         assert_eq!(find("last").unwrap().case, "acme");
+    }
+
+    #[test]
+    fn a_session_that_the_tool_made_for_a_host_with_two_dots_is_named_by_ls_last_and_its_name_alike()
+     {
+        let store = Store::new();
+        for host in ["a..b", ".."] {
+            let dir = sealed(&store, "default", host, 0, 1);
+            let name = dir.file_name().unwrap().to_os_string();
+            let text = name.to_string_lossy().to_string();
+            // `ls` lists it (one decision: the shape of the name), and all three ways to name it find it.
+            assert!(is_session_id(&text), "{text}");
+            assert!(
+                listing(&store.path(), None, false)
+                    .out
+                    .iter()
+                    .any(|l| l.contains(&text))
+            );
+            for word in [text.as_str(), "last", &text[..20]] {
+                let got = resolve(&store.path(), std::ffi::OsStr::new(word)).unwrap();
+                assert_eq!(got.id, text, "{word}");
+                assert_eq!(
+                    verification(&store.path(), std::ffi::OsStr::new(word)).code,
+                    0,
+                    "{word}"
+                );
+            }
+            // Null control: a path is no name, also when the tool made a host with dots.
+            for bad in [
+                format!("../{text}"),
+                format!("{text}/x"),
+                format!("{}/..", &text[..8]),
+            ] {
+                assert!(
+                    resolve(&store.path(), std::ffi::OsStr::new(&bad)).is_err(),
+                    "{bad}"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
