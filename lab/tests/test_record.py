@@ -538,7 +538,7 @@ def host_mark_word(s: Session) -> str:
 
 
 def test_a_host_that_sends_false_marks_and_endless_lines_cannot_grow_the_memory_or_end_the_record(tmp_path):
-    megabytes = 120  # 300 MB did not fit the 30 s of a test on a Mac; the bound is the growth, not the size
+    megabytes = 48  # more did not fit the 30 s of a test at a quarter of a CPU; the bound is the growth, not the size
     with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
         assert expect_prompt(s, WAIT_REAL), s.received
         word = host_mark_word(s)
@@ -551,24 +551,24 @@ def test_a_host_that_sends_false_marks_and_endless_lines_cannot_grow_the_memory_
             f"\\033]133;\\033\\033]133;D;{word};;1;999;x\\n'; echo false-marks-$((6*7))\r".encode()
         )
         assert s.expect(b"false-marks-42", 20), s.received
-        # 2. a mark with the right identifier that is never closed, for 24 MB
-        open_mark = f"printf '\\033]133;C;{word};;1;1;'; head -c 25165824 /dev/zero | tr '\\0' b; printf '\\007'"
+        # 2. a mark with the right identifier that is never closed, for 8 MB
+        open_mark = f"printf '\\033]133;C;{word};;1;1;'; head -c 8388608 /dev/zero | tr '\\0' b; printf '\\007'"
         s.type(f"{open_mark}; echo open-$((6*7))\r".encode())
         peak = drain(s, b"open-42", s.pid, 120)
         assert peak is not None, "the session did not go on after the open mark"
-        assert peak - base < 50 * 1024, f"the memory grew by {(peak - base) // 1024} MiB"
-        # 3. 120 MB of one line without a line end
+        assert peak - base < 24 * 1024, f"the memory grew by {(peak - base) // 1024} MiB"
+        # 3. 48 MB of one line without a line end
         s.type(f"head -c {megabytes << 20} /dev/zero | tr '\\0' a; echo; echo long-$((6*7))\r".encode())
         peak = drain(s, b"long-42", s.pid, 300)
         assert peak is not None, "the session did not go on after the long line"
-        assert peak - base < 50 * 1024, f"the memory grew by {(peak - base) // 1024} MiB"
+        assert peak - base < 24 * 1024, f"the memory grew by {(peak - base) // 1024} MiB"
         s.type(b"exit\r")
         assert s.end(30) == ("exited", 0)
     directory = the_session(tmp_path)
     events = read_events(directory)
     seal = events[-1]
     assert seal["type"] == "seal" and seal["write_errors"] == 0 and seal["dropped_bytes"] == 0, seal
-    assert seal["stream_bytes"] > (megabytes + 24) << 20
+    assert seal["stream_bytes"] > (megabytes + 8) << 20
     seal_of(directory)
 
 
