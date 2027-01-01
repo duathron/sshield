@@ -262,6 +262,14 @@ def control_bytes(nbytes: int) -> tuple[bool, str]:
     )
 
 
+def profile_of(binary: Path) -> str:
+    """`release` or `debug` from the path of the binary (`target/linux/shld` is the debug build of the container)."""
+    parts = binary.parts
+    if "release" in parts or binary.name.endswith("-release"):
+        return "release"
+    return "debug"
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="throughput.py")
     ap.add_argument("--server", choices=("loopback", "inetd"), default="loopback")
@@ -275,10 +283,14 @@ def main(argv: list[str]) -> int:
     if args.runs < 1 or args.mb < 1:
         print("throughput.py: --runs and --mb must be at least 1", file=sys.stderr)
         return 2
+    # The speed of the tool is measured on the release build: a debug build is several times slower and says nothing
+    # about what a user gets. `SHLD_BIN` names another binary (the container one); the profile is printed.
+    os.environ.setdefault("SHLD_BIN", str(Path(__file__).resolve().parent.parent / "target" / "release" / "shld"))
     if not cases.shld_binary().is_file():
         print(f"throughput.py: {cases.shld_binary()} is not a file (build it, or set SHLD_BIN)", file=sys.stderr)
         return 2
     tag = "TRIAL " if args.trial else ""
+    print(f"  binary: {cases.shld_binary()} (profile {profile_of(cases.shld_binary())})", flush=True)
     nbytes = args.mb * MB
     busy, quiet = cpu_wait(args.trial)
     if busy is not None:
