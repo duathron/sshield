@@ -115,8 +115,8 @@ because bash cuts the file at once when a start file sets `HISTFILESIZE` while `
 as the last entry of `PROMPT_COMMAND`, in a form that an alias or a function `unset` of the host does not change. At the
 start one line says `shld: shell history is NOT written on this host (--no-history); logins and audit logs still are`.
 
-If `HISTFILE` is set and read-only, or `PROMPT_COMMAND` is read-only (set or not), the promise cannot be kept. `shld` ends with status 2
-(`HISTFILE is read-only`, `PROMPT_COMMAND is read-only`).
+If `HISTFILE` is set and read-only, or `PROMPT_COMMAND` is read-only (set or not), the promise cannot be kept. `shld`
+ends with status 2 (`HISTFILE is read-only`, `PROMPT_COMMAND is read-only`).
 
 Limits:
 
@@ -177,11 +177,11 @@ The word comes first because a start file of about 17 KB sent to a `sudo` prompt
 the prompt. This was measured with `sudo` 1.9.16 and `pwfeedback`. The word alone cost none.
 
 What you type right after `shsu`, before the prompt of the new shell, is dropped: the bash reads it together with the
-word (up to the `%`), as `sudo` drops keys that were typed ahead of its password prompt. A `%` among those keys, or
-an answer that is not the word, ends the request like a fake `RDY` (see below), and you start `shsu` again. An Enter typed ahead after a `%` ends the read of the payload early: the new shell checks the
-length of what it read, and when it is short it gives the terminal back, says `shld: keys typed ahead cut the start
-short, no shell was started` and ends with status 1. No shell of root comes up, so `--ir` and `--no-history` keep their
-promise.
+word (up to the `%`), as `sudo` drops keys that were typed ahead of its password prompt. A `%` among those keys, or an
+answer that is not the word, ends the request like a fake `RDY` (see below), and you start `shsu` again. An Enter typed
+ahead after a `%` ends the read of the payload early: the new shell checks the length of what it read, and when it is
+short it gives the terminal back, says `shld: keys typed ahead cut the start short, no shell was started` and ends with
+status 1. No shell of root comes up, so `--ir` and `--no-history` keep their promise.
 
 A program that fakes `RDY` while you type the password gets nothing:
 
