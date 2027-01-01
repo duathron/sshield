@@ -109,7 +109,12 @@ impl Level {
     /// Does the mark have a number that this level takes?
     fn fits(&self, mark: &Mark) -> bool {
         let Some(cur) = self.cur else {
-            return !matches!(mark.kind, Kind::Text { .. });
+            // The first prompt of a shell below bash 4.4 comes with a `T` that has no text and no history number (there
+            // is no command before it): it is the start of the shell, not a copy of old output.
+            return match &mark.kind {
+                Kind::Text { hist, text } => hist.is_none() && text.is_empty(),
+                _ => true,
+            };
         };
         let next = cur.checked_add(1) == Some(mark.seq);
         // A command that runs (its `C` came) is closed by the next number only: a prompt with the current number cannot
@@ -632,6 +637,16 @@ mod tests {
             s
         }
 
+        /// No mark came yet: the shell is at its start.
+        fn bare() -> Shell {
+            Shell {
+                tl: Timeline::new(),
+                events: Vec::new(),
+                off: 0,
+                clock: 100,
+            }
+        }
+
         fn send(&mut self, m: Mark) {
             self.off += 10;
             self.clock += 1;
@@ -745,6 +760,44 @@ mod tests {
         ));
         s.send(d(2, 0, "/"));
         assert_eq!(cmd_list(&s.events)[0].text, None);
+    }
+
+    #[test]
+    fn the_first_prompt_of_a_shell_below_bash_4_4_comes_with_an_empty_text_and_is_no_warning() {
+        let mut s = Shell::bare();
+        // T (no number, no text), D, A, B of the first prompt; then a command as usual.
+        s.send(mark(
+            1,
+            Kind::Text {
+                hist: None,
+                text: Vec::new(),
+            },
+        ));
+        s.send(d(1, 0, "/srv"));
+        s.send(a(1, 1));
+        s.send(b(1));
+        assert!(warns(&s.events.clone()) == 0, "{:?}", s.events);
+        assert_eq!(s.tl.commands(), 0);
+        s.tl.enter(s.off, t(300));
+        s.send(mark(
+            2,
+            Kind::Text {
+                hist: Some(1),
+                text: b"ls".to_vec(),
+            },
+        ));
+        s.send(d(2, 0, "/srv"));
+        assert_eq!(cmd_list(&s.events)[0].text.as_deref(), Some("ls"));
+        // Null control: a first T that has a text (a copy of old output) is still refused with a warning.
+        let mut s = Shell::bare();
+        s.send(mark(
+            1,
+            Kind::Text {
+                hist: Some(1),
+                text: b"id -u".to_vec(),
+            },
+        ));
+        assert_eq!(warns(&s.events.clone()), 1);
     }
 
     #[test]
