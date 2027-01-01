@@ -97,7 +97,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 /// Exactly `sshield-<uid>-<8 hex digits>`, as this tool writes it.
-fn is_runtime_name(name: &str, uid: u32) -> bool {
+pub(crate) fn is_runtime_name(name: &str, uid: u32) -> bool {
     name.strip_prefix(&format!("sshield-{uid}-"))
         .is_some_and(|hex| {
             hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

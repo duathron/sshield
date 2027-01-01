@@ -2,6 +2,11 @@ mod args;
 mod bootstrap;
 mod clock;
 mod handshake;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by the login of a later part")
+)]
+mod hostkey;
 mod list;
 mod login;
 mod pty;
