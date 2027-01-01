@@ -61,7 +61,10 @@ cannot keep its promise: there is no fallback to a plain session for `--ir` and 
   command that failed, its status stands in red before the `❯`. Where bash does not count UTF-8, the signs are ASCII.
   `NO_COLOR` switches the colours off. The path, the user name and the host name are cleaned: a control character or an
   invisible one (soft hyphen, zero-width and direction marks, line and paragraph separators, the word joiner and its
-  neighbours, the byte order mark, tag characters) shows as `?` and no name runs anything. Umlauts, CJK and emoji stay.
+  neighbours, the byte order mark, tag characters) shows as `?` and no name runs anything. Umlauts, CJK and emoji stay
+  as far as the locale of the host knows them (on CentOS 7 an emoji shows as `?`). If your start files make `LC_ALL`
+  read-only, the prompt is whole all the same, but in these names every character that is not ASCII shows as `?`,
+  umlauts too. A read-only `IFS` or a read-only name like `x` in your start files changes nothing in the prompt.
 - **Comfort.** `ls` and `grep` get colour. The readline settings for coloured completion, `show-all-if-ambiguous` and
   search with the arrow keys from the start of the line are set. Your own start files, `~/.inputrc` or an alias of yours
   win over all of this. If your start files make `PS1` read-only or set it in `PROMPT_COMMAND`, your prompt stays.
@@ -74,7 +77,8 @@ cannot keep its promise: there is no fallback to a plain session for `--ir` and 
   comes, however late (one line at 10 s says that the host has not answered yet). With `--ir` or `--no-history` the
   keyboard is held until the prompt is there, for 30 s at most (then `shld` ends with status 2): a start file that asks
   a question cannot be answered. Ctrl-C is not held: it goes to the host at once, what was held is dropped, and the start
-  is over (with `--ir` or `--no-history` `shld` ends with status 2).
+  is over: with `--ir` or `--no-history` `shld` ends with status 2, without a mode the connection ends with the status
+  of `ssh` (255 measured) and there is no plain session.
 - **Fallback.** Where the start does not work, you get a normal session and one line that says why (`shld: bash cannot
   be started on this host: plain session without prompt and colours`). With `--ir` or `--no-history` there is no
   fallback: status 2.
@@ -121,7 +125,8 @@ ends with status 2 (`HISTFILE is read-only`, `PROMPT_COMMAND is read-only`).
 Limits:
 
 - A start file or a prompt command of the host that writes history by itself, to a file of its own (`HISTFILE=~/h;
-  history -a`, `history -a ~/file`), is not stopped.
+  history -a`, `history -a ~/file`), is not stopped. A `history -a` of the host in `PROMPT_COMMAND` runs before our entry
+  (which is the last one) and still writes when a file sourced in the session sets `HISTFILE`.
 - A start file that sets `HISTFILE` itself and then `HISTFILESIZE` cuts that file, as it does without the tool. This
   holds for a file that you source in the middle of the session as well: after `HISTFILE=~/.bash_history` and
   `HISTFILESIZE=...` in one sourced file the history file is cut at once, before the prompt command can take `HISTFILE`
