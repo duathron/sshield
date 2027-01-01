@@ -495,7 +495,7 @@ def test_no_arguments_is_usage_and_exit_2(tmp_path, stub_dir):
 
 
 NOT_YET = ["--facts", "--no-facts", "--no-filter"]
-SUBCOMMANDS = ["get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify"]
+SUBCOMMANDS = ["get", "put", "facts", "diff", "note", "out", "play", "report"]  # `ls` and `verify` are built
 
 
 @pytest.mark.parametrize("name", NOT_YET + SUBCOMMANDS)
@@ -516,6 +516,19 @@ def test_a_subcommand_name_is_a_host_after_double_dash_or_an_option(tmp_path, st
     assert run.returncode == 0
     assert calls(tmp_path) == ["N"]
     assert read_report(tmp_path, int((tmp_path / "calls").read_text().split()[1])).args == [b"--", b"get", b"ls"]
+
+
+@pytest.mark.parametrize("name", ["ls", "verify"])
+@pytest.mark.parametrize("before", [["--"], ["-p", "22"], ["-l", "someone"]])
+def test_ls_and_verify_are_a_host_when_they_are_not_the_first_word(tmp_path, stub_dir, name, before):
+    """Null control for the commands `ls` and `verify`: only as the first word they are commands. Without a terminal a
+    host name alone runs `ssh` as it is, with the arguments as given."""
+    run = tool([*before, name], tmp_path, stub_dir)
+    assert run.returncode == 0, run
+    assert calls(tmp_path) == ["N"]
+    assert read_report(tmp_path, int((tmp_path / "calls").read_text().split()[1])).args == [
+        a.encode() for a in [*before, name]
+    ]
 
 
 def test_a_host_that_a_session_does_not_support_ends_with_exit_2_and_does_not_show_the_name(tmp_path):

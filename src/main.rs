@@ -2,6 +2,7 @@ mod args;
 mod bootstrap;
 mod clock;
 mod handshake;
+mod list;
 mod login;
 mod pty;
 mod receipt;
@@ -56,6 +57,8 @@ fn main() -> ExitCode {
             pass_through(&args, note)
         }
         Plan::Session(request) => session(&args, &request),
+        Plan::List { case } => list::ls(case.as_ref()),
+        Plan::Verify { session } => list::verify_command(&session),
     }
 }
 

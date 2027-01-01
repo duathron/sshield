@@ -21,6 +21,10 @@ pub enum Plan {
     PassThrough,
     /// An interactive session of our own.
     Session(Request),
+    /// `shld ls [--case NAME]`: the sessions of the store, oldest first.
+    List { case: Option<CaseName> },
+    /// `shld verify SESSION`: check one record. The word is not looked at here (a name, a beginning of one, `last`).
+    Verify { session: OsString },
 }
 
 /// The arguments of a session.
@@ -60,8 +64,8 @@ const NOT_YET_OPTIONS: [&str; 3] = ["--facts", "--no-facts", "--no-filter"];
 /// What these own options ask of the host: a session that stays with the user, which `ssh` run as it is cannot give.
 const NEEDS_SESSION: &str =
     "an interactive session on a terminal, and this command line runs plain ssh";
-const SUBCOMMANDS: [&str; 10] = [
-    "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+const SUBCOMMANDS: [&str; 8] = [
+    "get", "put", "facts", "diff", "note", "out", "play", "report",
 ];
 
 const USAGE: &str = "usage: shld [options] [user@]host [command]";
@@ -185,6 +189,12 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
     if args.is_empty() {
         return Plan::Usage(USAGE.to_string());
     }
+    // `ls` and `verify` are commands only as the very first word; anywhere else they are a host or a command for it.
+    match args.first().and_then(|first| first.to_str()) {
+        Some("ls") => return read_list(&args[1..]),
+        Some("verify") => return read_verify(&args[1..]),
+        _ => {}
+    }
     let s = scan(args);
     if let Some(name) = s.not_yet {
         return Plan::Usage(format!("shld: {name} is not available yet"));
@@ -219,16 +229,50 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
     })
 }
 
+const LIST_USAGE: &str = "usage: shld ls [--case NAME]";
+const VERIFY_USAGE: &str = "usage: shld verify SESSION";
+
+/// The words after `ls`: nothing, or `--case NAME`.
+fn read_list(rest: &[OsString]) -> Plan {
+    let case = |name: Option<&OsString>| match read_case_name(name.map(OsString::as_os_str)) {
+        Ok(case) => Plan::List { case: Some(case) },
+        Err(message) => Plan::Usage(message),
+    };
+    match rest {
+        [] => Plan::List { case: None },
+        [option] if option == "--case" => case(None),
+        [option, name] if option == "--case" => case(Some(name)),
+        _ => Plan::Usage(LIST_USAGE.to_string()),
+    }
+}
+
+/// The words after `verify`: exactly one, the session.
+fn read_verify(rest: &[OsString]) -> Plan {
+    match rest {
+        [session] => Plan::Verify {
+            session: session.clone(),
+        },
+        _ => Plan::Usage(VERIFY_USAGE.to_string()),
+    }
+}
+
 /// The case of the record: `--case NAME`, else `default`; or the message that refuses it.
 fn read_case(s: &Scan) -> Result<CaseName, String> {
     match s.case.as_slice() {
         [] => Ok(CaseName::default_case()),
-        [None] => Err("shld: --case needs a name".to_string()),
-        [Some(name)] => name.to_str().and_then(CaseName::new).ok_or_else(|| {
+        [name] => read_case_name(name.as_deref()),
+        _ => Err("shld: --case was given twice".to_string()),
+    }
+}
+
+/// The name after `--case`, or the message that refuses it.
+fn read_case_name(name: Option<&OsStr>) -> Result<CaseName, String> {
+    match name {
+        None => Err("shld: --case needs a name".to_string()),
+        Some(name) => name.to_str().and_then(CaseName::new).ok_or_else(|| {
             "shld: --case needs a name of letters a-z, digits, . _ and -, at most 64 characters, not starting with . _ or -"
                 .to_string()
         }),
-        _ => Err("shld: --case was given twice".to_string()),
     }
 }
 
@@ -832,7 +876,7 @@ mod tests {
     #[test]
     fn a_subcommand_counts_only_as_the_very_first_argument() {
         for name in [
-            "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+            "get", "put", "facts", "diff", "note", "out", "play", "report",
         ] {
             let message = format!("shld: {name} is not available yet");
             assert_eq!(plan(&[name]), usage(&message), "{name}");
@@ -847,6 +891,126 @@ mod tests {
         }
         assert_eq!(plan(&["getx"]), session(&[], "getx"));
         assert_eq!(plan(&["GET"]), session(&[], "GET"));
+    }
+
+    fn list(case: Option<&str>) -> Plan {
+        Plan::List {
+            case: case.map(|name| CaseName::new(name).unwrap()),
+        }
+    }
+
+    fn verify(session: &str) -> Plan {
+        Plan::Verify {
+            session: OsString::from(session),
+        }
+    }
+
+    #[test]
+    fn ls_lists_all_cases_or_one() {
+        assert_eq!(plan(&["ls"]), list(None));
+        assert_eq!(
+            plan(&["ls", "--case", "acme-0142"]),
+            list(Some("acme-0142"))
+        );
+        // Null control: a name that fits is taken as it is, one that does not is refused with the reason of `--case`.
+        let bad = "shld: --case needs a name of letters a-z, digits, . _ and -, at most 64 characters, not starting with . _ or -";
+        for name in ["Acme", "a/b", "", "-x", ".x", "a b", &"a".repeat(65)] {
+            assert_eq!(plan(&["ls", "--case", name]), usage(bad), "{name:?}");
+        }
+        assert_eq!(plan(&["ls", "--case"]), usage("shld: --case needs a name"));
+        assert_eq!(
+            plan(&["ls", "--case", "a", "b"]),
+            usage("usage: shld ls [--case NAME]")
+        );
+        for words in [
+            vec!["ls", "acme"],
+            vec!["ls", "--case=acme"],
+            vec!["ls", "--plain"],
+            vec!["ls", "-v"],
+            vec!["ls", "web01"],
+            vec!["ls", "--", "--case", "a"],
+        ] {
+            assert_eq!(
+                plan(&words),
+                usage("usage: shld ls [--case NAME]"),
+                "{words:?}"
+            );
+        }
+        // The same name in the case of a session is the same rule.
+        assert_eq!(
+            plan(&["--case", "Acme", "web01"]),
+            usage(bad),
+            "one rule for `ls --case` and a session"
+        );
+    }
+
+    #[test]
+    fn verify_takes_one_word_and_does_not_read_it() {
+        assert_eq!(plan(&["verify", "last"]), verify("last"));
+        assert_eq!(
+            plan(&["verify", "20270101T101500Z-web01-7f3a"]),
+            verify("20270101T101500Z-web01-7f3a")
+        );
+        // What the word is, is the business of the code that looks for the session.
+        assert_eq!(plan(&["verify", "../x"]), verify("../x"));
+        assert_eq!(plan(&["verify", "-x"]), verify("-x"));
+        assert_eq!(plan(&["verify", ""]), verify(""));
+        assert_eq!(plan(&["verify"]), usage("usage: shld verify SESSION"));
+        assert_eq!(
+            plan(&["verify", "a", "b"]),
+            usage("usage: shld verify SESSION")
+        );
+    }
+
+    #[test]
+    fn ls_and_verify_are_a_host_anywhere_but_the_first_word() {
+        for name in ["ls", "verify"] {
+            assert_eq!(plan(&["--", name]), session(&[], name), "{name}");
+            assert_eq!(
+                plan(&["-p", "22", name]),
+                session(&["-p", "22"], name),
+                "{name}"
+            );
+            assert_eq!(
+                plan(&["-l", "x", name]),
+                session(&["-l", "x"], name),
+                "{name}"
+            );
+            assert_eq!(plan(&["web01", name]), Plan::PassThrough, "{name}");
+            assert_eq!(plan(&["--plain", name]), Plan::PassThrough, "{name}");
+            assert_eq!(
+                plan(&["--no-record", name]),
+                recorded_on(name, false),
+                "{name}"
+            );
+            // Other case and other spelling: a host.
+            let upper = name.to_uppercase();
+            assert_eq!(plan(&[&upper]), session(&[], &upper), "{upper}");
+            assert_eq!(
+                plan(&[&format!("{name}x")]),
+                session(&[], &format!("{name}x"))
+            );
+        }
+        assert_eq!(
+            plan(&["--case", "acme", "ls"]),
+            Plan::Session(Request {
+                ssh_args: vec![],
+                host: OsString::from("ls"),
+                modes: Modes::default(),
+                record: true,
+                case: CaseName::new("acme").unwrap(),
+            })
+        );
+    }
+
+    fn recorded_on(host: &str, record: bool) -> Plan {
+        Plan::Session(Request {
+            ssh_args: vec![],
+            host: OsString::from(host),
+            modes: Modes::default(),
+            record,
+            case: CaseName::default_case(),
+        })
     }
 
     #[test]
