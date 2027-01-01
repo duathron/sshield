@@ -453,3 +453,20 @@ def test_ctrl_z_in_the_root_shell_does_what_it_does_under_sudo_i(tmp_path: Path)
             assert re.search(r"\[1\]\+? +Stopped +sleep 32", jobs), jobs
         # Null control: the first shell is not stopped by what happened below it.
         assert r.say("echo alive").count("alive") >= 1
+
+
+@pytest.mark.parametrize("word", ["local", "return"])
+def test_a_function_of_the_host_with_the_name_of_a_builtin_that_shsu_uses_does_not_change_it(tmp_path: Path, word: str):
+    """`shsu` is a function read before the start files; the builtins in it are called as `builtin`, so that a function
+    of the host with their name does not get into the way (the word `builtin` itself is the accepted limit)."""
+    with session(tmp_path, sudo="nopasswd") as r:
+        r.say(f"{word}() {{ echo HOSTRAN-$((1+1)); }}")
+        assert "HOSTRAN-2" not in r.say("shsu x 2>&1; echo st=$?"), "usage line and status 2"
+        r.type('shsu; echo "st=$?"\r')
+        assert r.prompt(30)
+        r.type("exit 7\r")
+        assert r.wait(b"st=7", 15), clean(r.seen()[-400:])
+        assert r.prompt(15)
+        assert b"HOSTRAN-2" not in r.seen()
+        # Null control: the same function, called by hand, does print.
+        assert "HOSTRAN-2" in r.say(word)

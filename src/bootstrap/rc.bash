@@ -40,12 +40,12 @@ __shld_no() {
 # Without a start file of the host in the way: a function read here, before any of them runs, and the programs by
 # their name through `builtin command`.
 shsu() {
-    local __shld_u= __shld_b __shld_p __shld_k
+    builtin local __shld_u= __shld_b __shld_p __shld_k
     if (($# == 2)) && [[ $1 == -u && -n $2 && $2 != -* ]]; then
         __shld_u=$2
     elif (($# != 0)); then
         builtin printf 'usage: shsu [-u NAME]\n' >&2
-        return 2
+        builtin return 2
     fi
     builtin printf -v __shld_b '%04x%04x%04x%04x%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
     __shld_p=${__shld_part//$__shld_ph/$__shld_b}
@@ -57,17 +57,16 @@ shsu() {
     fi
     __shld_k=$?
     builtin printf '\033]7711;%s;END\a' "$__shld_m"
-    return "$__shld_k"
+    builtin return "$__shld_k"
 }
 # Prompt, colours and readline are a function that is read before any start file runs, so that no alias of the host
 # reaches it. Each builtin is called with `builtin`, so that a function of the host with its name does not either (the
-# text of `$(...)` is read again when it runs: there `"builtin"` is quoted against an alias). The options and the IFS of
-# the host come back at the end.
+# text of `$(...)` is read again when it runs: there `"builtin"` is quoted against an alias). The options of the host
+# come back at the end. Nothing here needs a value of IFS (every expansion that matters is quoted or an assignment), so
+# the IFS of the host, read-only or not, is left as it is: an assignment to a read-only name would end this whole start.
 __shld_main() {
     __shld_f=$-
-    __shld_i=${IFS+s}$IFS
     builtin set +eux
-    IFS=$' \t\n'
     # --no-history: the history file of the host (the default, or the one a start file named) is read into memory, so
     # that arrow up finds it, and HISTFILE goes again; PROMPT_COMMAND gets `"builtin" unset HISTFILE` as its last
     # entry, also when the host has none. The entry is quoted and uses `builtin`, so that an alias or a function
@@ -82,7 +81,7 @@ __shld_main() {
         # A PROMPT_COMMAND that cannot be assigned, set or not, has no place for the entry: refuse. It is tried in a
         # command substitution, the same way in every bash (`declare -p` shows nothing for a read-only variable that is
         # not set in bash 3.2; a failed assignment in a plain subshell stops the whole start there).
-        if [[ $("builtin" eval 'PROMPT_COMMAND=x; printf w' 2>/dev/null) != w ]]; then
+        if [[ $("builtin" eval 'PROMPT_COMMAND=x; "builtin" printf w' 2>/dev/null) != w ]]; then
             __shld_no promptcmd 'PROMPT_COMMAND is read-only'
         fi
         # The entry is there whether the host has a PROMPT_COMMAND or not, so that a file that is read later in the
@@ -105,13 +104,14 @@ __shld_main() {
     # subshell ends with the status it was given, so `$?` after it is the one of the command before.
     # A name that goes into the prompt (the directory, the user, the host) is cleaned in two steps, both in a subshell. First
     # `[:print:]` in the locale of the user: control characters and bytes that are no character become `?`. That class
-    # lets the Unicode format characters through, which show nothing or reorder the line: the soft hyphen, the Arabic
-    # letter mark, the Mongolian vowel separator, the zero-width, direction and separator characters (U+200B to U+200F,
-    # U+2028 to U+202E), the word joiner and the isolates and shapes (U+2060 to U+206F), the byte order mark, the
-    # interlinear annotations (U+FFF9 to U+FFFB) and the tag characters (U+E0000 to U+E007F). `__shld_bad` is the one list
-    # of them, as patterns of the bytes of their UTF-8 form, so the second step sets `LC_ALL=C` (in the subshell: the
-    # locale of the user stays) and each one becomes a single `?`. The brackets are quoted, or the assignment would be
-    # a pathname expansion. No program is run.
+    # lets through the Unicode characters that show nothing or reorder the line: the soft hyphen, the Arabic letter mark,
+    # the Mongolian vowel separator, the zero-width, direction and separator characters (U+200B to U+200F, U+2028 to
+    # U+202E), the word joiner and the isolates and shapes (U+2060 to U+206F), the byte order mark, the interlinear
+    # annotations (U+FFF9 to U+FFFB) and the tag characters (U+E0000 to U+E007F). `__shld_bad` is the one list of exactly
+    # these, the ones that reorder the line or have no width and that the README names; it is not the list of all format
+    # characters (some others stay, and the README says which). The list is patterns of the bytes of their UTF-8 form, so
+    # the second step sets `LC_ALL=C` (in the subshell: the locale of the user stays) and each one becomes a single `?`.
+    # The brackets are quoted, or the assignment would be a pathname expansion. No program is run.
     __shld_bad=(
         $'\xc2\xad'
         $'\xd8\x9c'
@@ -122,18 +122,22 @@ __shld_main() {
         $'\xef\xbf''['$'\xb9'-$'\xbb'']'
         $'\xf3\xa0''['$'\x80'$'\x81'']''?'
     )
+    # The cleaning, as text for `eval` (the user and the host name) and for the prompt: the two variables `__shld_v` and
+    # `__shld_w` go through both steps. The second step needs `LC_ALL=C`; a host that made `LC_ALL` read-only does not
+    # allow it (`declare -p` shows nothing for a read-only variable that is not set in bash 3.2, so it is tried, in a
+    # command substitution like `PROMPT_COMMAND` below). Then every character that is not ASCII becomes `?` instead: the
+    # umlauts are lost on such a host, nothing else.
+    if [[ $("builtin" eval 'LC_ALL=C; "builtin" printf w' 2>/dev/null) == w ]]; then
+        __shld_cl='__shld_v=${__shld_v//[![:print:]]/?};__shld_w=${__shld_w//[![:print:]]/?};LC_ALL=C;for __shld_k in "${__shld_bad[@]}";do __shld_v=${__shld_v//$__shld_k/?};__shld_w=${__shld_w//$__shld_k/?};done'
+    else
+        __shld_cl='__shld_v=${__shld_v//[![:print:]]/?};__shld_w=${__shld_w//[![:print:]]/?};__shld_v=${__shld_v//[![:ascii:]]/?};__shld_w=${__shld_w//[![:ascii:]]/?}'
+    fi
     __shld_x=$(
-        u=${USER:-${LOGNAME:-?}}
-        h=${HOSTNAME:-?}
-        h=${h%%.*}
-        u=${u//[![:print:]]/?}
-        h=${h//[![:print:]]/?}
-        LC_ALL=C
-        for x in "${__shld_bad[@]}"; do
-            u=${u//$x/?}
-            h=${h//$x/?}
-        done
-        "builtin" printf '%s\n%s' "$u" "$h"
+        __shld_v=${USER:-${LOGNAME:-?}}
+        __shld_w=${HOSTNAME:-?}
+        __shld_w=${__shld_w%%.*}
+        "builtin" eval "$__shld_cl"
+        "builtin" printf '%s\n%s' "$__shld_v" "$__shld_w"
     )
     __shld_u=${__shld_x%%$'\n'*}
     __shld_h=${__shld_x#*$'\n'}
@@ -157,12 +161,14 @@ __shld_main() {
         __shld_bottom=$__shld_s_bottom
         __shld_arrow=$__shld_s_arrow
     fi
-    __shld_d='$(s=$?;p=${PWD-};p=${p//[![:print:]]/?};h=${HOME-};h=${h//[![:print:]]/?};LC_ALL=C;for x in "${__shld_bad[@]}";do p=${p//$x/?};h=${h//$x/?};done;[[ -n $h && ( $p == "$h" || $p == "$h"/* ) ]]&&p="~${p#"$h"}";"builtin" printf %s "$p";"builtin" exit $s)'
-    # A read-only PS1 keeps the prompt of the host: an assignment to it would stop this whole file, so it is looked up.
+    __shld_d='$(__shld_s=$?;__shld_v=${PWD-};__shld_w=${HOME-};'$__shld_cl';[[ -n $__shld_w && ( $__shld_v == "$__shld_w" || $__shld_v == "$__shld_w"/* ) ]]&&__shld_v="~${__shld_v#"$__shld_w"}";"builtin" printf %s "$__shld_v";"builtin" exit "$__shld_s")'
+    # The subscript of `__shld_sp` is quoted: in bash 3.2 it is split by the IFS of the host, and an IFS of digits would
+    # make the status an empty subscript (no red status). A read-only PS1 keeps the prompt of the host: an assignment to it
+    # would stop this whole file, so it is looked up.
     __shld_t=$("builtin" declare -p PS1 2>/dev/null)
     __shld_t=${__shld_t#declare -}
     if [[ ${__shld_t%% *} != *r* ]]; then
-        PS1=$__shld_wf$__shld_top$__shld_wo' '$__shld_wu'${__shld_u}'$__shld_wo$__shld_wf@$__shld_wo$__shld_wh'${__shld_h}'$__shld_wo'  '$__shld_wp$__shld_d$__shld_wo'\n'$__shld_wf$__shld_bottom$__shld_wo'${__shld_sp[$?]-'$__shld_wa'$?'$__shld_wo' }'$__shld_wr$__shld_arrow$__shld_wo' '
+        PS1=$__shld_wf$__shld_top$__shld_wo' '$__shld_wu'${__shld_u}'$__shld_wo$__shld_wf@$__shld_wo$__shld_wh'${__shld_h}'$__shld_wo'  '$__shld_wp$__shld_d$__shld_wo'\n'$__shld_wf$__shld_bottom$__shld_wo'${__shld_sp["$?"]-'$__shld_wa'$?'$__shld_wo' }'$__shld_wr$__shld_arrow$__shld_wo' '
         # A host that exports PS1 would hand our text to every shell below this one, where `__shld_u` is not set.
         builtin export -n PS1
     fi
@@ -183,7 +189,7 @@ __shld_main() {
     __shld_t=${INPUTRC:-~/.inputrc}
     [[ -r $__shld_t ]] || __shld_t=/etc/inputrc
     __shld_o=
-    if [[ -r $__shld_t ]]; then IFS= builtin read -r -d '' __shld_o < "$__shld_t"; fi
+    if [[ -r $__shld_t ]]; then builtin read -r -d '' __shld_o < "$__shld_t"; fi
     for __shld_d in colored-stats colored-completion-prefix show-all-if-ambiguous mark-symlinked-directories; do
         # Readline takes blanks before `set` and between `set` and the name.
         __shld_x=$'\n[[:blank:]]*set[[:blank:]]+'$__shld_d
@@ -197,12 +203,11 @@ __shld_main() {
     for __shld_d in '\e[B' '\eOB'; do
         [[ $__shld_o == *'"'"$__shld_d"'"'* ]] && builtin bind "\"$__shld_d\": history-search-forward" 2>/dev/null
     done
-    builtin unset __shld_x __shld_c_user __shld_c_host __shld_c_path __shld_c_frame __shld_c_alarm __shld_c_off __shld_s_top __shld_s_top_ascii __shld_s_bottom __shld_s_bottom_ascii __shld_s_arrow __shld_s_arrow_ascii __shld_wf __shld_wu __shld_wh __shld_wp __shld_wa __shld_wo __shld_wr __shld_top __shld_bottom __shld_arrow __shld_t __shld_d __shld_o
-    case $__shld_i in s*) IFS=${__shld_i#s} ;; *) builtin unset IFS ;; esac
+    builtin unset __shld_x __shld_c_user __shld_c_host __shld_c_path __shld_c_frame __shld_c_alarm __shld_c_off __shld_s_top __shld_s_top_ascii __shld_s_bottom __shld_s_bottom_ascii __shld_s_arrow __shld_s_arrow_ascii __shld_wf __shld_wu __shld_wh __shld_wp __shld_wa __shld_wo __shld_wr __shld_top __shld_bottom __shld_arrow __shld_t __shld_d __shld_o __shld_cl
     case $__shld_f in *e*) builtin set -e ;; esac
     case $__shld_f in *u*) builtin set -u ;; esac
     case $__shld_f in *x*) builtin set -x ;; esac
-    builtin unset __shld_f __shld_i
+    builtin unset __shld_f
     if [[ $__shld_nh == 1 ]]; then
         builtin printf 'shld: shell history is NOT written on this host (--no-history); logins and audit logs still are\n'
     fi
@@ -216,12 +221,15 @@ __shld_main() {
         elif ! "builtin" type -P tmux >/dev/null 2>&1; then
             builtin printf 'shld: tmux is missing on this host: session without it\n'
         else
-            if "builtin" command tmux has-session -t "=$__shld_tmux" >/dev/null 2>&1; then __shld_x=existing; else __shld_x=new; fi
+            # The name is compared with the whole lines of the list: `has-session -t =NAME` is unknown to tmux 1.8, and
+            # `-t NAME` alone takes a session that only begins with it.
+            __shld_t=$("builtin" command tmux list-sessions -F '#{session_name}' 2>/dev/null)
+            if [[ $'\n'$__shld_t$'\n' == *$'\n'"$__shld_tmux"$'\n'* ]]; then __shld_x=existing; else __shld_x=new; fi
             builtin printf 'shld: tmux session %s (%s): keeps running on this host until you end it\n' "$__shld_tmux" "$__shld_x"
             "builtin" command tmux new-session -A -s "$__shld_tmux" || builtin printf 'shld: tmux ended with status %s\n' "$?"
         fi
     fi
-    builtin unset __shld_hf __shld_x __shld_2
+    builtin unset __shld_hf __shld_x __shld_t __shld_2
     builtin unset -f __shld_main __shld_no
 }
 # Said when the login shell is another one.

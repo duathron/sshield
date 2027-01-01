@@ -193,7 +193,7 @@ def test_tmux_does_nothing_in_the_second_shell_no_call_and_no_line(tmp_path: Pat
     # that was not there is removed (this test made it).
     old = (tool.read_bytes(), tool.stat().st_mode & 0o7777) if tool.exists() else None
     try:
-        tool.write_text(f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in has-session) exit 1;; esac\nexit 0\n')
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in list-sessions) exit 1;; esac\nexit 0\n')
         tool.chmod(0o755)
         with session(tmp_path / "s", "--tmux", "wk") as r:
             first_calls = lines(log)

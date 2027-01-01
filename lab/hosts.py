@@ -541,8 +541,11 @@ def check_no_history(cx: Ctx) -> list[str]:
 
 def check_tmux(cx: Ctx) -> list[str]:
     """`--tmux lab`: the first command is `tmux new-session -A -s lab`; detached, the shell of the tool is back, the
-    session is on the host, and the client ends with the status that was typed."""
+    session is on the host, and the client ends with the status that was typed. A session `labx` (whose name only
+    begins with ours) is there first and changes nothing: the line says `new`. The second run says `existing`: an old
+    tmux (centos7: 1.8) knows no `has-session -t =lab`, so the name is compared with the list of sessions."""
     problems: list[str] = []
+    cx.c.sh("tmux new-session -d -s labx", user=cx.user)
     with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
         cl.wait("tmux", lambda s: any(re.match(r"\[lab\] 0:", line) for line in s.lines))
         cl.line("echo in-tmux-$((6*7))")
@@ -556,6 +559,14 @@ def check_tmux(cx: Ctx) -> list[str]:
         cl.line("tmux ls")
         cl.wait("session list", lambda s: any(x.startswith("lab: 1 windows") for x in s.lines))
         problems += check_exit7(cx, cl)
+    with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
+        cl.wait("tmux again", lambda s: any(re.match(r"\[lab\] 0:", line) for line in s.lines))
+        cl.type("\x02")
+        cl.type("d")
+        s = cl.wait("detached again", lambda s: "[detached" in s.text and at_prompt(cx.signs)(s))
+        line = "shld: tmux session lab (existing): keeps running on this host until you end it"
+        if line not in s.lines:
+            problems.append(f"the second run does not say existing: {shown(s)}")
     return problems
 
 

@@ -513,18 +513,25 @@ def test_tmux_when_the_last_shell_ends_the_session_ends_and_the_prompt_of_the_to
         leave(s.host)
 
 
-def fake_tmux(directory: Path, has_status: int = 1, new_status: int = 0) -> tuple[Path, Path]:
-    """A `tmux` that writes down its calls: (the directory for `PATH`, the file of the calls)."""
+def fake_tmux(directory: Path, sessions: tuple[str, ...] = (), new_status: int = 0) -> tuple[Path, Path]:
+    """A `tmux` that writes down its calls: (the directory for `PATH`, the file of the calls). It has the sessions
+    `sessions`; like the real one it lists them by `list-sessions` only, and fails when there is none. An old tmux (1.8)
+    knows no `has-session -t =NAME`, so the stand-in does not answer it either."""
+    listing = "".join(f"{name}\\n" for name in sessions)
     bin_dir = directory / "fakebin"
     bin_dir.mkdir()
     log = directory / "calls"
     script = bin_dir / "tmux"
+    listed = "exit 0" if sessions else "echo no server running >&2; exit 1"
     script.write_text(
-        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in has-session) exit {has_status};; '
-        f"new-session) exit {new_status};; esac\nexit 0\n"
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in list-sessions) printf "{listing}"; {listed};; '
+        f"has-session) exit 9;; new-session) exit {new_status};; esac\nexit 0\n"
     )
     script.chmod(0o755)
     return bin_dir, log
+
+
+LISTING = "list-sessions -F #{session_name}"
 
 
 def calls_of(log: Path) -> list[str]:
@@ -560,18 +567,42 @@ def test_without_tmux_the_option_nothing_starts_tmux_and_with_it_the_two_calls_a
                 == 1
             )
             leave(s.host)
-        assert calls_of(log) == ["has-session -t =w4", "new-session -A -s w4"]
+        assert calls_of(log) == [LISTING, "new-session -A -s w4"]
 
 
 def test_tmux_says_existing_when_the_session_is_there_and_names_a_status_when_tmux_fails(tmp_path: Path):
-    bin_dir, log = fake_tmux(tmp_path, has_status=0, new_status=3)
+    bin_dir, log = fake_tmux(tmp_path, sessions=("w0", "w5", "w9"), new_status=3)
     with with_fake(case_for("--tmux", "w5"), tmp_path, bin_dir) as s:
         text = rc.clean_text(s.host.buf)
         assert "shld: tmux session w5 (existing): keeps running on this host until you end it" in text
         assert "shld: tmux ended with status 3" in text
         assert "(new)" not in text
         leave(s.host)
-    assert calls_of(log) == ["has-session -t =w5", "new-session -A -s w5"]
+    assert calls_of(log) == [LISTING, "new-session -A -s w5"]
+
+
+@pytest.mark.parametrize(
+    ("sessions", "kind"),
+    [
+        (("w8",), "existing"),
+        (("a", "w8", "b"), "existing"),  # in the middle of the list
+        (("w8x",), "new"),  # a session whose name only begins with the name
+        (("xw8",), "new"),  # ... or only ends with it
+        (("w", "w88", "8"), "new"),
+        ((), "new"),  # no server: the list fails
+    ],
+)
+def test_tmux_compares_the_name_with_whole_lines_of_the_list_without_a_second_program(
+    sessions: tuple[str, ...], kind: str, tmp_path: Path
+):
+    """An old tmux knows no `has-session -t =NAME`; so the name is compared with `list-sessions -F` (centos7: 1.8)."""
+    bin_dir, log = fake_tmux(tmp_path, sessions=sessions)
+    with with_fake(case_for("--tmux", "w8"), tmp_path, bin_dir) as s:
+        text = rc.clean_text(s.host.buf)
+        assert f"shld: tmux session w8 ({kind}): keeps running on this host until you end it" in text
+        assert "no server running" not in text, "the error of the listing is not for the user"
+        leave(s.host)
+    assert calls_of(log) == [LISTING, "new-session -A -s w8"]
 
 
 def test_tmux_inside_tmux_says_so_and_does_not_call_it(tmp_path: Path):
@@ -586,7 +617,7 @@ def test_tmux_inside_tmux_says_so_and_does_not_call_it(tmp_path: Path):
     # Null control: the same host outside of tmux starts it.
     with with_fake(case_for("--tmux", "w6"), tmp_path, bin_dir) as s:
         leave(s.host)
-    assert calls_of(log) == ["has-session -t =w6", "new-session -A -s w6"]
+    assert calls_of(log) == [LISTING, "new-session -A -s w6"]
 
 
 def test_tmux_missing_on_the_host_says_so_and_the_session_goes_on_without_it(tmp_path: Path):
