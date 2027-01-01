@@ -203,7 +203,8 @@ def test_a_session_ends_with_a_receipt_and_its_record_is_listed_and_verified(tmp
     # verify takes that word, or `last`, or a beginning of it; the seal is the one of the receipt
     for word in (fields[0], "last", fields[0][:12]):
         verdict = run_plain(["verify", word], env)
-        assert (verdict.returncode, verdict.stdout) == (0, f"sealed, intact\nseal {seal.group(1)}\n"), (word, verdict)
+        want = f"sealed, intact\nsession {directory.name}\nseal {seal.group(1)}\n"
+        assert (verdict.returncode, verdict.stdout) == (0, want), (word, verdict)
     # null control: one changed byte of the output is found, with its own exit status and no seal line
     raw = directory / "stream.raw"
     data = bytearray(raw.read_bytes())
@@ -310,7 +311,10 @@ def test_a_session_that_is_killed_is_unsealed_and_the_list_and_the_check_say_so(
     listed = run_plain(["ls"], env)
     assert listed.stdout.split()[-1] == "unsealed", listed
     verdict = run_plain(["verify", directory.name], env)
-    assert (verdict.returncode, verdict.stdout) == (3, "unsealed (ended abruptly), chain intact\n"), verdict
+    assert (verdict.returncode, verdict.stdout) == (
+        3,
+        f"unsealed (ended abruptly), chain intact\nsession {directory.name}\n",
+    ), verdict
     assert verdict.stderr == ""
 
 
