@@ -346,6 +346,7 @@ def test_null_control_without_the_option_the_same_prompt_commands_do_set_histfil
 READ_ONLY = {
     "HISTFILE": ("HISTFILE=~/.bash_history\nreadonly HISTFILE\n", "histfile"),
     "PROMPT_COMMAND": ("PROMPT_COMMAND='true'\nreadonly PROMPT_COMMAND\n", "promptcmd"),
+    "PROMPT_COMMAND not set": ("readonly PROMPT_COMMAND\n", "promptcmd"),
 }
 
 
@@ -369,11 +370,10 @@ def test_a_read_only_histfile_or_prompt_command_makes_the_rc_say_no_instead_of_u
     "profile",
     [
         "readonly HISTFILE\n",  # read-only and not set: nothing can write the history file with it
-        "readonly PROMPT_COMMAND\n",  # read-only and not set: no prompt command of the host can bring HISTFILE back
         "HISTFILE=~/.bash_history\nPROMPT_COMMAND='true'\n",  # null control: set, not read-only
     ],
 )
-def test_the_promise_holds_when_the_variable_is_read_only_but_not_set_and_the_shell_comes_up(profile: str):
+def test_the_promise_holds_when_histfile_is_read_only_but_not_set_and_the_shell_comes_up(profile: str):
     files = {".bash_history": HISTORY, ".bash_profile": profile}
     with session(case_for("--no-history"), files=files, env=NO_HISTFILE, aged=OLD_TIME) as s:
         before = snapshot(s.home / ".bash_history")
@@ -882,6 +882,7 @@ def refused_run(base: Path, profile: str, timeout: float = 20) -> tuple[tuple[st
     [
         ("HISTFILE=~/.bash_history\nreadonly HISTFILE\n", "HISTFILE is read-only"),
         ("PROMPT_COMMAND=true\nreadonly PROMPT_COMMAND\n", "PROMPT_COMMAND is read-only"),
+        ("readonly PROMPT_COMMAND\n", "PROMPT_COMMAND is read-only"),
         ("exit 0\n", "the channel closed before the start was complete"),
     ],
 )

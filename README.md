@@ -115,7 +115,7 @@ because bash cuts the file at once when a start file sets `HISTFILESIZE` while `
 as the last entry of `PROMPT_COMMAND`, in a form that an alias or a function `unset` of the host does not change. At the
 start one line says `shld: shell history is NOT written on this host (--no-history); logins and audit logs still are`.
 
-If `HISTFILE` or a `PROMPT_COMMAND` that is set is read-only, the promise cannot be kept. `shld` ends with status 2
+If `HISTFILE` is set and read-only, or `PROMPT_COMMAND` is read-only (set or not), the promise cannot be kept. `shld` ends with status 2
 (`HISTFILE is read-only`, `PROMPT_COMMAND is read-only`).
 
 Limits:

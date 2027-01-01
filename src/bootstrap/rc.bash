@@ -71,31 +71,31 @@ __shld_main() {
     # --no-history: the history file of the host (the default, or the one a start file named) is read into memory, so
     # that arrow up finds it, and HISTFILE goes again; PROMPT_COMMAND gets `"builtin" unset HISTFILE` as its last
     # entry, also when the host has none. The entry is quoted and uses `builtin`, so that an alias or a function
-    # `unset` of the host does not reach it. If either variable is read-only the promise cannot be kept: say so (the
-    # tool ends the session) and stop here.
+    # `unset` of the host does not reach it. If HISTFILE is set and read-only, or PROMPT_COMMAND cannot be assigned,
+    # the promise cannot be kept: say so (the tool ends the session) and stop here.
     if [[ $__shld_nh == 1 ]]; then
         __shld_hf=${HISTFILE-$__shld_hf}
         builtin unset HISTFILE 2>/dev/null
         if [[ -n ${HISTFILE+set} ]]; then
             __shld_no histfile 'HISTFILE is read-only'
         fi
-        __shld_x=$("builtin" declare -p PROMPT_COMMAND 2>/dev/null)
-        __shld_x=${__shld_x#declare -}
-        __shld_x=${__shld_x%% *}
-        if [[ -n ${PROMPT_COMMAND+set} && $__shld_x == *r* ]]; then
+        # A PROMPT_COMMAND that cannot be assigned, set or not, has no place for the entry: refuse. It is tried in a
+        # command substitution, the same way in every bash (`declare -p` shows nothing for a read-only variable that is
+        # not set in bash 3.2; a failed assignment in a plain subshell stops the whole start there).
+        if [[ $("builtin" eval 'PROMPT_COMMAND=x; printf w' 2>/dev/null) != w ]]; then
             __shld_no promptcmd 'PROMPT_COMMAND is read-only'
         fi
         # The entry is there whether the host has a PROMPT_COMMAND or not, so that a file that is read later in the
-        # session cannot bring HISTFILE back. (Read-only and not set: nothing can be put there, and nothing of the host
-        # runs either.) An array runs entry by entry from bash 5.1 on; before that only the first entry runs, and it is
-        # the text that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash) after the text of the
-        # host, which may end in `;` or a comment.
-        if [[ $__shld_x != *r* ]]; then
-            if [[ $__shld_x == *a* ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
-                PROMPT_COMMAND+=('"builtin" unset HISTFILE')
-            else
-                PROMPT_COMMAND=$PROMPT_COMMAND$'\n\n"builtin" unset HISTFILE'
-            fi
+        # session cannot bring HISTFILE back. An array runs entry by entry from bash 5.1 on; before that only the first
+        # entry runs, and it is the text that `$PROMPT_COMMAND` gives. A new line (two, if the text ends in a backslash)
+        # after the text of the host, which may end in `;` or a comment.
+        __shld_x=$("builtin" declare -p PROMPT_COMMAND 2>/dev/null)
+        __shld_x=${__shld_x#declare -}
+        __shld_x=${__shld_x%% *}
+        if [[ $__shld_x == *a* ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
+            PROMPT_COMMAND+=('"builtin" unset HISTFILE')
+        else
+            PROMPT_COMMAND=$PROMPT_COMMAND$'\n\n"builtin" unset HISTFILE'
         fi
         if [[ -n $__shld_hf && -r $__shld_hf ]]; then builtin history -r "$__shld_hf"; fi
     fi
