@@ -465,7 +465,9 @@ def test_the_escape_character_comes_from_ssh_dash_G(tmp_path):
     with run_tool(other, ["web01"], mode="echo", env_extra=env) as s:
         session_up(s)
         s.type(b"~\x1a")
-        assert wait_for(lambda: (other / "typed.hex").read_text().split() == ["7e", "1a"], 5), "ssh must see `~^Z`"
+        assert wait_for(
+            lambda: (other / "typed.hex").exists() and (other / "typed.hex").read_text().split() == ["7e", "1a"], 5
+        ), "ssh must see `~^Z`"
         s.type(b"q")
         assert s.end() == ("exited", 0)
 

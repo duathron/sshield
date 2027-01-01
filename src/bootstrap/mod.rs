@@ -1085,7 +1085,8 @@ mod tests {
         assert!(part.find("NO:pipe") < part.find("stty"));
         // The plain `bash_part` ends the shell.
         let plain = bash_part(&id(0x44), 1234, false, false).unwrap();
-        assert!(plain.contains(r#"NO:pipe\001"; exit 1; }"#), "{plain}");
+        // (`\x7d` is the closing brace: a brace in a string would confuse the text scan of lab/tests/test_source_rules.py)
+        assert!(plain.contains("NO:pipe\\001\"; exit 1; \x7d"), "{plain}");
         assert!(!plain.contains("SHELL"));
         // A second shell says it in one line on the error output, and ends with status 1: no root shell that looks started.
         let second = bash_part(&id(0x44), 1234, false, true).unwrap();
@@ -1110,10 +1111,13 @@ mod tests {
         ] {
             let command = text(&made(&m, Depth::None));
             // Inside the double quotes of `sh`, so `"` and `$` carry a backslash.
-            let inside = r#"NO:pipe\\001\"; exec \"\${SHELL:-/bin/sh}\" -l; }"#;
-            assert_eq!(command.contains(inside), login, "{command}");
+            // (The closing brace of the group is written as a character code: a lone brace in a string would confuse the
+            // text scan of lab/tests/test_source_rules.py.)
+            let close = char::from(0x7d);
+            let inside = format!(r#"NO:pipe\\001\"; exec \"\${{SHELL:-/bin/sh}}\" -l; {close}"#);
+            assert_eq!(command.contains(&inside), login, "{command}");
             assert_eq!(
-                command.contains(r#"NO:pipe\\001\"; exit 1; }"#),
+                command.contains(&format!(r#"NO:pipe\\001\"; exit 1; {close}"#)),
                 !login && !m.ir
             );
         }

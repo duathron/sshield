@@ -9,15 +9,31 @@ red.
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 import pytest
+from test_record import the_session
 from test_shsu import _host_name, session  # noqa: F401  (`_host_name` is an autouse fixture of that module)
 
 pytestmark = pytest.mark.timeout(90)
 
 MARK = re.compile(rb"\x1b\]133;([A-Z]);([0-9a-f]{32});([0-9a-f]*);([^\x07\x1b]*)\x07")
 B2 = re.compile(r"__shld_sub=([0-9a-f]{32})")
+
+
+def stream(r) -> bytes:
+    """What the host sent, with its marks: the tool takes the valid marks out of what the terminal gets, the record
+    (`stream.raw`) holds them. Taken once the record has written what it held (it waits 250 ms for more)."""
+    path = the_session(r.dir) / "stream.raw"
+    last, end = -1, time.monotonic() + 10
+    while time.monotonic() < end:
+        size = path.stat().st_size if path.exists() else 0
+        if size == last:
+            break
+        last = size
+        time.sleep(0.4)
+    return path.read_bytes()
 
 
 def marks(data: bytes) -> list[tuple[str, bytes, bytes]]:
@@ -34,19 +50,19 @@ def requests(r) -> list[str]:
 def test_the_login_shell_names_no_shell_and_each_shell_of_shsu_its_own_request(tmp_path: Path):
     with session(tmp_path, sudo="nopasswd") as r:
         r.say("echo login")
-        a = len(r.seen())
+        a = len(stream(r))
         r.into(password=None)
         r.say("echo second")
-        b = len(r.seen())
+        b = len(stream(r))
         r.into("shsu", password=None)  # `shsu` in `shsu`
         r.say("echo third")
-        c = len(r.seen())
+        c = len(stream(r))
         r.out_of()
         r.say("echo back in the second")
-        d = len(r.seen())
+        d = len(stream(r))
         r.out_of()
         r.say("echo back in the login shell")
-        seen = r.seen()
+        seen = stream(r)
         ids = requests(r)
         assert len(ids) == 2 and ids[0] != ids[1], ids
         first, second = (i.encode() for i in ids)
@@ -69,9 +85,9 @@ def test_the_login_shell_names_no_shell_and_each_shell_of_shsu_its_own_request(t
 def test_a_value_of_the_host_that_is_not_32_hex_digits_does_not_make_a_second_shell(tmp_path: Path, value: str):
     with session(tmp_path, sudo="nopasswd", host_env={"__shld_sub": value}) as r:
         r.say("echo a")
-        shells = {s for _, _, s in marks(r.seen())}
+        shells = {s for _, _, s in marks(stream(r))}
         assert shells == {b""}, (value, shells)
-        assert marks(r.seen()), "no marks at all"
+        assert marks(stream(r)), "no marks at all"
         # `UP` came: the tool treats the shell as the first one.
         assert r.say("echo ${__shld_sub-gone}").count("gone") >= 1
 
@@ -79,5 +95,5 @@ def test_a_value_of_the_host_that_is_not_32_hex_digits_does_not_make_a_second_sh
 def test_null_control_a_value_of_32_hex_digits_does_make_a_second_shell_that_names_it(tmp_path: Path):
     word = "0123456789abcdef" * 2
     with session(tmp_path, sudo="nopasswd", host_env={"__shld_sub": word}) as r:
-        shells = {s for _, _, s in marks(r.seen())}
+        shells = {s for _, _, s in marks(stream(r))}
         assert shells == {word.encode()}, shells
