@@ -346,7 +346,7 @@ def rule_lab_count(t: Tree) -> list[str]:
         bad.append("lab-count: lab-macos.sh does not count the junit file of each worker after the workers ended")
     if '[ "$rc" -eq 0 ]' not in t.mac or "state=RED" not in t.mac:
         bad.append("lab-count: lab-macos.sh does not take the exit code of each worker")
-    if 'if wait "$p"; then echo 0 >"$work/rc-$done"; else echo $? >"$work/rc-$done"; fi' not in t.mac:
+    if 'if wait "$p"; then echo 0 >"$work/rc-$n"; else echo $? >"$work/rc-$n"; fi' not in t.mac:
         bad.append("lab-count: lab-macos.sh does not wait for each worker on its own")
     if 'if [ "$bad" -gt 0 ]; then\n    echo "lab-macos.sh: FAILED' not in t.mac:
         bad.append("lab-count: lab-macos.sh does not end red when a worker is red")
@@ -527,7 +527,7 @@ SHA_RE = re.compile(r"(uses: actions/checkout@)[0-9a-f]{40}")
 CHECK_NEEDS = "needs: [rust, linux-tests, linux-lab, macos-tests, macos-lab]"
 JOB_HEAD = "    timeout-minutes: 15\n"
 LINUX_SHARDS_LINE = 'shards: ["1/6 2/6 3/6", "4/6 5/6 6/6"]'
-MAC_WAIT = 'if wait "$p"; then echo 0 >"$work/rc-$done"; else echo $? >"$work/rc-$done"; fi'
+MAC_WAIT = 'if wait "$p"; then echo 0 >"$work/rc-$n"; else echo $? >"$work/rc-$n"; fi'
 LINUX_PYTEST = "python3 -m pytest -p no:cacheprovider --timeout=30 --junitxml=/tmp/junit.xml $PYTEST_ARGS $files"
 LINUX_COUNT = "python3 -I scripts/junit_count.py /tmp/junit.xml"
 LINUX_PAR = '"sh scripts/ci-linux.sh matrix" "sh scripts/ci-linux.sh runs"'
@@ -678,7 +678,7 @@ NULL_CONTROLS = [
     (
         rule_lab_count,
         "macos: exit code of the workers ignored",
-        lambda: mac(MAC_WAIT, 'wait "$p" || true; echo 0 >"$work/rc-$done"'),
+        lambda: mac(MAC_WAIT, 'wait "$p" || true; echo 0 >"$work/rc-$n"'),
     ),
     (rule_lab_count, "macos: exit code not read", lambda: mac('[ "$rc" -eq 0 ]', "true")),
     (
