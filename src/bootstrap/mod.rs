@@ -916,6 +916,7 @@ mod tests {
             assert!(part.contains(r#"[ $__shld_n -lt 200 ] ||"#), "{part}");
             assert!(part.contains("__shld_n=$((__shld_n+1))"));
             assert!(part.contains("sleep 0.01;"));
+            assert!(part.contains("__shld_n=0; until [ -s /dev/fd/3 ]"));
             // The last shell: the line on 3, the text on 4, and no start file from a process substitution any more.
             assert!(part.ends_with(&format!(
                 r#"{mark}exec bash --rcfile /dev/fd/3 -i 4< <(printf %s "$p")"#

@@ -56,7 +56,9 @@ cannot keep its promise: there is no fallback to a plain session for `--ir` and 
 - **The start.** On a host with bash and `base64`, the session ends at a bash that `shld` starts. The start file for it
   comes over the same channel. Nothing is written on the host. The bash reads the start files of a login shell as `sshd`
   would (`/etc/profile`, then the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`). It shows the message of
-  the day first, unless `~/.hushlogin` exists.
+  the day first, unless `~/.hushlogin` exists. A bash 3 on a system that reports no size for a pipe (every bash 3 on
+  Linux) cannot take the start file this way: you get the plain session with a line that says why; with `--no-history`
+  the session ends with status 2. A bash 3 on macOS works.
 - **The prompt.** It has two lines, `╭─ user@host  ~/path` and `╰─❯`, in colour (root: user name and `❯` in red). After a
   command that failed, its status stands in red before the `❯`. Where bash does not count UTF-8, the signs are ASCII.
   `NO_COLOR` switches the colours off. The path, the user name and the host name are cleaned: a control character or an
