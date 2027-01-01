@@ -483,8 +483,6 @@ pub struct Handshake {
     leaked: bool,
     acked: bool,
     up: bool,
-    /// The host runs its own shell (`NO`, or the wait is over): the keyboard is free.
-    plain: bool,
     notice: bool,
     outcome: Outcome,
     /// `UP` came after `ACK`: a request of `shsu` counts from now on.
@@ -515,7 +513,6 @@ impl Handshake {
             leaked: false,
             acked: false,
             up: false,
-            plain: false,
             notice: false,
             outcome: Outcome::Running,
             up_seen: false,
@@ -554,7 +551,7 @@ impl Handshake {
                 }
             };
         }
-        let silent = self.request == Request::Open && !self.typed && !self.plain;
+        let silent = self.request == Request::Open && !self.typed;
         if silent && *ending == Ending::Exit(255) && connected() {
             return Next::PlainSession(line(&format!(
                 "the host did not accept the start command, opening a plain session without prompt and colours{}",
@@ -806,7 +803,6 @@ impl Handshake {
 
     fn on_ready(&mut self, now: Instant, turn: &mut Turn) {
         match self.request {
-            Request::Open if self.plain => {}
             Request::Open if self.leaked => {
                 self.fail("the host answered after you typed", turn);
             }
@@ -836,7 +832,6 @@ impl Handshake {
             return;
         }
         self.request = Request::Done;
-        self.plain = true;
         self.holding = false;
         self.release_held(turn);
         if !self.notice {
@@ -917,7 +912,7 @@ impl Hook for Handshake {
             }
             return;
         }
-        if self.request == Request::Open && !self.plain {
+        if self.request == Request::Open {
             // The keyboard was let go before the host answered: this goes to whatever runs there.
             self.leaked = true;
             self.late_notice(turn);
@@ -931,7 +926,7 @@ impl Hook for Handshake {
         if self.closed() {
             return;
         }
-        let open = self.request == Request::Open && !self.plain;
+        let open = self.request == Request::Open;
         if open && self.promise.is_none() {
             if self.holding && now >= self.start + HOLD_TIME {
                 self.holding = false;
@@ -960,7 +955,7 @@ impl Hook for Handshake {
         let mut at = self.marks.deadline();
         let mut earliest = |t: Instant| at = Some(at.map_or(t, |old| old.min(t)));
         if !self.closed() {
-            let open = self.request == Request::Open && !self.plain;
+            let open = self.request == Request::Open;
             if open && self.promise.is_none() {
                 if self.holding {
                     earliest(self.start + HOLD_TIME);
@@ -1302,6 +1297,25 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_that_ends_with_st_gives_back_every_byte_after_it_once() {
+        let tail = b"after\x1b[0m done";
+        // Bodies of length 2 (UP) and longer (NO:x, unknown): the end is found by the position of ESC, not by a fixed size.
+        for body in ["UP", "NO:x", "ZZZZZ", "NO:abcdefgh"] {
+            // Whole, and cut at every byte: the terminal gets exactly the tail, none lost, none twice.
+            let total = format!("\x1b]7711;{};{body}\x1b\\", rig(None).mark).len() + tail.len();
+            for cut in 0..=total {
+                let mut r = rig(None);
+                let mut all = format!("\x1b]7711;{};{body}\x1b\\", r.mark).into_bytes();
+                all.extend_from_slice(tail);
+                let (a, b) = all.split_at(cut);
+                let mut got = r.out(a, ms(1)).terminal;
+                got.extend(r.out(b, ms(2)).terminal);
+                assert_eq!(got, tail, "{body} cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
     fn a_mark_with_the_right_identifier_and_an_unknown_body_is_kept_from_the_terminal_and_does_nothing()
      {
         let mut r = rig(None);
@@ -1542,7 +1556,7 @@ mod tests {
         let mut r = rig(None);
         let bad = format!("\x01SHD:{}:NO:A;B\x01", r.ready).into_bytes();
         assert_eq!(r.out(&bad, ms(1)), Turn::default());
-        assert!(!r.h.plain);
+        assert_eq!(r.h.request, Request::Open);
     }
 
     #[test]
