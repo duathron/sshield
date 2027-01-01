@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from pty_host import Host, capture, clean, host_env, needs_login_shell
-from test_shsu import FAIL_LINE, session
+from test_shsu import FAIL_LINE, LAB, session
 
 WORD = "0123456789abcdef0123456789abcdef"
 SECOND = re.compile(r"^__shld_part='(.*)'$", re.MULTILINE)
@@ -106,4 +106,34 @@ def test_a_percent_sign_among_the_keys_fails_closed_and_the_next_shsu_works(tmp_
         shown = clean(r.seen()[begin:])
         assert "X19zaGxk" not in shown and "__shld_part" not in shown and "command not found" not in shown
         r.into("shsu", password=None)  # and nothing is left over: it works
+        r.out_of()
+
+
+def _histories(r) -> dict[str, bytes | None]:  # noqa: ANN001
+    """The history files that a root shell of the run could write: the one the host names, and /root's in the lab."""
+    files = [r.history_of_user()] + ([Path("/root/.bash_history")] if LAB else [])
+    return {str(p): p.read_bytes() if p.exists() else None for p in files}
+
+
+@pytest.mark.parametrize("options", [(), ("--no-history",)], ids=["plain", "no-history"])
+def test_a_percent_sign_and_an_enter_typed_ahead_start_no_shell_and_the_history_stays(tmp_path: Path, options):
+    """The Enter makes the payload read of the new shell end at once (the terminal turns it into a newline): what it
+    read is short, so that shell must not start. Without the length check it came up as a bare root bash."""
+    with session(tmp_path, *options, sudo="nopasswd") as r:
+        who = r.value("$EUID:$USER")
+        before = _histories(r)
+        begin = len(r.seen())
+        r.type("shsu\rx%\r")
+        if LAB:  # macOS drops typed-ahead keys when the terminal goes raw: there the read simply times out
+            assert r.wait(b"keys typed ahead cut the start short", 20), clean(r.seen()[begin:])
+        else:
+            assert r.wait(b"unexpected ready signal", 20), clean(r.seen()[begin:])
+        assert r.prompt(30), clean(r.seen()[begin:])
+        assert r.value("$?") == "1"  # the status of `shsu`
+        assert r.value("$EUID:$USER") == who, "no new shell: still the first one"
+        shown = clean(r.seen()[begin:])
+        assert "X19zaGxk" not in shown and "__shld_part" not in shown and "command not found" not in shown
+        assert _histories(r) == before, "no shell of root came up and went: no history was written"
+        r.into("shsu", password=None)  # nothing is left over: the next one works
+        assert r.value("$EUID") == ("0" if LAB else who.split(":")[0])
         r.out_of()

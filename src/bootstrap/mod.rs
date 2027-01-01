@@ -301,8 +301,11 @@ pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool, second: bool) -> io
         String::new()
     };
     let give_up = r#"{ stty "$s"; exit 1; }"#;
+    // The payload read also ends at a newline, which the terminal makes of an Enter that was typed ahead, so what it gave
+    // may be short: then the terminal comes back, one line says why, and no shell starts.
+    let cut = r#"{ stty "$s"; printf "shld: keys typed ahead cut the start short, no shell was started\n" >&2; exit 1; }"#;
     let get = format!(
-        r#"s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; IFS= read -r -t {READ_SECONDS} -d % w || {give_up}; printf "\001SHD:{b}:OK:%s\001" "${{w: -32}}"; IFS= read -r -t {READ_SECONDS} -n {length} r || {give_up}; p=$(printf %s "$r" | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; "#
+        r#"s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; IFS= read -r -t {READ_SECONDS} -d % w || {give_up}; printf "\001SHD:{b}:OK:%s\001" "${{w: -32}}"; IFS= read -r -t {READ_SECONDS} -n {length} r || {give_up}; [ ${{#r}} -eq {length} ] || {cut}; p=$(printf %s "$r" | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; "#
     );
     let start = if ir {
         format!(
@@ -337,7 +340,7 @@ fn clean_environment(session: &Id) -> String {
 }
 
 /// The choice of the shell, in one place. In this order: a trial start of bash (`bash --norc -c :`, because `command -v`
-/// finds a bash that is locked or broken),`base64`, `/dev/fd` (without it bash would make a named pipe in `/tmp` for `<(…)`).
+/// finds a bash that is locked or broken), `base64`, `/dev/fd` (without it bash would make a named pipe in `/tmp` for `<(…)`).
 /// The first that fails gives its name as the reason, `NO:bash`, `NO:base64` or `NO:fd`. After that the login shell of
 /// the user runs; with `ir` or `no_history` nothing runs, because their promise cannot be kept without this bash.
 /// `SSHIELD_SESSION` is exported to every shell that this command starts. Both starts of bash have `--norc`: a bash built
@@ -752,6 +755,15 @@ mod tests {
             // Every read has a time limit, and a failed read gives the terminal back and ends with status 1.
             assert_eq!(part.matches("read -r -t 6 -d % w").count(), 1);
             assert_eq!(part.matches("read -r -t 6 -n 00001234 r").count(), 1);
+            // A read that ended early (a newline or a `%` that was typed ahead) is not a payload: the part gives up.
+            assert_eq!(
+                part.matches(r#"[ ${#r} -eq 00001234 ] || { stty "$s"; printf "shld: keys typed ahead cut the start short, no shell was started\n" >&2; exit 1; }"#)
+                    .count(),
+                1,
+                "{part}"
+            );
+            assert!(at("-n 00001234 r") < at("${#r} -eq 00001234"));
+            assert!(at("${#r} -eq 00001234") < at("base64 -d"));
             assert!(!part.contains("-n 32"));
             assert_eq!(part.matches(r#"|| { stty "$s"; exit 1; }"#).count(), 2);
             assert!(part.contains("__shld_sub=1"));
@@ -809,6 +821,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn no_bash_of_the_tool_reads_the_bashrc_of_the_host_for_its_own_start() {
         // A bash built with `SSH_SOURCE_BASHRC` reads `~/.bashrc` for `bash -c` when `sshd` started it.

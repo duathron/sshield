@@ -69,9 +69,10 @@ __shld_main() {
     builtin set +eux
     IFS=$' \t\n'
     # --no-history: the history file of the host (the default, or the one a start file named) is read into memory, so
-    # that arrow up finds it, and HISTFILE goes again; PROMPT_COMMAND gets `"builtin" unset HISTFILE` as
-    # its last entry (also when the host has none) (quoted and with `builtin`, so that an alias or a function `unset` of the host does not reach it). If
-    # either is read-only the promise cannot be kept: say so (the tool ends the session) and stop here.
+    # that arrow up finds it, and HISTFILE goes again; PROMPT_COMMAND gets `"builtin" unset HISTFILE` as its last
+    # entry, also when the host has none. The entry is quoted and uses `builtin`, so that an alias or a function
+    # `unset` of the host does not reach it. If either variable is read-only the promise cannot be kept: say so (the
+    # tool ends the session) and stop here.
     if [[ $__shld_nh == 1 ]]; then
         __shld_hf=${HISTFILE-$__shld_hf}
         builtin unset HISTFILE 2>/dev/null
