@@ -330,6 +330,9 @@ it: keep it separately).
 - The timeline comes from marks that the shell on the host sends. Root on the host can forge them, and so can a program
   of your user that reads the output of the session (`script`, `tmux`) and learns the current mark. The raw bytes and the
   local times stay. The mark carries an identifier that is in `stream.raw`: it is worth nothing after the session.
+- The receipt states what the tool did itself (what it sent, what it asked the host to start). Numbers that come from the
+  host are named so: `N commands (host report)` and `the host reported N requests for a shell with sudo (shsu)`. A host
+  that knows the mark word can make these numbers larger; the receipt never says that `sudo` ran.
 - A command line that the shell keeps out of its history (`HISTCONTROL=ignoreboth`: a leading space or a repeat) is in
   the timeline with the text `null`. On bash 4.2 (CentOS 7) the start of a command comes from the Enter key, not from a
   mark.

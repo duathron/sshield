@@ -180,7 +180,7 @@ def test_a_session_ends_with_a_receipt_and_its_record_is_listed_and_verified(tmp
     )
     assert code == 0, text
     receipt = text[text.index("shld     web01") :].replace("\r\n", "\n")
-    assert re.match(r"shld     web01  \d\d:\d\d:\d\d  [23] commands\n", receipt), receipt
+    assert re.match(r"shld     web01  \d\d:\d\d:\d\d  [23] commands \(host report\)\n", receipt), receipt
     for line in (
         "host     sshield files: none written by design",
         "         sshield processes: not checked",
@@ -224,7 +224,7 @@ def test_a_session_that_is_not_recorded_says_so_in_the_receipt_and_leaves_nothin
     code, text = run_on_terminal(["--no-record", "web01"], env, [b"echo a\r", b"exit 0\r"])
     assert code == 0, text
     receipt = receipt_of(text)
-    assert re.match(r"shld     web01  \d\d:\d\d:\d\d  2 commands\n", receipt), receipt
+    assert re.match(r"shld     web01  \d\d:\d\d:\d\d  2 commands \(host report\)\n", receipt), receipt
     assert receipt.endswith("record   not recorded (--no-record)\n"), receipt
     assert "seal" not in receipt and "/sshield/" not in receipt, receipt
     assert sessions(env) == []

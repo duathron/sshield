@@ -124,8 +124,8 @@ fn lines(f: &Facts) -> Vec<Line> {
 fn counted(f: &Facts) -> String {
     match f.coverage {
         Coverage::None { .. } => "no commands counted".to_string(),
-        _ if f.commands == 1 => "1 command".to_string(),
-        _ => format!("{} commands", f.commands),
+        _ if f.commands == 1 => "1 command (host report)".to_string(),
+        _ => format!("{} commands (host report)", f.commands),
     }
 }
 
@@ -155,8 +155,8 @@ fn visible(f: &Facts) -> Vec<Line> {
         .filter_map(|p| match p.needs {
             Needs::Always => Some(p.name.to_string()),
             Needs::Ir => f.modes.ir.then(|| format!("{} (--ir)", p.name)),
-            // A request of `shsu` is counted after `UP`: the shell started `sudo` for it.
-            Needs::Shsu => (f.up && f.shsu > 0).then(|| format!("{} (shsu)", p.name)),
+            // Whether `sudo` ran is not known to the tool: a request is a report of the host, said below.
+            Needs::Shsu => None,
             // Whether `tmux` started is not reported by the host: it has a line of its own below.
             Needs::Tmux | Needs::Bash3 => None,
         })
@@ -171,6 +171,17 @@ fn visible(f: &Facts) -> Vec<Line> {
         out.push(warning(
             "",
             format!("shld asked the host to start: {programs}; whether they ran is not known"),
+        ));
+    }
+    // What the host reported is named as such: a program of the same user on the host can send it too.
+    if f.up && f.shsu > 0 {
+        out.push(line(
+            "",
+            format!(
+                "the host reported {} request{} for a shell with sudo (shsu); not checked",
+                f.shsu,
+                if f.shsu == 1 { "" } else { "s" }
+            ),
         ));
     }
     // A host with bash 3 is not known to the tool; `--ir` is refused there, so with it no program of this kind ran.
@@ -350,7 +361,7 @@ mod tests {
     fn a_normal_session_has_exactly_these_lines() {
         assert_eq!(
             plain(&Modes::default()),
-            "shld     web01  00:41:12  37 commands\n\
+            "shld     web01  00:41:12  37 commands (host report)\n\
              host     sshield files: none written by design\n\
              \x20        sshield processes: not checked\n\
              visible  to the system owner: login records, shell history (kept as the host keeps it)\n\
@@ -398,7 +409,13 @@ mod tests {
             Some(&closed(Some([1; 32]), 0, 0)),
             false,
         );
-        assert!(shsu.contains("head, sudo (shsu)\n"), "{shsu}");
+        assert!(!shsu.contains("sudo (shsu)\n"), "{shsu}");
+        assert!(
+            shsu.contains(
+                "the host reported 2 requests for a shell with sudo (shsu); not checked\n"
+            ),
+            "{shsu}"
+        );
         // Null control: the bash 3 program is never a plain claim.
         assert!(text.contains("may also have been started: sleep"), "{text}");
         assert!(!text.contains("head, sleep"), "{text}");
@@ -455,7 +472,17 @@ mod tests {
                         assert_eq!(text.contains("started on the host:"), up, "{why}");
                         assert_eq!(text.contains("asked the host to start:"), !up, "{why}");
                         // `sudo` only for a request of `shsu` that the shell took, so only when it is up.
-                        assert_eq!(text.contains("sudo (shsu)"), up && shsu > 0, "{why}");
+                        assert!(
+                            !text.contains(
+                                "started on the host: sh, bash, base64, stty, head, sudo"
+                            ),
+                            "{why}"
+                        );
+                        assert_eq!(
+                            text.contains("the host reported 2 requests"),
+                            up && shsu > 0,
+                            "{why}"
+                        );
                         // `env` is asked for with `--ir`, in both.
                         assert_eq!(text.contains("env (--ir)"), ir, "{why}");
                         // `tmux` is never among the programs that started.
@@ -562,7 +589,7 @@ mod tests {
             "{text}"
         );
         // the rest is the receipt of a recorded session
-        assert!(text.starts_with("shld     web01  00:41:12  37 commands\nhost     sshield files: none written by design\n"));
+        assert!(text.starts_with("shld     web01  00:41:12  37 commands (host report)\nhost     sshield files: none written by design\n"));
     }
 
     #[test]
@@ -720,7 +747,7 @@ mod tests {
             false,
         );
         assert!(
-            text.starts_with("shld     web01  00:00:00  1 command\n"),
+            text.starts_with("shld     web01  00:00:00  1 command (host report)\n"),
             "{text}"
         );
     }
@@ -906,7 +933,7 @@ mod tests {
             false,
         );
         assert!(
-            text.starts_with("shld     we\\x1b[31mb\\n01  00:00:00  1 command\n"),
+            text.starts_with("shld     we\\x1b[31mb\\n01  00:00:00  1 command (host report)\n"),
             "{text}"
         );
     }
