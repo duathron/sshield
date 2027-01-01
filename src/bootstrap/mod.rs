@@ -29,7 +29,8 @@ const READ_SECONDS: u32 = 6;
 /// machine and more than 8 s on a slow one (each look starts `sleep`).
 const PIPE_SECONDS: u32 = 5;
 
-/// The variable that tells the rc of a shell that it is a second one (`shsu`). The rc takes it out of the environment.
+/// The variable that tells the rc of a shell that it is a second one (`shsu`); its value is the identifier of the request
+/// (`B2`), which the marks of that shell name. The rc takes it out of the environment.
 const SECOND_MARK: &str = "__shld_sub";
 
 /// The `PATH` of the clean environment of `--ir`.
@@ -354,11 +355,11 @@ fn bash_part_then(
     );
     let start = if ir {
         format!(
-            r#"exec env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" TERM="$TERM" LANG="$LANG" SSH_CONNECTION="$SSH_CONNECTION" SSHIELD_SESSION="$SSHIELD_SESSION" PATH={CLEAN_PATH} {SECOND_MARK}=1 ENV=/dev/fd/3 bash --posix -i 3< <(printf %s "$p")"#
+            r#"exec env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" TERM="$TERM" LANG="$LANG" SSH_CONNECTION="$SSH_CONNECTION" SSHIELD_SESSION="$SSHIELD_SESSION" PATH={CLEAN_PATH} {SECOND_MARK}={b} ENV=/dev/fd/3 bash --posix -i 3< <(printf %s "$p")"#
         )
     } else {
         format!(
-            r#"if {four}; then {SECOND_MARK}=1 ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; {SECOND_MARK}=1 {BASH3_EXEC}"#
+            r#"if {four}; then {SECOND_MARK}={b} ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; {SECOND_MARK}={b} {BASH3_EXEC}"#
         )
     };
     Ok(format!("{lead}{refuse}{get}{start}"))
@@ -410,6 +411,61 @@ fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::
         r#"exec sh -c '{path}SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash --norc -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash --norc -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
     ))
 }
+
+/// The programs that the start command, the bash part of `shsu` and the rc start on the host, and when. One table, so
+/// that the receipt can say under `visible` what a host with a process log sees; a test compares it with the text of the
+/// command, the bash parts and the rc. Builtins of `sh` and bash (`printf`, `read`, `exec`, `command`) are not programs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the receipt prints the table (T3a, task 5)")
+)]
+pub struct HostProgram {
+    pub name: &'static str,
+    pub when: &'static str,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the receipt prints the table (T3a, task 5)")
+)]
+pub const HOST_PROGRAMS: &[HostProgram] = &[
+    HostProgram {
+        name: "sh",
+        when: "always: the command is one `sh -c`",
+    },
+    HostProgram {
+        name: "bash",
+        when: "always: a trial start, then the shell itself",
+    },
+    HostProgram {
+        name: "base64",
+        when: "always: decodes the payload",
+    },
+    HostProgram {
+        name: "stty",
+        when: "always: raw mode while the payload is read",
+    },
+    HostProgram {
+        name: "head",
+        when: "first login: reads the payload",
+    },
+    HostProgram {
+        name: "sleep",
+        when: "bash 3 only: waits for the start file",
+    },
+    HostProgram {
+        name: "env",
+        when: "--ir only: clean environment",
+    },
+    HostProgram {
+        name: "sudo",
+        when: "shsu only",
+    },
+    HostProgram {
+        name: "tmux",
+        when: "--tmux only",
+    },
+];
 
 #[cfg(test)]
 mod tests {
@@ -811,7 +867,7 @@ mod tests {
             assert!(at("${#r} -eq 00001234") < at("base64 -d"));
             assert!(!part.contains("-n 32"));
             assert_eq!(part.matches(r#"|| { stty "$s"; exit 1; }"#).count(), 2);
-            assert!(part.contains("__shld_sub=1"));
+            assert!(part.contains(&format!("__shld_sub={}", id(0x44).as_str())));
             assert_eq!(part.contains("env -i"), ir);
             assert!(part.contains("export SSHIELD_SESSION=$1"));
         }
@@ -853,7 +909,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{decoded}"));
             let place = Id::placeholder();
             assert!(decoded.contains(&format!("\n__shld_ph={}\n", place.as_str())));
-            assert_eq!(part.matches(place.as_str()).count(), 3);
+            // The three words of the handshake, and the identifier of the shell in each way of starting it (one with `--ir`).
+            assert_eq!(
+                part.matches(place.as_str()).count(),
+                if m.ir { 4 } else { 5 }
+            );
             assert_eq!(
                 part,
                 bash_part(&place, b.payload.len(), m.ir, true).unwrap()
@@ -903,7 +963,8 @@ mod tests {
     fn bash_3_starts_from_a_one_line_start_file_and_reads_the_text_from_a_second_pipe() {
         let first = bash_part(&id(0x44), 1234, false, false).unwrap();
         let second = bash_part(&id(0x44), 1234, false, true).unwrap();
-        for (part, mark) in [(&first, ""), (&second, "__shld_sub=1 ")] {
+        let own = format!("__shld_sub={} ", id(0x44).as_str());
+        for (part, mark) in [(&first, ""), (&second, own.as_str())] {
             let at = |needle: &str| {
                 part.find(needle)
                     .unwrap_or_else(|| panic!("{needle}: {part}"))
@@ -1056,5 +1117,94 @@ mod tests {
                 !login && !m.ir
             );
         }
+    }
+    /// The words in command position of a piece of shell text, quotes and comments taken out: the first word of each
+    /// simple command, after assignments and `exec`, `if`, `then`, `do`, `else`, `!`.
+    fn command_words(text: &str) -> std::collections::BTreeSet<String> {
+        let mut bare = String::new();
+        let mut quote: Option<char> = None;
+        for line in text.lines() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            for c in line.chars() {
+                match (quote, c) {
+                    (None, '\'' | '"') => quote = Some(c),
+                    (Some(q), c) if c == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`') => bare.push('\n'),
+                    (None, c) => bare.push(c),
+                }
+            }
+            bare.push('\n');
+        }
+        let skip = ["exec", "if", "then", "do", "else", "elif", "!", "time"];
+        bare.lines()
+            .filter_map(|segment| {
+                segment
+                    .split_whitespace()
+                    .find(|w| !skip.contains(w) && !(w.contains('=') && !w.starts_with('=')))
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_table_of_programs_is_what_the_text_of_the_command_the_bash_parts_and_the_rc_start() {
+        use std::collections::BTreeSet;
+        // Builtins and keywords of `sh` and bash that stand in command position in these texts.
+        let builtins: BTreeSet<&str> = [
+            "printf", "read", "exit", "command", "[", "[[", "until", "for", "while", "fi", "done",
+            "local", "export", "unset", "set", "shopt", "builtin", "case", "esac", "return",
+            "eval", "declare", "alias", "bind", "history", "type", "printf-", "shsu", "in", "true",
+            "false", "break", "continue", "shift", "trap", "source", ".", ":", "echo", "cd",
+        ]
+        .into();
+        let mut found = BTreeSet::new();
+        for ir in [false, true] {
+            for second in [false, true] {
+                let part = bash_part(&id(0x44), 1234, ir, second).unwrap();
+                found.extend(command_words(&part));
+            }
+        }
+        // The start command wraps the first part: the programs around it (`sh`, `env`, `bash`).
+        found.extend(command_words(
+            "exec sh -c 'R=bash; bash --norc -c :; sh -c x; exec env -i A=1 bash --norc -c y'",
+        ));
+        let table: BTreeSet<&str> = HOST_PROGRAMS.iter().map(|p| p.name).collect();
+        assert!(HOST_PROGRAMS.iter().all(|p| !p.when.is_empty()));
+        let programs: BTreeSet<&str> = found
+            .iter()
+            .map(String::as_str)
+            .filter(|w| {
+                !builtins.contains(w)
+                    && !w.starts_with("__shld")
+                    && w.starts_with(|c: char| c.is_ascii_lowercase())
+                    && w.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+            })
+            .collect();
+        // Everything the parts start is in the table, and every program of the table but the two of the rc is started.
+        assert!(
+            programs.is_subset(&table),
+            "not in the table: {:?}",
+            programs.difference(&table)
+        );
+        for name in ["sh", "bash", "base64", "stty", "head", "sleep", "env"] {
+            assert!(
+                programs.contains(name) || name == "sleep",
+                "{name} not started: {programs:?}"
+            );
+        }
+        // `sleep` is in a command substitution of the bash 3 setup, `sudo` and `tmux` are in the rc.
+        let all = text(&made(&modes(false, false, None), Depth::None));
+        assert!(all.contains("sleep 0.01"), "{all}");
+        for (name, call) in [("sudo", "command sudo"), ("tmux", "command tmux")] {
+            assert!(table.contains(name));
+            assert!(RC.contains(call), "{call}");
+        }
+        // Null control: a program that the rc would start and the table does not know is found by the same reading.
+        let bad = command_words("a=1; curl http://x | sh");
+        assert!(bad.contains("curl") && !table.contains("curl"));
     }
 }

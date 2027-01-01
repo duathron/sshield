@@ -136,7 +136,7 @@ def session(
 
 # --- what the terminal shows --------------------------------------------------------------------------------
 
-_TOKEN = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|(.)", re.DOTALL)
+_TOKEN = re.compile(r"\x1b\](?:133|7711);[^\x07]*\x07|\x1b\[([0-9;?]*)([A-Za-z])|(.)", re.DOTALL)
 
 
 def lines_of(raw: bytes) -> list[list[tuple[str, str | None]]]:
@@ -574,7 +574,8 @@ def test_the_names_of_the_rc_are_not_exported_and_no_helper_is_left_behind():
     with session(case_for()) as s:
         exported = ask(s.host, "compgen -A export")
         assert "__shld_" not in exported and "SSHIELD_SESSION" in exported, exported
-        assert value(s.host, "$(compgen -A function | grep -c __shld_)") == "0"
+        # The one helper that stays is the function that the marks call (and its number for PS0 is the one variable).
+        assert value(s.host, "$(compgen -A function | grep __shld_ | tr '\\n' ' ')") == "__shld_c "
         left = ask(s.host, "compgen -v | grep __shld_ | sort | tr '\\n' ' '")
         for name in ("__shld_main", "__shld_c_user", "__shld_s_top", "__shld_t", "__shld_f", "__shld_i"):
             assert name + " " not in left, left
@@ -696,14 +697,19 @@ def test_a_line_longer_than_the_window_can_be_edited_in_the_middle_and_the_scree
 BUILTINS = ("cd /", "echo a", "type cd", "export A=1", "pwd", "true", "false", "set +o", "alias", "history")
 
 
-def run_builtins(case: Case, log: Path, ps1: str | None) -> list[str]:
+# Ten lines for the marks: a doubled one, one with a leading space (kept out of the history), an empty one, a syntax
+# error.
+MARKED = ("HISTCONTROL=ignoreboth", "echo a", "echo a", " echo b", "", "echo )", "cd /", "pwd", "true", "history")
+
+
+def run_builtins(case: Case, log: Path, ps1: str | None, lines: tuple[str, ...] = BUILTINS) -> list[str]:
     end = rb"END\x07"  # a bell ends the prompt: the echo and `history` show `\a` as two characters
     with session(case, wrap=("strace", "-f", "-e", "trace=execve", "-o", str(log)), unprivileged=False) as s:
         if ps1:
             ask_raw(s.host, f"PS1='{ps1}END\\a'", prompt=end)
         prompt = end if ps1 else PROMPT
         ask_raw(s.host, "/bin/true", prompt=prompt)
-        for line in BUILTINS:
+        for line in lines:
             ask_raw(s.host, line, prompt=prompt)
         ask_raw(s.host, "/bin/false", prompt=prompt)
         s.host.send(b"builtin exit 0\r")
@@ -717,6 +723,11 @@ def run_builtins(case: Case, log: Path, ps1: str | None) -> list[str]:
 @container_only
 def test_r2_ten_builtins_start_no_program_once_the_prompt_is_there(tmp_path):
     assert run_builtins(case_for(), tmp_path / "strace.log", None) == []
+
+
+@container_only
+def test_r2_the_marks_of_ten_lines_with_doubled_and_left_out_ones_start_no_program(tmp_path):
+    assert run_builtins(case_for(), tmp_path / "strace-marks.log", None, MARKED) == []
 
 
 @container_only
@@ -752,6 +763,7 @@ OWN_VALUES = (
     "declare -x OLDPWD=",
     "declare -x _=",
     "declare -f shsu",  # the one function of the tool that stays: the user types it
+    "declare -f __shld_c",  # the text of the last history entry, for the marks
 )
 
 

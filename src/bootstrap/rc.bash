@@ -2,9 +2,14 @@ set +o posix
 shopt -u inherit_errexit 2>/dev/null
 unset ENV
 exec 3<&-
-# A second shell (`shsu`) is told so by a variable that is gone before anything else runs; only the value 1 counts.
+# A second shell (`shsu`) is told so by a variable that is gone before anything else runs: the 32 hex digits of the B2 of its
+# request, which every mark of that shell names; any other value counts as none.
 __shld_2=0
-[[ ${__shld_sub-} == 1 ]] && __shld_2=1
+__shld_sh=
+if [[ ${__shld_sub-} =~ ^[0-9a-f]{32}$ ]]; then
+    __shld_2=1
+    __shld_sh=$__shld_sub
+fi
 unset __shld_sub
 [ "$HISTFILE" = ~/.sh_history ] && HISTFILE=~/.bash_history
 # --no-history: bash cuts the history file at once when a start file sets HISTFILESIZE while HISTFILE is set, so HISTFILE
@@ -58,6 +63,16 @@ shsu() {
     __shld_k=$?
     builtin printf '\033]7711;%s;END;%s\a' "$__shld_m" "$__shld_b"
     builtin return "$__shld_k"
+}
+# For C and T: the number of the last history entry, `;`, its text as `%q`. The number is the `\!` of the prompt before
+# exactly when the text is the command that ran (a line that HISTCONTROL kept out leaves an older entry).
+__shld_c() {
+    builtin local __shld_a __shld_b
+    __shld_a=$({ HISTTIMEFORMAT=; [[ -z ${HISTTIMEFORMAT-} ]] && builtin history 1; } 2>/dev/null)
+    __shld_a=${__shld_a#"${__shld_a%%[0-9]*}"}
+    __shld_b=${__shld_a%%[!0-9]*}
+    __shld_a=${__shld_a#"$__shld_b"}
+    builtin printf '%s;%q' "$__shld_b" "${__shld_a:2}"
 }
 # Prompt, colours and readline are a function that is read before any start file runs, so that no alias of the host
 # reaches it. Each builtin is called with `builtin`, so that a function of the host with its name does not either (the
@@ -165,10 +180,41 @@ __shld_main() {
     # The subscript of `__shld_sp` is quoted: in bash 3.2 it is split by the IFS of the host, and an IFS of digits would
     # make the status an empty subscript (no red status). A read-only PS1 keeps the prompt of the host: an assignment to it
     # would stop this whole file, so it is looked up.
+    # Marks for the timeline (OSC 133), in `\[ \]`. `__shld_r`: why there are none (PS1, or from bash 4.4 PS0, read-only).
+    # `__shld_nr` is the number of the last prompt, for C: in PS0 `\#` is one too high in bash 4.4. Before 4.4 there is
+    # no PS0, so T in PS1 gives the text of the command that just ended.
+    __shld_r=
+    __shld_v=0
+    if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))); then __shld_v=1; fi
     __shld_t=$("builtin" declare -p PS1 2>/dev/null)
     __shld_t=${__shld_t#declare -}
-    if [[ ${__shld_t%% *} != *r* ]]; then
-        PS1=$__shld_wf$__shld_top$__shld_wo' '$__shld_wu'${__shld_u}'$__shld_wo$__shld_wf@$__shld_wo$__shld_wh'${__shld_h}'$__shld_wo'  '$__shld_wp$__shld_d$__shld_wo'\n'$__shld_wf$__shld_bottom$__shld_wo'${__shld_sp["$?"]-'$__shld_wa'$?'$__shld_wo' }'$__shld_wr$__shld_arrow$__shld_wo' '
+    if [[ ${__shld_t%% *} == *r* ]]; then
+        __shld_r=ps1
+    elif [[ $__shld_v == 1 && $("builtin" eval 'PS0=x; "builtin" printf w' 2>/dev/null) != w ]]; then
+        __shld_r=ps0
+    fi
+    __shld_kd= __shld_ka= __shld_kb= __shld_kt=
+    if [[ -z $__shld_r ]]; then
+        __shld_ko='\[\033]133;'
+        __shld_kz='\a\]'
+        __shld_kn=';'$__shld_m';'$__shld_sh';'
+        __shld_kd=$__shld_ko'D'$__shld_kn'$((__shld_nr=\#));$?;$(__shld_s=$?;"builtin" printf %q "${PWD-}";"builtin" exit "$__shld_s")'$__shld_kz
+        __shld_ka=$__shld_ko'A'$__shld_kn'\#;\!'$__shld_kz
+        __shld_kb=$__shld_ko'B'$__shld_kn'\#'$__shld_kz
+        if [[ $__shld_v == 0 ]]; then
+            __shld_kt=$__shld_ko'T'$__shld_kn'\#;$(__shld_s=$?;__shld_c;"builtin" exit "$__shld_s")'$__shld_kz
+        else
+            PS0='\033]133;C'$__shld_kn'${__shld_nr};$(__shld_c)\a'${PS0-}
+            builtin export -n PS0
+        fi
+        # A continuation line: P, the PS2 of the host, B.
+        if [[ $("builtin" eval 'PS2=x; "builtin" printf w' 2>/dev/null) == w ]]; then
+            PS2=$__shld_ko'P'$__shld_kn'\#'$__shld_kz${PS2-'> '}$__shld_kb
+            builtin export -n PS2
+        fi
+    fi
+    if [[ $__shld_r != ps1 ]]; then
+        PS1=$__shld_kt$__shld_kd$__shld_ka$__shld_wf$__shld_top$__shld_wo' '$__shld_wu'${__shld_u}'$__shld_wo$__shld_wf@$__shld_wo$__shld_wh'${__shld_h}'$__shld_wo'  '$__shld_wp$__shld_d$__shld_wo'\n'$__shld_wf$__shld_bottom$__shld_wo'${__shld_sp["$?"]-'$__shld_wa'$?'$__shld_wo' }'$__shld_wr$__shld_arrow$__shld_wo' '$__shld_kb
         # A host that exports PS1 would hand our text to every shell below this one, where `__shld_u` is not set.
         builtin export -n PS1
     fi
@@ -203,6 +249,7 @@ __shld_main() {
     for __shld_d in '\e[B' '\eOB'; do
         [[ $__shld_o == *'"'"$__shld_d"'"'* ]] && builtin bind "\"$__shld_d\": history-search-forward" 2>/dev/null
     done
+    builtin unset __shld_v __shld_ko __shld_kz __shld_kn __shld_kd __shld_ka __shld_kb __shld_kt
     builtin unset __shld_x __shld_c_user __shld_c_host __shld_c_path __shld_c_frame __shld_c_alarm __shld_c_off __shld_s_top __shld_s_top_ascii __shld_s_bottom __shld_s_bottom_ascii __shld_s_arrow __shld_s_arrow_ascii __shld_wf __shld_wu __shld_wh __shld_wp __shld_wa __shld_wo __shld_wr __shld_top __shld_bottom __shld_arrow __shld_t __shld_d __shld_o __shld_cl
     case $__shld_f in *e*) builtin set -e ;; esac
     case $__shld_f in *u*) builtin set -u ;; esac
@@ -212,7 +259,14 @@ __shld_main() {
         builtin printf 'shld: shell history is NOT written on this host (--no-history); logins and audit logs still are\n'
     fi
     # A second shell says nothing more to the tool: its first shell is up already.
-    if [[ $__shld_2 == 0 ]]; then builtin printf '\033]7711;%s;UP\a' "$__shld_m"; fi
+    if [[ $__shld_2 == 0 ]]; then
+        builtin printf '\033]7711;%s;UP\a' "$__shld_m"
+        # Only address characters reach the terminal.
+        __shld_x=${SSH_CONNECTION-}
+        if [[ -n ${__shld_x//[0-9A-Za-z:.% _-]/} ]]; then __shld_x=; fi
+        builtin printf '\033]7711;%s;CONN;%s\a' "$__shld_m" "$__shld_x"
+        if [[ -n $__shld_r ]]; then builtin printf '\033]7711;%s;NOMARKS;%s\a' "$__shld_m" "$__shld_r"; fi
+    fi
     # --tmux comes after UP, as the first command of the session. The shell is back at its prompt when tmux is left. A
     # second shell does not start it.
     if [[ -n $__shld_tmux && $__shld_2 == 0 ]]; then
@@ -229,7 +283,7 @@ __shld_main() {
             "builtin" command tmux new-session -A -s "$__shld_tmux" || builtin printf 'shld: tmux ended with status %s\n' "$?"
         fi
     fi
-    builtin unset __shld_hf __shld_x __shld_t __shld_2
+    builtin unset __shld_hf __shld_x __shld_t __shld_2 __shld_r __shld_sh
     builtin unset -f __shld_main __shld_no
 }
 # Said when the login shell is another one.

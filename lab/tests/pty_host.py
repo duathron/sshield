@@ -35,7 +35,7 @@ IMAGE = os.environ.get("SHLD_RC_IMAGE") or None
 CLEAN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 # The end of the prompt of the tool: the arrow (UTF-8) or `>`, the reset of the colour if there is one, a space.
 PROMPT = rb"(?:\xe2\x9d\xaf|>)(?:\x1b\[0m)? "
-_CSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+_CSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\](?:133|7711);[^\x07]*\x07")  # control sequences, marks and messages
 _counter = [0]
 
 
