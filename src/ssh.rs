@@ -244,6 +244,38 @@ mod tests {
     }
 
     #[test]
+    fn the_version_has_no_blanks_around_it_and_is_null_for_a_line_of_blanks() {
+        let (dir, padded) = stand_in("version-padded", r#"printf '  \t OpenSSH_9.9 \t \n' >&2"#);
+        let (dir2, blank) = stand_in("version-blank", r#"printf '   \t  \nOpenSSH_9.9\n' >&2"#);
+        let _fork = forking();
+        let limit = Duration::from_secs(20);
+        // The blanks go (the tab is shown as a visible escape by the cleaning, so it is cut before: `trim`)
+        assert_eq!(
+            version_within(&padded, limit).as_deref(),
+            Some("OpenSSH_9.9")
+        );
+        // The first line is the answer, also when it is empty: the second is not looked at.
+        assert_eq!(version_within(&blank, limit), None);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn a_program_that_writes_a_lot_on_stdout_does_not_hold_the_answer_up() {
+        // 2 MB on stdout (nobody reads it), then the line on stderr: with a pipe for stdout the program would block.
+        let (dir, ssh) = stand_in(
+            "version-flood-out",
+            r#"head -c 2097152 /dev/zero | tr '\0' a; echo "OpenSSH_9.9" >&2"#,
+        );
+        let _fork = forking();
+        assert_eq!(
+            version_within(&ssh, Duration::from_secs(20)).as_deref(),
+            Some("OpenSSH_9.9")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_version_is_cut_at_200_bytes_and_shows_no_control_character() {
         // 150 two-byte letters: 300 bytes in one line; an ESC and a bidi character before them.
         let (dir, ssh) = stand_in(

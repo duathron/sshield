@@ -169,10 +169,7 @@ pub(super) fn glance_as(path: &Path, uid: u32) -> io::Result<Glance> {
         }));
     }
     let start = first_line(&mut events)?;
-    let from = len.saturating_sub(TAIL);
-    events.seek(SeekFrom::Start(from))?;
-    let mut tail = Vec::new();
-    events.take(TAIL).read_to_end(&mut tail)?;
+    let (from, tail) = read_tail(&mut events, len, TAIL)?;
     // A last line without its line end: the write was cut off.
     let Some(body) = tail.strip_suffix(b"\n") else {
         return Ok(Glance {
@@ -215,13 +212,30 @@ pub(super) fn glance_as(path: &Path, uid: u32) -> io::Result<Glance> {
     Ok(Glance { state, start, end })
 }
 
+/// The last `tail` bytes of a file of `len` bytes (all of it when it is shorter), and where they begin. Never more:
+/// a file of any size is looked at through its end.
+pub(super) fn read_tail(events: &mut File, len: u64, tail: u64) -> io::Result<(u64, Vec<u8>)> {
+    let from = len.saturating_sub(tail);
+    events.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    events.take(tail).read_to_end(&mut bytes)?;
+    Ok((from, bytes))
+}
+
 /// The first line of `events.jsonl` as an object, when it is there whole (ends in a line break, at most `MAX_LINE`
 /// bytes), parses, and is a `start` event.
 fn first_line(events: &mut File) -> io::Result<Option<serde_json::Map<String, Value>>> {
+    first_line_within(events, MAX_LINE)
+}
+
+pub(super) fn first_line_within(
+    events: &mut File,
+    max: usize,
+) -> io::Result<Option<serde_json::Map<String, Value>>> {
     events.seek(SeekFrom::Start(0))?;
     let mut line = Vec::new();
-    BufReader::new((&mut *events).take(MAX_LINE as u64 + 1)).read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') || line.len() > MAX_LINE {
+    BufReader::new((&mut *events).take(max as u64 + 1)).read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') || line.len() > max {
         return Ok(None);
     }
     line.pop();

@@ -606,4 +606,98 @@ mod tests {
         stripped.push_str(rest);
         assert_eq!(stripped, plain_text);
     }
+
+    #[test]
+    fn colour_is_bold_on_the_labels_and_yellow_on_the_warnings_and_nowhere_else() {
+        let plain_session = receipt(
+            &Modes::default(),
+            &Coverage::Full,
+            0,
+            Some(&closed(Some([0xab; 32]), 0, 0)),
+            true,
+        );
+        let lines: Vec<&str> = plain_session.lines().collect();
+        // a label is bold, the text after it is not coloured; a line that goes on has no label to paint
+        assert!(
+            lines[0].starts_with("\x1b[1mshld     \x1b[0mweb01  "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[2].starts_with("         sshield processes"),
+            "{}",
+            lines[2]
+        );
+        // the record line is a warning (the secrets), the seal line is not
+        assert!(
+            lines[6].starts_with("\x1b[1mrecord   \x1b[0m\x1b[33m/home/u/")
+                && lines[6].ends_with("\x1b[0m"),
+            "{}",
+            lines[6]
+        );
+        assert!(
+            lines[7].starts_with("\x1b[1mseal     \x1b[0mabab"),
+            "{}",
+            lines[7]
+        );
+        assert!(
+            !lines[7].contains("\x1b[33m") && !lines[1].contains("\x1b[33m"),
+            "{plain_session}"
+        );
+        // a seal that was not written is a warning
+        let unsealed = receipt(
+            &Modes::default(),
+            &Coverage::Full,
+            0,
+            Some(&closed(None, 0, 0)),
+            true,
+        );
+        assert!(
+            unsealed
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("\x1b[1mseal     \x1b[0m\x1b[33mNOT written ("),
+            "{unsealed}"
+        );
+    }
+
+    #[test]
+    fn an_incomplete_record_is_said_when_either_number_is_above_zero() {
+        for (dropped, errors, said) in [(5, 0, true), (0, 1, true), (5, 1, true), (0, 0, false)] {
+            let text = receipt(
+                &Modes::default(),
+                &Coverage::Full,
+                0,
+                Some(&closed(Some([1; 32]), dropped, errors)),
+                false,
+            );
+            assert_eq!(
+                text.contains(&format!("incomplete: {dropped} bytes of output and {errors} lines or blocks not written\n")),
+                said,
+                "{dropped} {errors}\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_of_the_first_line_is_clean_too() {
+        let modes = Modes::default();
+        let text = text(
+            &Facts {
+                host: "we\u{1b}[31mb\n01",
+                duration: Duration::ZERO,
+                commands: 1,
+                coverage: &Coverage::Full,
+                modes: &modes,
+                shsu: 0,
+                record: None,
+            },
+            false,
+        );
+        assert!(
+            text.starts_with("shld     we\\x1b[31mb\\n01  00:00:00  1 command\n"),
+            "{text}"
+        );
+    }
 }

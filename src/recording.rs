@@ -782,6 +782,7 @@ mod tests {
         assert_eq!(end["reason"], "login failed");
         assert_eq!(end["status"], 255);
         assert_eq!(end["timeline"]["state"], "none");
+        assert_eq!(end["timeline"]["reason"], "no session: login failed");
         // Null control: a session that ran is not "login failed".
         let recorder =
             Recorder::create(&base, &CaseName::default_case(), "web01", SystemTime::now()).unwrap();
@@ -810,6 +811,33 @@ mod tests {
         r.out(&c, 20);
         let second = r.prompt(2, 0);
         r.out(&second, 30);
+    }
+
+    #[test]
+    fn a_command_that_is_still_open_at_the_end_reaches_to_the_end_of_the_output() {
+        let mut r = rig();
+        let first = r.prompt(1, 0);
+        r.out(&first, 10);
+        let c = r.mark('C', "1;1;sleep\\ 9");
+        r.out(&c, 20);
+        r.out(b"output that never got its end", 30);
+        let dir = r.recorder.dir().to_path_buf();
+        let mut record = Record {
+            recorder: r.recorder,
+            ran: None,
+        };
+        let ran = finish(&mut r.hs, Some(&mut record));
+        assert_eq!(ran.commands, 1);
+        record.seal(Some(0), None);
+        let events = lines(&dir);
+        let cmds = of_type(&events, "cmd");
+        assert_eq!(cmds.len(), 1, "{events:?}");
+        assert!(
+            cmds[0]["len"].as_u64().unwrap() >= b"output that never got its end".len() as u64,
+            "the command reaches to the end of the output: {:?}",
+            cmds[0]
+        );
+        tidy(&r.base);
     }
 
     #[test]
@@ -880,5 +908,18 @@ mod tests {
             dropped.problem().as_deref(),
             Some("the record is incomplete: 5 bytes of output and 1 lines or blocks not written")
         );
+        // either number alone is enough, and neither is whole (null control)
+        for (bytes, errors, said) in [(5, 0, true), (0, 1, true), (0, 0, false)] {
+            let closed = Closed {
+                sealed: Sealed {
+                    seal: Some([0; 32]),
+                    reason: None,
+                    dropped: bytes,
+                    errors,
+                },
+                dir: PathBuf::new(),
+            };
+            assert_eq!(closed.problem().is_some(), said, "{bytes} {errors}");
+        }
     }
 }

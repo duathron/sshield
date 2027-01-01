@@ -53,20 +53,23 @@ fn field(text: &str) -> String {
     one(&cut).replace(' ', "_")
 }
 
-/// The store of this user: where the record writer puts it, but never made. `Err` is the message for the user.
+/// The store of this user: where the record writer puts it (and under the same condition: an absolute `HOME`), but
+/// never made. `Err` is the message for the user.
 fn store() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute());
-    let xdg = std::env::var_os("XDG_DATA_HOME");
-    let xdg_is_used = xdg.as_deref().map(Path::new).is_some_and(Path::is_absolute);
-    match home {
-        None if !xdg_is_used => Err("shld: the home directory is not known".to_string()),
-        home => Ok(store_dir(
-            home.as_deref().unwrap_or(Path::new("/")),
-            xdg.as_deref(),
-        )),
-    }
+    store_in(
+        std::env::var_os("HOME"),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    )
+}
+
+fn store_in(
+    home: Option<std::ffi::OsString>,
+    xdg: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    home.map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .map(|home| store_dir(&home, xdg))
+        .ok_or_else(|| "shld: the home directory is not known".to_string())
 }
 
 /// A session directory of the store.
@@ -81,7 +84,7 @@ struct Session {
 /// folder (`case.json`, `hosts/`) is not a session.
 fn is_session_id(name: &str) -> bool {
     let b = name.as_bytes();
-    if b.len() < 23 {
+    if b.len() < 21 {
         return false;
     }
     // `YYYYMMDDTHHMMSSZ`, then `-<host>`, then `-<4 hex>`.
@@ -584,6 +587,18 @@ mod tests {
             &format!("20270101T120000Z-{}-abcd", "h".repeat(65)),
             "20270101T120000Z-web01",
             "20270101T120000Z-web01-",
+            // short names: no panic and no session
+            "20270101T120000Z-ab0",
+            "20270101T120000Z-a-00",
+            "20270101T120000Z-",
+            "20270101T120000Z",
+            // one place wrong, the rest as it should be
+            "20270101T120000X-web01-7f3a",
+            "20270101T120000Z-web01-7f3g",
+            "20270101T120000Z-web01-7f3A",
+            "20270101T120000Z-web01x7f3a",
+            "20270101X120000Z-web01-7f3a",
+            "2027010aT120000Z-web01-7f3a",
         ] {
             assert!(!is_session_id(bad), "{bad:?}");
         }
@@ -1141,6 +1156,101 @@ mod tests {
             shown.err[0].starts_with("shld: cannot read the record of 2027"),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn the_store_is_where_the_writer_puts_it_and_needs_an_absolute_home() {
+        use std::ffi::{OsStr, OsString};
+        let home = |text: &str| Some(OsString::from(text));
+        assert_eq!(
+            store_in(home("/home/u"), None),
+            Ok(PathBuf::from("/home/u/.local/share/sshield"))
+        );
+        assert_eq!(
+            store_in(home("/home/u"), Some(OsStr::new("/data"))),
+            Ok(PathBuf::from("/data/sshield"))
+        );
+        // a relative data folder is ignored, as the writer ignores it
+        assert_eq!(
+            store_in(home("/home/u"), Some(OsStr::new("data"))),
+            Ok(PathBuf::from("/home/u/.local/share/sshield"))
+        );
+        // no home, an empty one, a relative one: no guess, and the same message for all
+        for bad in [None, home(""), home("home/u"), home(".")] {
+            assert_eq!(
+                store_in(bad.clone(), Some(OsStr::new("/data"))),
+                Err("shld: the home directory is not known".to_string()),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_two_cases_share_is_cut_after_ten_and_not_before() {
+        let store = Store::new();
+        for i in 0..11u64 {
+            sealed(&store, "default", &format!("host{i:02}"), i, 1);
+        }
+        let ambiguous =
+            |word: &str| resolve(&store.path(), std::ffi::OsStr::new(word)).unwrap_err();
+        let eleven = ambiguous("20270101T12");
+        assert!(eleven.ends_with("\n  ..."), "{eleven}");
+        assert_eq!(eleven.lines().count(), 1 + 10 + 1, "{eleven}");
+        // exactly ten: all named, no dots (null control of the cut)
+        let dir = store.path().join("cases/default");
+        let last = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .max()
+            .unwrap();
+        fs::rename(&last, store.path().join("moved-away")).unwrap();
+        let ten = ambiguous("20270101T12");
+        assert!(!ten.contains("..."), "{ten}");
+        assert_eq!(ten.lines().count(), 1 + 10, "{ten}");
+    }
+
+    #[test]
+    fn a_folder_name_that_is_not_text_is_named_clean_and_a_file_that_looks_like_a_session_is_no_session()
+     {
+        let store = Store::new();
+        sealed(&store, "default", "good", 0, 1);
+        let cases = store.path().join("cases");
+        // a file with the name of a session, in a case folder: not a session, and nothing is said of it
+        fs::write(
+            cases.join("default").join("20270101T120001Z-file-0001"),
+            "x",
+        )
+        .unwrap();
+        let out = list(&store);
+        assert_eq!(out.out.len(), 1, "{out:?}");
+        assert!(out.err.is_empty(), "{:?}", out.err);
+    }
+
+    /// A name that is not text cannot be made on macOS (the file system refuses it): Linux only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_name_that_is_not_text_is_named_clean() {
+        use std::os::unix::ffi::OsStrExt;
+        let store = Store::new();
+        sealed(&store, "default", "good", 0, 1);
+        let cases = store.path().join("cases");
+        let odd = cases.join(std::ffi::OsStr::from_bytes(b"\x1b[31mred\xff"));
+        fs::DirBuilder::new().mode(0o700).create(&odd).unwrap();
+        let out = list(&store);
+        assert_eq!(out.out.len(), 1, "{out:?}");
+        assert_eq!(out.err.len(), 1, "{:?}", out.err);
+        assert!(
+            out.err[0].starts_with("shld: skipped a folder that is not a case: "),
+            "{:?}",
+            out.err
+        );
+        assert!(
+            out.err[0].contains("\\x1b[31mred"),
+            "the escape is shown, not sent: {:?}",
+            out.err
+        );
+        assert!(!out.err[0].contains('\u{1b}'), "{:?}", out.err);
     }
 
     #[test]

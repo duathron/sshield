@@ -1725,3 +1725,105 @@ fn a_seal_without_a_readable_write_errors_is_malformed() {
     assert_eq!(report_of(&dir).verdict, Verdict::Intact);
     assert_eq!(state_of(&dir), State::Sealed);
 }
+
+// ---------------------------------------------------------------- what `state` reads of a file
+
+/// A file of the test with the bytes given.
+fn file_with(base: &Base, name: &str, bytes: &[u8]) -> fs::File {
+    let path = base.0.join(name);
+    fs::write(&path, bytes).unwrap();
+    fs::File::open(&path).unwrap()
+}
+
+#[test]
+fn the_end_of_a_file_is_read_and_never_more_than_asked_for() {
+    let base = Base::new();
+    let data: Vec<u8> = (0..100u8).collect();
+    let mut file = file_with(&base, "tail", &data);
+    for (tail, from) in [
+        (10u64, 90u64),
+        (1, 99),
+        (99, 1),
+        (100, 0),
+        (101, 0),
+        (1 << 20, 0),
+    ] {
+        let (got_from, bytes) = verify::read_tail(&mut file, 100, tail).unwrap();
+        assert_eq!(got_from, from, "tail {tail}");
+        assert_eq!(bytes, data[usize::try_from(from).unwrap()..], "tail {tail}");
+    }
+    // Null control of the bound: a file that is not longer than the tail is read whole, and the file is not the limit.
+    let (from, bytes) = verify::read_tail(&mut file, 100, 100).unwrap();
+    assert_eq!((from, bytes.len()), (0, 100));
+    let (from, bytes) = verify::read_tail(&mut file, 100, 99).unwrap();
+    assert_eq!((from, bytes.len()), (1, 99));
+}
+
+#[test]
+fn the_first_line_is_read_up_to_its_limit_and_no_further() {
+    let base = Base::new();
+    let line = |payload: usize| {
+        let mut text = br#"{"type":"start","x":""#.to_vec();
+        let fill = payload.saturating_sub(text.len() + 2);
+        text.extend(std::iter::repeat_n(b'a', fill));
+        text.extend_from_slice(b"\"}");
+        assert_eq!(text.len(), payload);
+        text.push(b'\n');
+        text
+    };
+    // A line of `max` bytes with its line end counts as `max + 1` of the file: the limit is on the line with its end.
+    for (max, payload, found) in [
+        (60usize, 58usize, true),
+        (60, 59, true),
+        (60, 60, false),
+        (60, 100, false),
+    ] {
+        let mut file = file_with(&base, "first", &line(payload));
+        let got = verify::first_line_within(&mut file, max).unwrap();
+        assert_eq!(got.is_some(), found, "max {max}, line of {payload} bytes");
+    }
+    // Not a start event, not a line, not JSON: nothing, and no error.
+    for bytes in [
+        &b"{\"type\":\"end\"}\n"[..],
+        b"{\"type\":\"start\"}",
+        b"not json\n",
+        b"",
+    ] {
+        let mut file = file_with(&base, "other", bytes);
+        assert!(
+            verify::first_line_within(&mut file, 60).unwrap().is_none(),
+            "{bytes:?}"
+        );
+    }
+    // Null control: a short start line is taken.
+    let mut file = file_with(&base, "ok", b"{\"type\":\"start\"}\n");
+    assert!(verify::first_line_within(&mut file, 60).unwrap().is_some());
+}
+
+#[test]
+fn a_last_line_that_is_longer_than_the_tail_is_an_error_and_not_a_state() {
+    let base = Base::new();
+    let seal = seal_object(1).to_string();
+    let long = "x".repeat(70 << 10);
+    let dir = forge(
+        &base,
+        "long-last",
+        &[
+            plain(0, "start"),
+            serde_json::json!({"n": 1, "type": "note", "text": long}),
+            seal_object(2),
+        ],
+    );
+    // the seal line is short: the line before it is the long one and is cut off by the tail; the state is still found
+    assert_eq!(state_of(&dir), State::Sealed, "{}", seal.len());
+    // a last line that is itself longer than the tail
+    let dir = forge(
+        &base,
+        "long-seal",
+        &[
+            plain(0, "start"),
+            serde_json::json!({"n": 1, "type": "seal", "text": long}),
+        ],
+    );
+    assert!(state_as(&dir, me()).is_err());
+}
