@@ -16,8 +16,10 @@
 #
 # Environment: SHARDS (default 3 as in CI; with --slow the number of efficiency cores, 2 on most Apple-silicon Macs).
 # KEEP=1 keeps the work folder (logs, junit files) also when everything is green. PYTEST_ARGS adds arguments to each
-# pytest call. An interrupt (Ctrl-C, TERM) ends the process groups of the shards of this run and the processes below
-# them, nothing else. Not made: the host name and the prompt of the CI machine.
+# pytest call. An interrupt (Ctrl-C, TERM) ends the process groups of the shards that still run and the processes below
+# them, nothing else. A process that left its shard completely (its own session, parent 1: a daemon such as an `sshd`
+# that detached) is not below it any more and survives an interrupt. Not made: the host name and the prompt of the CI
+# machine.
 ulimit -f 1048576
 set -eu
 
@@ -107,15 +109,30 @@ if command -v tmux >/dev/null 2>&1; then
 fi
 
 echo "lab-macos.sh: uv sync, cargo build (as the job of CI does)"
-uv sync --locked >/dev/null
-cargo build --locked 2>&1 | tail -n 1
+# Each step into a log of the work folder with its own exit check: a pipe into `tail` would give the exit code of `tail`
+# and a failed build would end in OK against the old binary.
+step() {
+    name=$1
+    shift
+    if ! "$@" >"$work/$name.log" 2>&1; then
+        tail -n 15 "$work/$name.log" >&2
+        echo "lab-macos.sh: $name failed (log: $work/$name.log)" >&2
+        exit 2
+    fi
+}
+step uv-sync uv sync --locked
+step cargo-build cargo build --locked
+tail -n 1 "$work/cargo-build.log"
 py=$repo/.venv/bin/python
 
 # The files of each shard: all of lab/tests (lab/shard.py), or the files given, dealt one by one.
 if [ "$#" -eq 0 ]; then
     k=1
     while [ "$k" -le "$shards" ]; do
-        python3 -I lab/shard.py "$k/$shards" >"$work/files-$k"
+        python3 -I lab/shard.py "$k/$shards" >"$work/files-$k" || {
+            echo "lab-macos.sh: lab/shard.py failed for shard $k/$shards" >&2
+            exit 2
+        }
         k=$((k + 1))
     done
     # Each test file in exactly one shard: the lists together are the files of the folder, with no name twice.
@@ -186,8 +203,12 @@ settle() {
     for p in $pids; do
         if wait "$p"; then echo 0 >"$work/rc-$done"; else echo $? >"$work/rc-$done"; fi
         done=$((done + 1))
+        # Out of the list as soon as it was waited for: an interrupt signals only what still runs (the pid of a shard
+        # that was waited for may be given to another process).
+        rest=""
+        for q in $pids; do [ "$q" = "$p" ] || rest="$rest $q"; done
+        pids=$rest
     done
-    pids=""
 }
 done=1
 k=1
@@ -208,8 +229,14 @@ total=0
 skipped=0
 k=1
 while [ "$k" -le "$last" ]; do
-    [ -f "$work/rc-$k" ] || { k=$((k + 1)); continue; }
     [ -f "$work/junit-$k.skip" ] && { k=$((k + 1)); continue; }
+    [ -s "$work/files-$k" ] || { k=$((k + 1)); continue; } # the shard for the files that need the machine alone: none
+    if [ ! -f "$work/rc-$k" ]; then
+        echo "shard $k: RED (no result)"
+        bad=$((bad + 1))
+        k=$((k + 1))
+        continue
+    fi
     rc=$(cat "$work/rc-$k")
     # junit_count exits 1 for zero tests or a failure; its first stdout line has the counts, its stderr says why.
     line=$(python3 -I scripts/junit_count.py "$work/junit-$k.xml" 2>"$work/count-$k.err") || true
@@ -233,6 +260,10 @@ if [ "$bad" -gt 0 ]; then
     grep -h '^\(FAILED\|ERROR\) ' "$work"/shard-*.log || echo "(none named: see the logs)"
 fi
 echo "lab-macos.sh: $total tests, $skipped skipped, $bad shards red, $seconds s"
+if [ "$total" -eq 0 ]; then
+    echo "lab-macos.sh: no test ran at all" >&2
+    bad=$((bad + 1))
+fi
 if [ "$bad" -gt 0 ]; then
     echo "lab-macos.sh: FAILED; logs and junit files in $work"
     exit 1

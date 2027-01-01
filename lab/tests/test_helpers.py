@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
+import pytest
 from helpers import parse_process_table, process_table
 
 SAMPLE = (
@@ -46,12 +48,15 @@ def test_a_command_that_is_not_utf8_does_not_break_the_tables_and_a_plain_decode
         assert child.pid in table and "mark-" in table[child.pid][2]
         assert lab_processes(Path("/no/such/lab/directory")) == []
         assert isinstance(sshd_pids(), set)
-        try:
-            subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=10, check=True)  # noqa: S603, S607
-        except UnicodeDecodeError:
-            pass
-        else:
-            raise AssertionError("the plain decoder did not fail: the test does not see the fault")
+        # Null control, from the raw bytes of `ps`: where they hold the 0xff, the plain decoder of `text=True` must fail
+        # on them. macOS keeps the byte; the `ps` of Linux (procps) writes `?` in its place, so there the fault cannot
+        # happen and the tables work for the plain reason that the text is valid.
+        raw = subprocess.run(["ps", "-axo", "command"], capture_output=True, timeout=10, check=True).stdout  # noqa: S603, S607
+        if sys.platform == "darwin":
+            assert b"mark-\xff-mark" in raw, "the null control needs ps to show the byte on macOS"
+        if b"\xff" in raw:
+            with pytest.raises(UnicodeDecodeError):
+                raw.decode()
     finally:
         child.kill()
         child.wait()

@@ -131,6 +131,18 @@ def test_a_late_writer_gives_the_whole_start_in_the_first_shell(mode: str, optio
 
 
 @needs_bash3
+def test_a_host_with_a_large_seconds_in_its_environment_still_waits_for_a_late_line(tmp_path: Path):
+    # The limit counts from the value of `SECONDS` at the start of the wait, not from 0: bash takes the initial value
+    # from the environment, and with 9999 a wait that counts from 0 would refuse at the first look, before the late
+    # writer (0.8 s) has written its line.
+    late = Late(tmp_path, "start")
+    with session_(case_for(), env={**late.env, "SECONDS": "9999"}, share=(tmp_path,)) as s:
+        assert rc.value(s.host, "$((6*7))") == "42"
+        leave(s.host)
+    assert set(late.marks()) == {"3", "4"}, late.marks()
+
+
+@needs_bash3
 def test_null_control_without_the_flag_no_writer_is_late_and_the_start_is_the_same(tmp_path: Path):
     late = Late(tmp_path, None)
     with session_(case_for(), env=late.env, share=(tmp_path,)) as s:
