@@ -14,6 +14,7 @@
 //! when the shell answers `OK:<word>`. What a fake `RDY` costs is 33 characters in the password prompt, which Ctrl-U
 //! clears.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::bootstrap::{Bootstrap, Id};
@@ -34,6 +35,10 @@ const LATE_TIME: Duration = Duration::from_secs(10);
 const UP_TIME: Duration = Duration::from_secs(30);
 /// How long the start of a mark at the end of a read is held back for the rest of it.
 const MARK_HOLD: Duration = Duration::from_millis(50);
+/// How many requests of `shsu` one session takes. Every real one has a new random identifier, a host can send endless
+/// ones: after this many no new level opens (a person does not start that many in one session).
+const MAX_REQUESTS: usize = 1024;
+
 /// How long a request of `shsu` (`REQ`) stays open for its `RDY`.
 const REQUEST_TIME: Duration = Duration::from_secs(120);
 /// The longest body of a mark of the first kind, and of the second kind. A longer one is not a mark.
@@ -811,6 +816,8 @@ pub struct Handshake {
     outcome: Outcome,
     /// `UP` came after `ACK`: a request of `shsu` counts from now on.
     up_seen: bool,
+    /// The identifiers (`B2`) of the requests taken so far: each counts once, at most `MAX_REQUESTS`.
+    requests: HashSet<String>,
     sudo: Option<Sudo>,
     /// Where the word of a request comes from (32 hex digits); `None` if the system has none.
     words: Box<dyn FnMut() -> Option<Id>>,
@@ -852,6 +859,7 @@ impl Handshake {
             notice: false,
             outcome: Outcome::Running,
             up_seen: false,
+            requests: HashSet::new(),
             sudo: None,
             words: Box::new(|| Id::random().ok()),
             timeline: Timeline::new(),
@@ -1122,8 +1130,26 @@ impl Handshake {
         if !self.up_seen {
             return;
         }
-        let events = self.timeline.open_level();
+        // Every real `shsu` makes a new identifier, so one that was seen is a copy of old output (a `script` file, a log):
+        // no level, no request for `RDY`. The bound keeps the memory of a host that sends endless ones.
         let wall = self.wall(now);
+        if self.requests.contains(id.as_str()) {
+            // The marks of the copy that follow are taken by a level that writes nothing, until its `END`.
+            let events = self.timeline.open_ghost(
+                "a request for a shell with an identifier that was seen before was ignored",
+            );
+            self.store(events, wall);
+            return;
+        }
+        if self.requests.len() >= MAX_REQUESTS {
+            let events = self
+                .timeline
+                .warn("a request for a shell was ignored: too many requests in this session");
+            self.store(events, wall);
+            return;
+        }
+        self.requests.insert(id.as_str().to_string());
+        let events = self.timeline.open_level();
         self.store(events, wall);
         if self.sudo_holding() {
             self.holding = false;
@@ -3459,31 +3485,53 @@ mod tests {
 
     #[test]
     fn a_long_mark_in_small_reads_costs_no_more_than_in_one_read() {
+        // The events and the terminal output of a mark of `size` bytes that comes in reads of `read` bytes, and how the
+        // cost of one read changes from the start of the mark to its end: the median of the first quarter of the
+        // batches of 256 reads, and of the last quarter. A run that looks at the whole mark again on each read costs
+        // more per read the longer the mark is. The medians are not moved by a stop of the process (a container with a
+        // quarter of a CPU stops it for whole periods), which a total time is.
         let feed = |size: usize, read: usize| {
             let mut r = rig(None);
             let mut data = r.prompt(1, 1, 0, "/");
             data.extend(r.m('C', &format!("1;1;{}", "a".repeat(size))));
             data.extend(r.prompt(2, 2, 0, "/"));
             let mut shown = Vec::new();
+            let mut batches = Vec::new();
+            let mut started = Instant::now();
             for (i, chunk) in data.chunks(read).enumerate() {
                 shown.extend(r.out(chunk, ms(i as u64 % 1000)).terminal);
+                if i % 256 == 255 {
+                    batches.push(started.elapsed().as_secs_f64());
+                    started = Instant::now();
+                }
             }
-            (shown, r.events())
+            let median = |part: &[f64]| {
+                let mut part = part.to_vec();
+                part.sort_by(f64::total_cmp);
+                part.get(part.len() / 2).copied().unwrap_or(0.0)
+            };
+            let quarter = (batches.len() / 4).max(1);
+            let first = median(batches.get(..quarter).unwrap_or(&[]));
+            let last = median(
+                batches
+                    .get(batches.len().saturating_sub(quarter + 1)..batches.len().saturating_sub(1))
+                    .unwrap_or(&[]),
+            );
+            (shown, r.events(), last / first.max(1e-9), batches.len())
         };
-        let (shown, events) = feed(200_000, 16);
+        let (shown, events, _, _) = feed(200_000, 16);
         assert_eq!(shown, b"$ $ ");
         let cmds = commands_of(&events);
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].text.as_deref().map(str::len), Some(64 * 1024));
         assert_eq!(warnings_of(&events), 1, "the text was cut");
-        // The time grows with the size of the mark, not with its square (reads of 16 bytes and of 1).
+        // The cost of a read at the end of the mark against one at its start (reads of 16 bytes and of 1).
         for read in [16, 1] {
-            let g = crate::text::growth(25_000, 200_000, |size| {
-                feed(size, read);
-            });
+            let (_, _, ratio, batches) = feed(200_000, read);
+            assert!(batches >= 8, "reads of {read}: only {batches} batches");
             assert!(
-                g < 3.0,
-                "reads of {read}: grows {g:.1} times as fast as the size"
+                ratio < 3.0,
+                "reads of {read}: a read costs {ratio:.1} times as much at the end as at the start"
             );
         }
     }
@@ -3685,6 +3733,135 @@ mod tests {
         r.out(&r.m('C', "1;1;ls"), ms(3));
         r.out(&r.prompt(2, 2, 0, "/"), ms(4));
         assert_eq!(commands_of(&r.events())[0].level, 0);
+    }
+
+    /// The outer prompt 1, `shsu`, its request, an inner shell with two commands, `END`, the outer prompt 2.
+    fn shsu_session(r: &Rig, id: &str, with_end: bool) -> Vec<u8> {
+        let mut data = r.m('C', "1;1;shsu");
+        data.extend(r.req(id));
+        data.extend(r.prompt(1, 1, 0, "/root"));
+        data.extend(r.m('C', "1;1;whoami"));
+        data.extend(r.prompt(2, 2, 0, "/root"));
+        data.extend(r.m('C', "2;2;id"));
+        data.extend(r.prompt(3, 3, 0, "/root"));
+        if with_end {
+            data.extend(r.end());
+            data.extend(r.prompt(2, 2, 0, "/home"));
+        }
+        data
+    }
+
+    fn rig_up() -> Rig {
+        let mut r = rig(None);
+        r.handshake();
+        let up = r.up();
+        r.out(&up, ms(300));
+        r.out(&r.prompt(1, 1, 0, "/home"), ms(400));
+        r
+    }
+
+    #[test]
+    fn a_copy_of_a_session_with_shsu_makes_no_entry_and_the_real_session_goes_on() {
+        for with_end in [true, false] {
+            let mut r = rig_up();
+            let session = shsu_session(&r, &b2(1), true);
+            r.out(&session, ms(500));
+            let before = r.events();
+            let levels: Vec<u8> = commands_of(&before).iter().map(|c| c.level).collect();
+            assert_eq!(levels, [1, 1, 0], "the real session: {before:?}");
+            // The host prints a copy of the session with the right identifier, whole or cut off before `END`.
+            let copy = shsu_session(&r, &b2(1), with_end);
+            r.out(&copy, ms(600));
+            let after = r.events();
+            assert_eq!(
+                commands_of(&after).len(),
+                0,
+                "with_end {with_end}: {after:?}"
+            );
+            assert!(warnings_of(&after) >= 1, "with_end {with_end}");
+            // The real session goes on with the right numbers and levels: a second `shsu` with a new identifier.
+            let mut next = r.m('C', "2;2;shsu");
+            next.extend(r.req(&b2(2)));
+            next.extend(r.prompt(1, 1, 0, "/root"));
+            next.extend(r.m('C', "1;1;date"));
+            next.extend(r.prompt(2, 2, 0, "/root"));
+            next.extend(r.end());
+            next.extend(r.prompt(3, 3, 0, "/home"));
+            r.out(&next, ms(700));
+            let events = r.events();
+            let got: Vec<(u8, Option<&str>)> = commands_of(&events)
+                .iter()
+                .map(|c| (c.level, c.text.as_deref()))
+                .collect();
+            assert_eq!(
+                got,
+                [(1, Some("date")), (0, Some("shsu"))],
+                "with_end {with_end}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_real_shsu_one_after_the_other_both_get_their_level() {
+        let mut r = rig_up();
+        let first = shsu_session(&r, &b2(1), true);
+        r.out(&first, ms(500));
+        let mut second = r.m('C', "2;2;shsu");
+        second.extend(r.req(&b2(2)));
+        second.extend(r.prompt(1, 1, 0, "/root"));
+        second.extend(r.m('C', "1;1;date"));
+        second.extend(r.prompt(2, 2, 0, "/root"));
+        second.extend(r.end());
+        second.extend(r.prompt(3, 3, 0, "/home"));
+        r.out(&second, ms(600));
+        let events = r.events();
+        let levels: Vec<u8> = commands_of(&events).iter().map(|c| c.level).collect();
+        assert_eq!(levels, [1, 1, 0, 1, 0], "{events:?}");
+        assert_eq!(warnings_of(&events), 0);
+    }
+
+    #[test]
+    fn a_host_cannot_fill_the_memory_with_requests() {
+        let texts = |events: &Taken| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|(_, e)| match e {
+                    Rec::Warn(w) => Some(w.text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut r = rig_up();
+        r.out(&r.m('C', "1;1;shsu"), ms(410));
+        // 1024 different identifiers are all taken (null control: no warning, a level each time).
+        for n in 0..1024u32 {
+            let id = format!("{n:032x}");
+            let mut data = r.req(&id);
+            data.extend(r.end());
+            r.out(&data, ms(420));
+        }
+        let taken = r.events();
+        assert!(texts(&taken).is_empty(), "{:?}", texts(&taken));
+        // The next one, new as it is, opens no level and is told.
+        let mut data = r.req(&format!("{:032x}", 5000));
+        data.extend(r.prompt(1, 1, 0, "/root"));
+        data.extend(r.m('C', "1;1;whoami"));
+        data.extend(r.prompt(2, 2, 0, "/root"));
+        r.out(&data, ms(430));
+        let events = r.events();
+        assert_eq!(
+            texts(&events)
+                .iter()
+                .filter(|t| t.contains("requests"))
+                .count(),
+            1,
+            "{:?}",
+            texts(&events)
+        );
+        assert!(
+            commands_of(&events).iter().all(|c| c.level == 0),
+            "{events:?}"
+        );
     }
 
     /// Speed: output without a mark takes the fast path; a large mark in small reads is linear. Numbers for the report:

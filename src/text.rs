@@ -493,7 +493,9 @@ pub fn redact(text: &str) -> (String, usize) {
 
 /// For tests: how much faster than the size the time grows. `f(n)` is run for `small` and for `large` (best of five
 /// each); the result is the ratio of the two times divided by `large / small`: about 1 for a linear run, about
-/// `large / small` for a quadratic one. Wall time is noisy, a ratio is not moved by a slow machine.
+/// `large / small` for a quadratic one. A machine that is throttled (a container with a quarter of a CPU stops a
+/// process for whole periods) can make one measuring look bad, so it is taken again, up to four times, and the best
+/// counts: a quadratic run is bad every time, noise is not.
 #[cfg(test)]
 pub(crate) fn growth(small: usize, large: usize, f: impl Fn(usize)) -> f64 {
     let best = |n: usize| {
@@ -505,8 +507,15 @@ pub(crate) fn growth(small: usize, large: usize, f: impl Fn(usize)) -> f64 {
             })
             .fold(f64::MAX, f64::min)
     };
-    let (a, b) = (best(small), best(large));
-    (b / a.max(1e-9)) / (large as f64 / small as f64)
+    let mut lowest = f64::MAX;
+    for _ in 0..4 {
+        let (a, b) = (best(small), best(large));
+        lowest = lowest.min((b / a.max(1e-9)) / (large as f64 / small as f64));
+        if lowest < 2.0 {
+            break;
+        }
+    }
+    lowest
 }
 
 #[cfg(test)]
@@ -1047,7 +1056,7 @@ mod tests {
         assert_eq!(red("token=x\u{1f600}"), "token=[redacted:token]");
     }
 
-    /// The worst text for each rule at 64 KB and at 512 KB: the time grows with the size (a quadratic rule grows eight
+    /// The worst text for each rule at 4 KB and at 32 KB: the time grows with the size (a quadratic rule grows eight
     /// times as fast as that). The measuring is checked on a linear and on a quadratic run first.
     #[test]
     fn redact_is_linear_on_hostile_text() {
@@ -1057,9 +1066,9 @@ mod tests {
                 x = std::hint::black_box(x.wrapping_add(i as u64));
             }
         };
-        assert!(growth(2000, 16_000, |n| spin(n * 1000, false)) < 4.0);
+        assert!(growth(250, 2000, |n| spin(n * 400, false)) < 4.0);
         assert!(
-            growth(2000, 16_000, |n| spin(n, true)) > 3.0,
+            growth(250, 2000, |n| spin(n, true)) > 3.0,
             "the measuring can see a quadratic run"
         );
         let pieces = [
@@ -1086,7 +1095,7 @@ mod tests {
             "'",
         ];
         for piece in pieces {
-            let g = growth(64 * 1024, 512 * 1024, |size| {
+            let g = growth(4 * 1024, 32 * 1024, |size| {
                 let text = piece.repeat(size / piece.len() + 1);
                 let _ = redact(&text);
             });

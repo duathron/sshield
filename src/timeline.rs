@@ -82,6 +82,9 @@ struct Level {
     text: Option<(Option<u64>, Vec<u8>)>,
     /// The directory the shell was in when the command began (from the last `D`).
     dir: Option<String>,
+    /// The marks of a copy of old output (a `REQ` with an identifier that was seen): they follow the numbers but make no
+    /// entry and move nothing.
+    ghost: bool,
 }
 
 impl Level {
@@ -95,6 +98,7 @@ impl Level {
             started: None,
             text: None,
             dir: None,
+            ghost: false,
         }
     }
 
@@ -253,6 +257,18 @@ impl Timeline {
         Vec::new()
     }
 
+    /// A `REQ` that is a copy of old output: a level that takes the marks of the copy (silently, they fit its numbers
+    /// and not the outer ones) until its `END` comes. One at a time; the warning says why.
+    pub fn open_ghost(&mut self, text: &str) -> Vec<Event> {
+        let events = self.warn(text);
+        if self.levels.len() < MAX_LEVELS && !self.levels.iter().any(|l| l.ghost) {
+            let mut level = Level::new();
+            level.ghost = true;
+            self.levels.push(level);
+        }
+        events
+    }
+
     /// The shell of the innermost level is gone (`END`): its open command ends without a status.
     pub fn close_level(&mut self, off: u64, now: SystemTime) -> Vec<Event> {
         if self.levels.len() <= 1 {
@@ -308,6 +324,12 @@ impl Timeline {
         let mut events = Vec::new();
         while self.levels.len() > k + 1 {
             events.extend(self.close_top(off, now));
+        }
+        if let Some(level) = self.levels.get_mut(k).filter(|l| l.ghost) {
+            if level.cur.is_none() || !matches!(mark.kind, Kind::Text { .. } | Kind::Start { .. }) {
+                level.cur = Some(mark.seq);
+            }
+            return events;
         }
         let silent = self.levels.get(k).is_some_and(|l| {
             l.cur.is_some_and(|c| c == mark.seq) && matches!(mark.kind, Kind::Text { .. })
