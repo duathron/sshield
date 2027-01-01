@@ -171,8 +171,8 @@ def test_the_step_names_are_the_steps_of_full_sh_in_order() -> None:
     """One definition (result.STEPS); full.sh must run exactly these, each once, in this order."""
     ran = re.findall(r"^(?:run_step|start_step) (\S+) ", FULL_SH.read_text(), re.MULTILINE)
     assert ran == list(result.STEPS)
-    assert len(result.STEPS) == 19
-    assert len(set(result.STEPS)) == 19
+    assert len(result.STEPS) == 21
+    assert len(set(result.STEPS)) == 21
 
 
 def test_the_run_against_ssh_forced_is_a_step_of_both_systems() -> None:
@@ -193,10 +193,10 @@ def test_the_steps_of_the_shld_target_are_there_for_both_systems() -> None:
     assert result.STEPS.index("linux-shld-build") < result.STEPS.index("linux-shld-run")
 
 
-def test_the_steps_of_the_host_lab_come_after_the_rest_and_the_login_time_is_last() -> None:
+def test_the_steps_of_the_host_lab_come_after_the_rest_and_the_two_that_measure_time_are_last() -> None:
     steps = list(result.STEPS)
-    assert steps[-4:] == ["hosts-build", "hosts", "residue", "latency"]
-    assert steps[-5] == "linux-screens"
+    assert steps[-6:] == ["hosts-build", "hosts", "residue", "latency", "network", "throughput"]
+    assert steps[-7] == "linux-screens"
 
 
 def test_the_host_steps_run_beside_each_other_and_the_login_time_runs_alone() -> None:
@@ -204,7 +204,9 @@ def test_the_host_steps_run_beside_each_other_and_the_login_time_runs_alone() ->
     text = FULL_SH.read_text()
     assert text.index("start_step hosts ") < text.index("start_step residue ") < text.index("await_steps hosts residue")
     assert text.index("await_steps hosts residue") < text.index("run_step latency ")
+    assert text.index("run_step latency ") < text.index("run_step network ") < text.index("run_step throughput ")
     assert "start_step latency" not in text
+    assert "start_step throughput" not in text
     assert len(re.findall(r"^start_step ", text, re.MULTILINE)) == 2
     assert len(re.findall(r"^await_steps ", text, re.MULTILINE)) == 1
 
@@ -254,13 +256,14 @@ T1_STEPS = [
     "linux-shld-repeat",
     "linux-screens",
 ]
+T2_STEPS = [*T1_STEPS, "hosts-build", "hosts", "residue", "latency"]  # the nineteen steps of the part before T3
 
 
 def test_a_result_of_the_earlier_five_steps_stays_valid_for_check(repo: Path) -> None:
     """Old result files (lab/results/T0.json) have the five steps of the first version of full.sh."""
     write_result(repo, "T0", result.tree_hash(repo), steps=LEGACY)
     assert run_result(repo, "check", "T0").returncode == 0
-    assert [list(old) for old in result.LEGACY_STEPS] == [LEGACY, T1_STEPS]
+    assert [list(old) for old in result.LEGACY_STEPS] == [LEGACY, T1_STEPS, T2_STEPS]
 
 
 def test_a_result_of_the_fifteen_steps_of_the_part_before_stays_valid_for_check_but_not_for_a_new_one(
@@ -276,6 +279,27 @@ def test_a_result_of_the_fifteen_steps_of_the_part_before_stays_valid_for_check_
     p = run_result(repo, "check-changed", "origin/main")
     assert p.returncode == 1
     assert "steps" in p.stderr
+
+
+def test_a_result_of_the_nineteen_steps_of_the_part_before_stays_valid_for_check_but_not_for_a_new_one(
+    repo: Path,
+) -> None:
+    """lab/results/T2.json has the nineteen steps of the lab before the steps `network` and `throughput`: `check`
+    takes it, a result that a change adds or edits must have the current list."""
+    write_result(repo, "T2", result.tree_hash(repo), steps=T2_STEPS)
+    assert run_result(repo, "check", "T2").returncode == 0
+    set_origin_main(repo)
+    write_result(repo, "T9", result.tree_hash(repo), steps=T2_STEPS)
+    commit_all(repo)
+    p = run_result(repo, "check-changed", "origin/main")
+    assert p.returncode == 1
+    assert "steps" in p.stderr
+
+
+def test_null_control_the_current_list_is_not_the_list_of_the_part_before() -> None:
+    """The row above is only worth something if the two lists differ in exactly the new steps, at the end."""
+    assert list(result.STEPS[:19]) == T2_STEPS
+    assert list(result.STEPS[19:]) == ["network", "throughput"]
 
 
 def test_the_shipped_result_file_of_the_part_before_has_the_fifteen_steps() -> None:
@@ -593,7 +617,7 @@ PY_SHIM = """#!/bin/sh
 # Pretend python for the lab steps: run.py, matrix.py and screens.py do nothing (or change the tree); result.py is the
 # real one. Every call is logged with the SHLD_BIN it sees.
 case "$1" in
-lab/run.py | lab/matrix.py | lab/screens.py | lab/hosts.py | lab/residue.py | lab/latency.py)
+lab/run.py | lab/matrix.py | lab/screens.py | lab/hosts.py | lab/residue.py | lab/latency.py | lab/throughput.py)
     echo "py $* SHLD_BIN=${SHLD_BIN:-unset}" >>"$SHIELD_TEST_LOG"
     if [ "${SHIELD_TEST_ACTION:-}" = fail-hosts ] && [ "$1" = lab/hosts.py ] && [ "$2" = --parallel ]; then
         exit 1
@@ -659,13 +683,16 @@ def test_full_runs_the_steps_for_the_shld_target_in_this_order(repo: Path, tmp_p
     build_linux = calls[8]  # lab/build-linux.sh: the one step that has the network, so no `--network none`
     assert build_linux.startswith("docker run --rm -v ") and "rust:" in build_linux
     assert "--network" not in build_linux
-    beside = calls[-3:-1]  # hosts and residue run beside each other: their lines come in either order
+    beside = calls[-5:-3]  # hosts and residue run beside each other: their lines come in either order
     assert sorted(beside) == [
         "py lab/hosts.py --parallel 3 SHLD_BIN=unset",
         "py lab/residue.py --parallel 2 SHLD_BIN=unset",
     ]
-    assert calls[-1] == "py lab/latency.py SHLD_BIN=unset"  # alone, after both
-    assert calls[:8] + calls[9:-3] == [
+    assert calls[-3] == "py lab/latency.py SHLD_BIN=unset"  # alone, after both
+    # N1 in the container, then L2 alone on this machine: the two last, and the one that measures time is the very last
+    assert calls[-2] == f"{container} -m pytest -p no:cacheprovider --timeout=120 lab/tests/test_network.py"
+    assert calls[-1] == "py lab/throughput.py SHLD_BIN=unset"
+    assert calls[:8] + calls[9:-5] == [
         "cargo build --locked",
         "py lab/run.py --server loopback --target ssh SHLD_BIN=unset",
         "py lab/run.py --server loopback --target ssh-forced SHLD_BIN=unset",
