@@ -588,7 +588,9 @@ LIMIT_CODE = (
     "import os, resource, signal, sys\n"
     "n = int(sys.argv[1])\n"
     "resource.setrlimit(resource.RLIMIT_FSIZE, (n, n))\n"  # a file cannot grow past n bytes: the error is EFBIG
-    "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"  # else the signal ends the tool, as it would end any program
+    # Python starts with this signal ignored, and `exec` hands that on: the tool must be started as a user's shell
+    # starts it, with the default action (the signal ends a program that writes past the limit).
+    "signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
     "os.execv(sys.argv[2], sys.argv[2:])\n"
 )
 
@@ -626,6 +628,16 @@ def test_a_file_that_cannot_grow_any_more_stops_the_stream_and_not_the_session(t
     assert any(e["type"] == "warn" and "stream.raw stopped" in e["text"] for e in events), kinds(events)
     assert events[-2]["type"] == "end" and events[-2]["status"] == 0
     seal_of(directory)
+
+
+def test_null_control_the_size_limit_ends_a_program_that_was_started_with_the_default_action(tmp_path):
+    # The witness of the test above: what starts with `LIMIT_CODE` really is ended by the signal when it does not care.
+    command = "head -c 100000 /dev/zero > out 2>/dev/null"
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", LIMIT_CODE, "4096", "/bin/sh", "-c", command], cwd=tmp_path, check=False
+    )
+    assert done.returncode == 128 + int(signal.SIGXFSZ), done.returncode
+    assert (tmp_path / "out").stat().st_size == 4096
 
 
 def test_null_control_the_same_session_without_a_limit_is_whole(tmp_path):

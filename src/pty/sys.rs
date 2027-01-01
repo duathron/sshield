@@ -703,6 +703,22 @@ pub fn set_handler(sig: c_int, handler: extern "C" fn(c_int)) -> io::Result<()> 
     set_action(sig, &action_for(handler as libc::sighandler_t))
 }
 
+pub const SIGXFSZ: c_int = libc::SIGXFSZ;
+
+extern "C" fn catch_size_limit(_: c_int) {}
+
+/// A write past a file size limit (`ulimit -f`, `LimitFSIZE`) ends a process with SIGXFSZ, unless the signal is ignored
+/// or caught; with either the write fails with EFBIG, which the record takes as a failed write and goes on without.
+/// The signal is caught, not ignored: a caught signal is reset to its default action by `exec`, so that `ssh` and every
+/// program the tool starts get the signal as the user started the tool with it. What was ignored at the start stays
+/// ignored (and is inherited as it was).
+pub fn survive_size_limit() -> io::Result<()> {
+    if disposition(SIGXFSZ)?.is_ignored() {
+        return Ok(());
+    }
+    set_handler(SIGXFSZ, catch_size_limit)
+}
+
 /// All signals blocked. Returns what was blocked before, for `set_mask`.
 pub struct Mask(libc::sigset_t);
 
@@ -963,6 +979,49 @@ mod tests {
         assert!(kill_group(group, 0).is_ok());
         assert!(kill_group(group, SIGKILL).is_ok());
         assert!(!child.wait().unwrap().success());
+    }
+
+    /// The exit status of a program that writes 4 KiB into a file when files may not grow past 512 bytes: 153 when the
+    /// signal ended it (128 + 25), 1 when the write only failed.
+    fn status_of_a_program_that_writes_past_the_limit() -> Option<i32> {
+        let dir = crate::testdir::fresh("shl-xfsz-");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -f 1; head -c 4096 /dev/zero > \"$0\" 2>/dev/null")
+            .arg(dir.join("out"))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code());
+        let _ = std::fs::remove_dir_all(dir);
+        status
+    }
+
+    #[test]
+    fn a_file_size_limit_does_not_end_the_tool_and_leaves_its_programs_the_signal_it_had() {
+        let _fork = super::super::support::forking();
+        let before = disposition(SIGXFSZ).unwrap();
+        // Started with the default action: the tool catches the signal, a program it starts has the default again.
+        set_default(SIGXFSZ).unwrap();
+        assert_eq!(
+            status_of_a_program_that_writes_past_the_limit(),
+            Some(128 + SIGXFSZ),
+            "null control: a program with the default action is ended by the signal"
+        );
+        survive_size_limit().unwrap();
+        assert!(disposition(SIGXFSZ).unwrap().is_caught_by(catch_size_limit));
+        assert_eq!(
+            status_of_a_program_that_writes_past_the_limit(),
+            Some(128 + SIGXFSZ),
+            "a program that the tool starts is ended by the signal, as it would be without the tool"
+        );
+        // Started ignored: it stays ignored, and a program of the tool inherits that.
+        set_ignored(SIGXFSZ).unwrap();
+        assert_eq!(status_of_a_program_that_writes_past_the_limit(), Some(1));
+        survive_size_limit().unwrap();
+        assert!(disposition(SIGXFSZ).unwrap().is_ignored());
+        assert_eq!(status_of_a_program_that_writes_past_the_limit(), Some(1));
+        restore(SIGXFSZ, &before).unwrap();
     }
 
     #[test]

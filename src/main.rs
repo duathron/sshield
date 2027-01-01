@@ -91,6 +91,9 @@ fn pass_through(args: &[OsString], not_recorded: Option<&str>) -> ExitCode {
 /// An interactive session: `ssh -t` in a PTY of its own, unless the configuration of `ssh` says that the user asked for
 /// something else.
 fn session(args: &[OsString], request: &Request) -> ExitCode {
+    // A file size limit of the user (`ulimit -f`) makes a write to the record fail, and the record goes on without it;
+    // it must not end the tool, and with it the session. The programs of the tool get the signal as it was at the start.
+    let _ = pty::sys::survive_size_limit();
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
         Err(message) => return fail(&message),

@@ -318,6 +318,22 @@ def test_null_control_a_changed_environment_or_argument_is_reported_against_what
     assert problems(report, [b"web01", b"ls"], env)
 
 
+@pytest.mark.parametrize("ignored", [False, True], ids=["default-action", "ignored-at-start"])
+def test_a_program_of_a_session_gets_the_size_limit_signal_as_the_tool_was_started_with_it(tmp_path, stub_dir, ignored):
+    """Every `ssh` that the tool starts (`-G`, `-V` and the login, as far as the witness gets), seen by a witness
+    written in C (a Python witness starts with SIGXFSZ ignored): what the tool did to the signal for itself is not
+    handed on."""
+    env = {"PATH": f"{stub_dir}:/usr/bin:/bin", "STUB_DIR": str(tmp_path)}
+    ignore = (signal.SIGXFSZ,) if ignored else ()
+    with Session(tmp_path, "", argv=[shld(), "web01"], env_extra=env, ignore=ignore) as s:
+        assert s.end() == ("exited", 0), s.received
+    lines = [line.split() for line in (tmp_path / "calls").read_text().splitlines()]
+    assert len(lines) >= 3 and lines[0][0] == "G", lines  # at least `-G`, `-V` and the login
+    for _, pid in lines:
+        seen = read_report(tmp_path, int(pid))
+        assert (int(signal.SIGXFSZ) in seen.ignored) == ignored, (pid, seen.ignored)
+
+
 # --- rule 2: ssh -G runs only for a session, once, with the arguments of the user
 
 
