@@ -24,7 +24,8 @@ const LENGTH_WIDTH: usize = 8;
 /// How long the bash part of a second shell waits for each of the two answers of the tool (the word, the payload).
 const READ_SECONDS: u32 = 6;
 
-/// How often bash 3 looks (every 10 ms) for its one-line start file in the pipe before it gives up: about two seconds.
+/// How often bash 3 looks for its one-line start file in the pipe before it gives up. Each look is a `sleep 0.01` and the
+/// start of that program: measured 3.4 s in all, so a few seconds.
 const PIPE_TRIES: u32 = 200;
 
 /// The variable that tells the rc of a shell that it is a second one (`shsu`). The rc takes it out of the environment.
@@ -274,13 +275,17 @@ fn length_field(length: usize) -> Option<String> {
 /// closes both descriptors and runs the text by `eval`. No file is made: a here-string would be one in `/tmp` on bash 3.2.
 /// The line is put into a variable first (bash 3.2 handles `\"` badly inside `<(…)`). Its quote and dollar sign come from
 /// `printf` with octal codes: the part must hold no backslash before a quote, a dollar sign or a backslash, because `fish`
-/// (a login shell of the host) reads `\\` in single quotes as one backslash and the command would break. A pipe that reports no size, or a
-/// line that does not come, ends it: `say` is the statement for that, run before anything was read from the terminal. The
-/// trial with `xy` finds a system with no size at once (the first byte is read, so one is left; that read has a limit of
-/// two seconds too); only a line that is late for two seconds is waited for.
+/// (a login shell of the host) reads `\\` in single quotes as one backslash and the command would break. Every expansion
+/// is quoted, because `BASH_ENV` of the host may set `IFS` (to digits, for example). A pipe that reports no size, or a
+/// line that does not come, ends it: `say` is the statement for that, run before anything was read from the terminal,
+/// after both pipes are closed. The trial with `xy` finds a system with no size at once (the first byte is read, so one
+/// is left; that read has a limit of two seconds); only a line that is late for a few seconds is waited for.
 fn bash3_setup(say: &str) -> String {
+    // The one place of the refusal: both pipes are closed first, so that a login shell after it has only what `sshd`
+    // gave it.
+    let say = format!("exec 3<&- 5<&-; {say}");
     format!(
-        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -t 2 -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_q=$(printf "\042"); __shld_d=$(printf "\044"); __shld_l="IFS= read -r -d ${{__shld_q}}${{__shld_q}} __shld_e <&4; exec 3<&- 4<&-; eval ${{__shld_q}}unset __shld_e; ${{__shld_d}}__shld_e${{__shld_q}}"; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ $__shld_n -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
+        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -t 2 -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_q=$(printf "\042"); __shld_d=$(printf "\044"); __shld_l="IFS= read -r -d ${{__shld_q}}${{__shld_q}} __shld_e <&4; exec 3<&- 4<&-; eval ${{__shld_q}}unset __shld_e; ${{__shld_d}}__shld_e${{__shld_q}}"; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ "$__shld_n" -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
     )
 }
 
@@ -917,7 +922,7 @@ mod tests {
             assert!(at("sleep 0.01; done; fi; ") < at("stty raw"));
             assert_eq!(part.matches("-s /dev/fd/").count(), 2);
             // The limit: 200 looks, 10 ms apart.
-            assert!(part.contains(r#"[ $__shld_n -lt 200 ] ||"#), "{part}");
+            assert!(part.contains(r#"[ "$__shld_n" -lt 200 ] ||"#), "{part}");
             assert!(part.contains("__shld_n=$((__shld_n+1))"));
             assert!(part.contains("sleep 0.01;"));
             assert!(part.contains("__shld_n=0; until [ -s /dev/fd/3 ]"));
@@ -1005,7 +1010,12 @@ mod tests {
             r#"printf "\001SHD:{}:NO:pipe\001"; {login}"#,
             "44".repeat(16)
         );
-        assert_eq!(part.matches(&format!("{{ {say}; }}")).count(), 2, "{part}");
+        assert_eq!(
+            part.matches(&format!("{{ exec 3<&- 5<&-; {say}; }}"))
+                .count(),
+            2,
+            "{part}"
+        );
         assert!(part.find("NO:pipe") < part.find("RDY"));
         assert!(part.find("NO:pipe") < part.find("stty"));
         // The plain `bash_part` ends the shell.
@@ -1016,7 +1026,9 @@ mod tests {
         let second = bash_part(&id(0x44), 1234, false, true).unwrap();
         let line = r#"printf "shld: this bash 3 cannot read its start from a pipe here, no shell was started\n" >&2; exit 1"#;
         assert_eq!(
-            second.matches(&format!("{{ {line}; }}")).count(),
+            second
+                .matches(&format!("{{ exec 3<&- 5<&-; {line}; }}"))
+                .count(),
             2,
             "{second}"
         );

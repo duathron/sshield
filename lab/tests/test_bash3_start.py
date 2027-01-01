@@ -13,13 +13,14 @@ gets a prompt.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
 import test_rc as rc
-from pty_host import IMAGE, Host, leave, start
+from pty_host import IMAGE, Host, ask, host_env, leave, start
 from test_rc import case_for
 from test_rc import session as session_
 from test_shsu import session as shsu_session
@@ -204,7 +205,7 @@ def test_a_pipe_with_no_size_is_refused_at_once_not_after_the_wait(tmp_path: Pat
     late = Late(tmp_path, None, NO_SIZE)
     case = case_for()
     with session_(case, env=late.env, ready=False, share=(tmp_path,)) as s:
-        # The trial with two bytes finds it: the answer comes in far less time than the wait of two seconds.
+        # The trial with two bytes finds it: the answer comes in far less time than the wait of a few seconds.
         begin = time.monotonic()
         s.host.expect(f"\x01SHD:{case.ready}:NO:pipe\x01".encode(), 15)
         assert time.monotonic() - begin < 1.5
@@ -287,3 +288,99 @@ def test_the_real_tool_ends_no_history_with_status_2_and_the_reason_on_a_pipe_wi
     msg = "shld: --no-history cannot be kept on this host: bash 3 cannot read its start from a pipe"
     msg += "; no session was opened"
     assert msg in run.screen
+
+
+# The descriptors that a shell has open, by looking at each number: no program is started, so none is in the list that
+# is not the shell's.
+FDS = 'i=0; while [ $i -le 70 ]; do [ -e /dev/fd/$i ] && printf "FD<%s>" $i; i=$((i+1)); done; echo'
+PLAIN_PROMPT = rb"(?:P> |[$%] )"
+# The process substitutions of bash 3.2 leave their own descriptors 63 and 62 (ends of pipes that were read to their
+# end) in the shell that `exec` makes: the start of 189acd0 had them too (measured: {0, 1, 2, 62, 63} in the second
+# shell). They are the only ones that are allowed.
+BASH_OWN = {62, 63}
+
+
+def fds_of(answer: str) -> set[int]:
+    return {int(n) for n in re.findall(r"FD<([0-9]+)>", answer)}
+
+
+def fds_of_plain(tmp: Path, argv: list[str], prompt: bytes) -> set[int]:
+    """The same list for a shell that the tool has not touched: the reference of the tests below."""
+    with Host(argv, host_env(tmp, argv[0], PS1="P> "), tmp) as host:
+        host.expect_re(prompt, 10)
+        found = fds_of(ask(host, FDS, prompt=prompt))
+        host.send(b"exit\r")
+        host.finish()
+    return found
+
+
+def plain_bash_fds(tmp: Path) -> set[int]:
+    (tmp / "ref").mkdir(exist_ok=True)
+    return fds_of_plain(tmp / "ref", ["/bin/bash", "--norc", "--noprofile", "-i"], PLAIN_PROMPT)
+
+
+@needs_bash3
+def test_null_control_the_list_of_descriptors_shows_one_that_a_host_left_open(tmp_path: Path):
+    (tmp_path / "ref").mkdir()
+    opened = fds_of_plain(
+        tmp_path / "ref",
+        ["/bin/bash", "--norc", "--noprofile", "-i", "-c", "exec 9</dev/null; exec bash --norc --noprofile -i"],
+        PLAIN_PROMPT,
+    )
+    assert 9 in opened
+    assert 9 not in plain_bash_fds(tmp_path)
+
+
+@needs_bash3
+@pytest.mark.parametrize("options", [(), ("--no-history",)])
+@pytest.mark.parametrize("mode", [None, "start"])
+def test_the_first_shell_has_no_descriptor_open_that_a_plain_bash_has_not(
+    mode: str | None, options: tuple[str, ...], tmp_path: Path
+):
+    late = Late(tmp_path, mode)
+    with session_(case_for(*options), env=late.env, share=(tmp_path,)) as s:
+        found = fds_of(ask(s.host, FDS))
+        leave(s.host)
+    assert found - BASH_OWN == plain_bash_fds(tmp_path), found
+
+
+@needs_bash3
+def test_the_second_shell_has_no_descriptor_open_that_a_plain_bash_has_not(tmp_path: Path):
+    late = Late(tmp_path, None)
+    with shsu_session(tmp_path, host_env=late.env) as r:
+        first = fds_of(r.say(FDS))
+        r.into()
+        second = fds_of(r.say(FDS))
+        r.out_of()
+    reference = plain_bash_fds(tmp_path)
+    assert first - BASH_OWN == reference, first
+    assert second - BASH_OWN == reference, second
+
+
+@needs_bash3
+@pytest.mark.parametrize("how", ["no_size", "never"])
+def test_the_plain_session_after_a_refusal_has_only_the_descriptors_that_sshd_gave_it(how: str, tmp_path: Path):
+    late = Late(tmp_path, "never" if how == "never" else None, NO_SIZE if how == "no_size" else "")
+    case = case_for()
+    # The login shell is zsh: an interactive `sh -l` (bash on macOS) did not show the descriptor in a trial, so it would
+    # hide a leak.
+    with session_(case, env=late.env, ready=False, share=(tmp_path,), shell="zsh") as s:  # noqa: S604
+        s.host.expect(f"\x01SHD:{case.ready}:NO:pipe\x01".encode(), 15)
+        s.host.expect_re(PLAIN_PROMPT, 10)
+        found = fds_of(ask(s.host, FDS, prompt=PLAIN_PROMPT))
+        s.host.send(b"exit 0\r")
+        assert s.host.finish() == 0
+    (tmp_path / "ref").mkdir()
+    assert found == fds_of_plain(tmp_path / "ref", ["/bin/zsh", "-l"], PLAIN_PROMPT), found
+
+
+@needs_bash3
+def test_a_host_that_sets_ifs_to_digits_does_not_make_the_start_refuse(tmp_path: Path):
+    late = Late(tmp_path, None, "IFS=0123456789\n")
+    with session_(case_for(), env=late.env, share=(tmp_path,)) as s:
+        assert rc.value(s.host, "$((6*7))") == "42"
+        leave(s.host)
+    # Null control: the same host with IFS of digits and the plain `--no-history` start does not refuse either.
+    with session_(case_for("--no-history"), env=late.env, share=(tmp_path,)) as s:
+        assert rc.value(s.host, "$((6*7))") == "42"
+        leave(s.host)
