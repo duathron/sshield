@@ -3,6 +3,14 @@ mod bootstrap;
 mod handshake;
 mod login;
 mod pty;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the session by the next task of this part"
+    )
+)]
+mod record;
 mod runtime_dir;
 mod ssh;
 #[cfg(test)]
