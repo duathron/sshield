@@ -435,6 +435,17 @@ impl Recorder {
         self.total
     }
 
+    /// The clock of the record: the wall time at its start and the moment that this is the time of. Every event of the
+    /// session takes its time from it (`wall`), the marks of the shell too, so the times stand in the order of the lines.
+    pub fn clock(&self) -> (SystemTime, Instant) {
+        (self.started_at, self.started)
+    }
+
+    /// The time now, on the clock of the record.
+    pub fn now(&self) -> SystemTime {
+        self.wall(Instant::now())
+    }
+
     /// UTC time of an `Instant` of this session.
     fn wall(&self, now: Instant) -> SystemTime {
         self.started_at + now.saturating_duration_since(self.started)

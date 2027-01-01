@@ -720,6 +720,9 @@ def timeline_problems(
             problems.append(f"command {before['nr']} ends at {before['end']}, the next starts at {after['start']}")
     if [e["n"] for e in events] != list(range(len(events))):
         problems.append(f"the numbers of the events are {[e['n'] for e in events]}")
+    times = [e["t"] for e in events if "t" in e]
+    if times != sorted(times):
+        problems.append(f"the times of the events are not in the order of the lines: {times}")
     types = [e["type"] for e in events]
     if types[:1] != ["start"] or types[-2:] != ["end", "seal"] or types.count("end") != 1:
         problems.append(f"the record does not run from start to end and seal: {types}")

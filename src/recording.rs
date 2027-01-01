@@ -171,7 +171,7 @@ impl Record {
     ) {
         let size = sys::get_winsize(sys::STDIN).map_or((0, 0), |w| w.size());
         let event = start_event(request, args, user, payload, size, ssh_version);
-        self.recorder.event(event, SystemTime::now());
+        self.recorder.event(event, self.recorder.now());
     }
 
     /// The descriptors the monitor must close.
@@ -181,7 +181,7 @@ impl Record {
 
     pub fn warn(&mut self, text: &str) {
         let warn = Event::Warn(Warn { text: text.into() });
-        self.recorder.event(warn, SystemTime::now());
+        self.recorder.event(warn, self.recorder.now());
     }
 
     /// The end and the seal. `status` is the exit status of `ssh`, `None` when a signal ended it; `reason` says why there
@@ -331,12 +331,19 @@ mod tests {
     }
 
     fn rig_with(args: &[OsString], host: &str, user: &str) -> Rig {
+        rig_on_clock(args, host, user, Some(Duration::ZERO))
+    }
+
+    /// `skew`: the handshake takes the clock of the record and is that much ahead of it (`None`: its own clock, as
+    /// before the fix: it was made a little after the record, so it runs ahead of it by the time in between).
+    fn rig_on_clock(args: &[OsString], host: &str, user: &str, skew: Option<Duration>) -> Rig {
         let base = crate::testdir::fresh("shl-rc4-");
         let t0 = Instant::now();
         let mut recorder =
             Recorder::create(&base, &CaseName::default_case(), "web01", SystemTime::now()).unwrap();
         let start = start_event(&request(&[], host), args, user, None, (80, 24), None);
-        recorder.event(start, SystemTime::now());
+        let at = recorder.now();
+        recorder.event(start, at);
         let bootstrap = Bootstrap {
             command: OsString::new(),
             payload: b"x".to_vec(),
@@ -345,10 +352,15 @@ mod tests {
             mark: Id::random().unwrap(),
         };
         let mark = bootstrap.mark.as_str().to_string();
+        let mut hs = Handshake::new(&bootstrap, None, t0).with_events(true);
+        if let Some(skew) = skew {
+            let (wall, at) = recorder.clock();
+            hs = hs.on_clock(wall + skew, at);
+        }
         Rig {
             base,
             recorder,
-            hs: Handshake::new(&bootstrap, None, t0).with_events(true),
+            hs,
             t0,
             mark,
         }
@@ -420,6 +432,36 @@ mod tests {
 
     fn tidy(base: &Path) {
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The lines of a record stand in the order of their times: the marks of the shell, the end that closes what is open
+    /// and the end of the session take their time from the one clock of the record (F4 of the gate: the last command was
+    /// 20 ms later than the end that was written after it).
+    #[test]
+    fn the_events_of_a_session_stand_in_the_order_of_their_times() {
+        for (skew, ordered) in [
+            (Some(Duration::ZERO), true),
+            // Null control: a handshake that runs 5 s ahead of the record (the two clocks of old) is out of order.
+            (Some(Duration::from_secs(5)), false),
+        ] {
+            let mut rig = rig_on_clock(&[], "web01", "lab", skew);
+            // The moments are at the start (the test does not wait): later than the real clock would make them out of order.
+            rig.out(&rig.prompt(1, 0), 0);
+            rig.typed(b"\r", 0);
+            let second = rig.prompt(2, 0);
+            rig.out(&second, 0);
+            rig.typed(b"\r", 0);
+            let (dir, events, base) = rig.sealed();
+            let times: Vec<&str> = events.iter().map(|e| e["t"].as_str().unwrap()).collect();
+            assert_eq!(
+                times.windows(2).all(|w| w[0] <= w[1]),
+                ordered,
+                "{skew:?}: {times:?}"
+            );
+            assert!(!of_type(&events, "cmd").is_empty(), "{skew:?}: {events:?}");
+            let _ = dir;
+            tidy(&base);
+        }
     }
 
     /// The start line has the length limit of `verify`: an untouched record of a call with a huge command line is not

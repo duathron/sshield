@@ -348,6 +348,10 @@ fn session_over(
     let mut handshake = Handshake::new(bootstrap, request.modes.promise(), Instant::now())
         .with_tmux(request.modes.tmux.is_some())
         .with_events(record.is_some());
+    if let Some(record) = record.as_ref() {
+        let (wall, at) = record.recorder.clock();
+        handshake = handshake.on_clock(wall, at);
+    }
     progress.started = Some(Instant::now());
     say(&status_line(request));
     let first = hooked(

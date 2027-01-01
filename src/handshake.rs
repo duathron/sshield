@@ -843,8 +843,10 @@ pub struct Handshake {
     events: Vec<(SystemTime, Recorded)>,
     /// Whether anybody takes the events: if not, they are not kept.
     collect: bool,
-    /// The wall clock at `start`: the time of a mark is this plus the time since `start`.
+    /// The wall clock at `clock_from`: the time of a mark is this plus the time since `clock_from`.
     clock: SystemTime,
+    /// The moment that `clock` is the time of: `start`, or the start of the record (`on_clock`).
+    clock_from: Instant,
     /// The place in the raw stream (`stream.raw`) where the next output begins.
     raw_pos: u64,
     /// The place of the mark that `on_event` is working on.
@@ -883,6 +885,7 @@ impl Handshake {
             events: Vec::new(),
             collect: false,
             clock: SystemTime::now(),
+            clock_from: now,
             raw_pos: 0,
             mark_off: 0,
         }
@@ -894,6 +897,14 @@ impl Handshake {
     /// The events of the timeline are kept for `take_events` (a session that is recorded).
     pub fn with_events(mut self, on: bool) -> Handshake {
         self.collect = on;
+        self
+    }
+
+    /// The clock of the record: the time of a mark, of the end that closes what is open and of every other event of the
+    /// session comes from ONE clock (the record's own), so that the events stand in the order of their times.
+    pub fn on_clock(mut self, wall: SystemTime, at: Instant) -> Handshake {
+        self.clock = wall;
+        self.clock_from = at;
         self
     }
 
@@ -948,7 +959,7 @@ impl Handshake {
     }
 
     fn wall(&self, now: Instant) -> SystemTime {
-        self.clock + now.saturating_duration_since(self.start)
+        self.clock + now.saturating_duration_since(self.clock_from)
     }
 
     fn store(&mut self, events: Vec<Recorded>, at: SystemTime) {

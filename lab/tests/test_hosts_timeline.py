@@ -185,3 +185,11 @@ def test_a_line_typed_before_its_prompt_has_the_start_ahead_on_an_old_bash_and_t
     assert problems(new, start_source="mark", ahead=(1,)) == []
     new[3]["start_source"] = "ahead"
     assert any("start_source" in p for p in problems(new, start_source="mark", ahead=(1,)))
+
+
+def test_the_times_of_the_events_must_not_go_back():
+    assert problems(good()) == []
+    # Null control: the `exit` is 20 ms later than the end line that follows it (F4 of the gate).
+    late = changed(good(), 5, t="2027-01-01T10:00:04.500Z")
+    late[6]["t"] = "2027-01-01T10:00:04.480Z"
+    assert any("times of the events" in p for p in problems(late))
