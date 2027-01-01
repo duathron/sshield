@@ -17,7 +17,7 @@
     "id": "F003",
     "title": "T2: bootstrap: rc, prompt, shsu, fallback, --ir, --no-history, --tmux",
     "tier": "HIGH",
-    "status": "failing",
+    "status": "passing",
     "smoke_test": "tests/test_smoke_comfort.py::test_comfort_session_through_entry_point"
   },
   {

@@ -303,7 +303,12 @@ def _lab_ssh(lab: Lab) -> list[int]:
     """Pids of the live `ssh` processes of this lab: `ssh` with a path of the lab directory on its command line, which
     the background `ssh` of a shared connection has too (`-F LAB/config`; seen on macOS and in the container)."""
     out = subprocess.run(
-        ["ps", "-axo", "pid=,stat=,command="], capture_output=True, text=True, timeout=PS_TIMEOUT, check=True
+        ["ps", "-axo", "pid=,stat=,command="],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=PS_TIMEOUT,
+        check=True,
     ).stdout
     found = []
     for line in out.splitlines():

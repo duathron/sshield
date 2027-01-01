@@ -131,6 +131,18 @@ def test_a_late_writer_gives_the_whole_start_in_the_first_shell(mode: str, optio
 
 
 @needs_bash3
+def test_a_host_with_a_large_seconds_in_its_environment_still_waits_for_a_late_line(tmp_path: Path):
+    # The limit counts from the value of `SECONDS` at the start of the wait, not from 0: bash takes the initial value
+    # from the environment, and with 9999 a wait that counts from 0 would refuse at the first look, before the late
+    # writer (0.8 s) has written its line.
+    late = Late(tmp_path, "start")
+    with session_(case_for(), env={**late.env, "SECONDS": "9999"}, share=(tmp_path,)) as s:
+        assert rc.value(s.host, "$((6*7))") == "42"
+        leave(s.host)
+    assert set(late.marks()) == {"3", "4"}, late.marks()
+
+
+@needs_bash3
 def test_null_control_without_the_flag_no_writer_is_late_and_the_start_is_the_same(tmp_path: Path):
     late = Late(tmp_path, None)
     with session_(case_for(), env=late.env, share=(tmp_path,)) as s:
@@ -167,12 +179,23 @@ def test_a_pipe_that_is_not_filled_in_time_gives_the_plain_session_with_the_reas
     late = Late(tmp_path, "never")
     case = case_for()
     with session_(case, env=late.env, ready=False, share=(tmp_path,)) as s:
+        begin = time.monotonic()
         s.host.expect(f"\x01SHD:{case.ready}:NO:pipe\x01".encode(), 15)
+        # The limit is by the clock (`SECONDS`, limit 5: 4 to 5 s), not by a count of looks that a slow machine
+        # stretches to 8 s and more: the late writer of this mode comes after 8 s, so a NO before 7.5 s is the limit.
+        assert 3 < time.monotonic() - begin < 7.5
         # No payload was asked for, and the login shell follows: the session is a plain one.
         assert case.rdy not in s.host.buf
-        s.host.expect(b"$ ", 10)
-        s.host.send(b"echo alive-$((6*7))\r")
-        s.host.expect(b"alive-42", 5)
+        # No wait for a prompt: its look is the login shell's own (`$ `, `%`, a long host name), and a line typed before
+        # it is read stays in the terminal. The end mark is the answer, which the typed line does not contain; the line
+        # is sent again until it comes, for a shell that throws away what was typed before its first prompt.
+        for attempt in range(8):
+            s.host.send(b"echo alive-$((6*7))\r")
+            try:
+                s.host.expect(b"alive-42", 3)
+                break
+            except AssertionError:
+                assert attempt < 7, s.host.buf
         s.host.send(b"exit 0\r")
         assert s.host.finish() == 0
     assert "3" in late.marks()

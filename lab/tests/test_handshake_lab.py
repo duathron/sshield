@@ -162,7 +162,7 @@ class Slow:
     result: tuple[str, int] | None
     prompt: bool
     plain: bool  # the plain session of the second channel came
-    no_answer_at: float | None  # seconds after the host began its delay: the line "no answer from the host yet"
+    no_answer_at: float | None  # seconds after the start of the tool: the line "no answer from the host yet"
     command_runs: int
     plain_runs: int
     sessions: int
@@ -186,26 +186,28 @@ def slow_host(base: Path, type_at: float | None) -> Slow:
         "exec bash --noprofile --norc -i; fi"
     )
     with real_run(base, force) as lb, Session(base, "", argv=argv_for("shld", lb)) as s:
+        began = time.monotonic()  # the tool started a moment before this: its hold of 5 s runs from its start
         assert wait_for(lambda: runs(command_runs) == 1, 20), "the host did not begin its delay"
         t0 = time.monotonic()
         no_answer = None
         screen_at_plain, plain = "", False
         if type_at is None:
-            prompt = expect_prompt(s, 20)
+            # The host sleeps 7 s; the rest is the time of a slow machine (three of these hosts run at the same time).
+            prompt = expect_prompt(s, 45)
             if prompt:
                 s.type(b"echo $((6*7))\rexit 3\r")
         else:
             prompt = False
             pump_until(s, t0 + type_at)
             s.type(b"a")
-            no_answer = pump_expect(s, b"shld: no answer from the host yet", t0, 12)
+            no_answer = pump_expect(s, b"shld: no answer from the host yet", began, 12)
             assert s.expect(b"shld: the host answered after you typed, opening a plain session", 15), s.received
             plain = s.expect(b"PLAIN> ", 15)
             screen_at_plain = screen(s)
             if plain:
                 # the control: what the screen and the history hold when the payload does come to a plain bash
                 s.type(f"echo CANARY\r{PAYLOAD_HEAD}\rexit 0\r".encode())
-        result = s.end(20)
+        result = s.end(30)
         wait_for(history.exists, 3)
         return Slow(
             screen_at_plain,
@@ -251,7 +253,13 @@ def test_a_key_typed_after_the_release_gets_the_line_and_a_plain_session_and_the
 @pytest.mark.timeout(90)
 def test_a_key_typed_at_2_s_is_held_until_5_s_and_then_it_is_the_same_as_typed_at_6_s(slow):
     got = slow["typed at 2 s"]
-    assert got.no_answer_at is not None and 4.0 <= got.no_answer_at <= 6.0, f"released at {got.no_answer_at}"
+    # The hold is 5 s from the start of the tool, and the clock here starts at the start of the tool too (`began`). The
+    # reading can only be late, by what the machine adds before the line reaches the screen: measured 5.0 to 5.3 s at
+    # normal speed and up to 10 s under `taskpolicy -b` (20 runs), so the test has no upper bound that holds on a slow
+    # machine and is still narrow. A hold of 3 s or of 4 s (or a release at the key) is red. The upper side (5 s, not
+    # 7 s) is pinned by the Rust test `after_5_s_without_an_answer_the_keyboard_is_free_and_the_channel_stays`
+    # (4999 ms: held, 5 s: released).
+    assert got.no_answer_at is not None and got.no_answer_at >= 4.5, f"released at {got.no_answer_at}"
     assert got.plain and got.result == ("exited", 0), got.screen
     assert (got.command_runs, got.plain_runs, got.sessions) == (1, 1, 2)
     assert_payload_nowhere(got)
