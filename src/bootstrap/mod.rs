@@ -272,13 +272,15 @@ fn length_field(length: usize) -> Option<String> {
 /// So the start file is one short line, one write far below `PIPE_BUF`, and bash starts only when `-s` sees that line in
 /// the pipe. The line reads the payload from a second pipe up to its end (`read -d ""`: that waits for a late writer),
 /// closes both descriptors and runs the text by `eval`. No file is made: a here-string would be one in `/tmp` on bash 3.2.
-/// The line is put into a variable first (bash 3.2 handles `\"` badly inside `<(…)`). A pipe that reports no size, or a
+/// The line is put into a variable first (bash 3.2 handles `\"` badly inside `<(…)`). Its quote and dollar sign come from
+/// `printf` with octal codes: the part must hold no backslash before a quote, a dollar sign or a backslash, because `fish`
+/// (a login shell of the host) reads `\\` in single quotes as one backslash and the command would break. A pipe that reports no size, or a
 /// line that does not come, ends it: `say` is the statement for that, run before anything was read from the terminal. The
 /// trial with `xy` finds a system with no size at once (the first byte is read, so one is left; that read has a limit of
 /// two seconds too); only a line that is late for two seconds is waited for.
 fn bash3_setup(say: &str) -> String {
     format!(
-        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -t 2 -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_l="IFS= read -r -d \"\" __shld_e <&4; exec 3<&- 4<&-; eval \"unset __shld_e; \$__shld_e\""; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ $__shld_n -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
+        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -t 2 -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_q=$(printf "\042"); __shld_d=$(printf "\044"); __shld_l="IFS= read -r -d ${{__shld_q}}${{__shld_q}} __shld_e <&4; exec 3<&- 4<&-; eval ${{__shld_q}}unset __shld_e; ${{__shld_d}}__shld_e${{__shld_q}}"; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ $__shld_n -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
     )
 }
 
@@ -886,7 +888,9 @@ mod tests {
         let end = part
             .find("\"; exec 3< <(")
             .unwrap_or_else(|| panic!("{part}"));
-        part[begin..end].replace("\\\"", "\"").replace("\\$", "$")
+        part[begin..end]
+            .replace("${__shld_q}", "\"")
+            .replace("${__shld_d}", "$")
     }
 
     #[test]
@@ -944,7 +948,35 @@ mod tests {
             assert!(line.len() + 1 < 128, "{line}");
             // The variable of the text goes first, inside the text that `eval` gets, so that `$?` is the one of the rc.
             assert!(line.find("unset __shld_e") < line.find("$__shld_e\""));
+            // The quote and the dollar sign of the line are made by `printf` with octal codes, as `"` and `$`.
+            assert!(part.contains(r#"__shld_q=$(printf "\042"); __shld_d=$(printf "\044"); "#));
         }
+    }
+
+    #[test]
+    fn no_part_holds_a_backslash_before_a_quote_a_dollar_sign_a_backtick_or_a_backslash() {
+        // `fish`, a login shell of the host, reads `\\` inside single quotes as one backslash, so the command that `sh`
+        // gets would differ from the one that was built (measured in the lab container: `unexpected EOF`).
+        for ir in [false, true] {
+            for second in [false, true] {
+                let part = bash_part(&id(0x44), 1234, ir, second).unwrap();
+                let bytes = part.as_bytes();
+                for pair in bytes.windows(2) {
+                    assert!(
+                        !(pair[0] == b'\\'
+                            && matches!(pair[1], b'"' | b'$' | b'`' | b'\\' | b'\'')),
+                        "{part}"
+                    );
+                }
+            }
+        }
+        // Null control: the windows do see such a pair.
+        assert!(
+            "a\\\"b"
+                .as_bytes()
+                .windows(2)
+                .any(|p| p[0] == b'\\' && p[1] == b'"')
+        );
     }
 
     #[test]
