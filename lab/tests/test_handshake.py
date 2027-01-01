@@ -134,6 +134,9 @@ def test_a_host_that_says_nothing_keeps_the_channel_and_frees_the_keyboard_after
     assert len(calls) == 1, "the channel stays the session: a ForceCommand runs once"
 
 
+# Two runs of a host that sleeps 7 s before it answers: about 16 s of the test are those sleeps (plus the 5 s hold of
+# the second run), so the limit of 30 s of the others leaves too little for a slow machine.
+@pytest.mark.timeout(90)
 def test_a_slow_host_that_answers_late_without_typing_gets_no_line_at_all(tmp_path):
     with run(tmp_path, "late:7") as s:
         assert s.expect(b"UP", 20), s.received

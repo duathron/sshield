@@ -1,35 +1,46 @@
 #!/bin/sh
-# The lab tests on this Mac the way the macOS job of CI runs them, on a slow machine.
+# The lab tests on this Mac the way the macOS job of CI runs them.
 #
-#   sh scripts/lab-macos.sh [TEST_FILE ...]
+#   sh scripts/lab-macos.sh [--slow] [TEST_FILE ...]
 #
 # Without arguments: every file of lab/tests, in parallel shards made by lab/shard.py (each file in exactly one shard;
-# checked here). With files: only those, dealt to the shards one by one. Each shard has its own pytest process, its own
-# junit file and its own temp folder, and runs under `taskpolicy -b` (background priority: the CI machine is slower than
-# this Mac, and a wait that is right only on a fast machine shows up here), with `--timeout=30` as in CI and with no
-# `tmux` in PATH (the runner of CI has none: the screen tests skip there).
+# checked here), each shard with its own pytest process, junit file and temp folder, `--timeout=30` as in CI and no
+# `tmux` in PATH (the runner of CI has none: the screen tests skip there). Measured: one such process needs about as
+# long for the 342 tests of the third CI shard as CI does (306 s here, 318 s in CI), so a full run of 3 shards is CI
+# speed, a few minutes.
+# With files: only those, dealt to the shards one by one.
+# --slow: every shard runs under `taskpolicy -b` (background priority: on Apple silicon only the efficiency cores, about
+# 8 times slower than CI) with one shard per efficiency core. For a new or changed test, run it 20 times that way. A
+# full run that way takes more than half an hour.
 # Ends with a summary; exit code 1 when a shard is red or ran no test, 2 when the run could not start.
 #
-# Environment: SHARDS (default: the number of efficiency cores, 2 on most Apple-silicon Macs: `taskpolicy -b` puts
-# everything on them, so more shards only make every test slower than it is on the CI machine). KEEP=1 keeps the work
-# folder (logs, junit files) also when everything is green. PYTEST_ARGS adds arguments to each pytest call.
-# An interrupt (Ctrl-C, TERM) ends the process groups of the shards of this run and the processes below them, nothing
-# else. What it does not do: the host name and the prompt of the CI machine are not made here.
+# Environment: SHARDS (default 3 as in CI; with --slow the number of efficiency cores, 2 on most Apple-silicon Macs).
+# KEEP=1 keeps the work folder (logs, junit files) also when everything is green. PYTEST_ARGS adds arguments to each
+# pytest call. An interrupt (Ctrl-C, TERM) ends the process groups of the shards of this run and the processes below
+# them, nothing else. Not made: the host name and the prompt of the CI machine.
 ulimit -f 1048576
 set -eu
 
 cd "$(dirname "$0")/.."
 repo=$(pwd)
 
-if [ "$(uname -s)" != Darwin ] || ! command -v taskpolicy >/dev/null 2>&1; then
-    echo "lab-macos.sh: needs macOS (taskpolicy)" >&2
+slow=""
+if [ "${1:-}" = --slow ]; then
+    slow=1
+    shift
+fi
+if [ "$(uname -s)" != Darwin ] || { [ -n "$slow" ] && ! command -v taskpolicy >/dev/null 2>&1; }; then
+    echo "lab-macos.sh: needs macOS (and taskpolicy for --slow)" >&2
     exit 2
 fi
 
-# Under `taskpolicy -b` everything runs on the efficiency cores (2 on a Mac mini / Studio / MacBook Pro M-series with 10
-# cores): one shard per such core is the slow machine; more shards only make every test slower than the CI machine.
-cores=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 2)
-shards=${SHARDS:-$cores}
+if [ -n "$slow" ]; then
+    shards=${SHARDS:-$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 2)}
+    policy="taskpolicy -b"
+else
+    shards=${SHARDS:-3}
+    policy=""
+fi
 case $shards in '' | *[!0-9]* | 0)
     echo "lab-macos.sh: SHARDS must be a positive number" >&2
     exit 2
@@ -133,34 +144,62 @@ else
     done
 fi
 
-echo "lab-macos.sh: $shards shards, work folder $work"
+# Files that look at the process table of the whole machine (the `sshd` of every lab before and after; the attacker of
+# test_shsu_attack reads the identifier from any `sudo` on the machine) cannot run next to the other shards: on CI every
+# shard has a machine of its own. Measured: next to the others, 10 of their tests were red. They run alone, after the shards.
+exclusive="test_run.py test_server.py test_session_killed.py test_shsu_attack.py"
+last=$((shards + 1))
+: >"$work/files-$last"
+k=1
+while [ "$k" -le "$shards" ]; do
+    for f in $(cat "$work/files-$k"); do
+        case " $exclusive " in
+        *" ${f##*/} "*) echo "$f" >>"$work/files-$last" ;;
+        *) echo "$f" >>"$work/files-$k.new" ;;
+        esac
+    done
+    mv "$work/files-$k.new" "$work/files-$k" 2>/dev/null || : >"$work/files-$k"
+    k=$((k + 1))
+done
+
+echo "lab-macos.sh: $shards shards, then the files that need the machine alone, work folder $work"
 begin=$(date +%s)
 # Each shard is its own session and process group (setsid, then exec: the pid of the job is the group), so that an
 # interrupt ends exactly the processes of the shards of this run and nothing else. A job that the shell starts with `&`
 # has SIGINT and SIGQUIT ignored, and an ignored signal stays ignored through `exec`: the launcher sets both back, or
 # every test that sends Ctrl-C to a process of the test would see nothing happen.
+launch() {
+    mkdir -p "$work/tmp-$1"
+    files=$(cat "$work/files-$1")
+    (
+        TMPDIR=$work/tmp-$1
+        export TMPDIR PYTHONDONTWRITEBYTECODE=1
+        # shellcheck disable=SC2086  # $policy, the file names (no blank) and PYTEST_ARGS is a list of words on purpose
+        exec python3 -I -c 'import os, signal, sys; os.setsid(); [signal.signal(n, signal.SIG_DFL) for n in (2, 3)]; os.execvp(sys.argv[1], sys.argv[1:])' \
+            $policy "$py" -m pytest -p no:cacheprovider --timeout=30 -v -rfE --junitxml="$work/junit-$1.xml" \
+            ${PYTEST_ARGS:-} $files
+    ) >"$work/shard-$1.log" 2>&1 &
+    pids="$pids $!"
+}
+# Wait for the shards that were launched and keep their exit codes.
+settle() {
+    for p in $pids; do
+        if wait "$p"; then echo 0 >"$work/rc-$done"; else echo $? >"$work/rc-$done"; fi
+        done=$((done + 1))
+    done
+    pids=""
+}
+done=1
 k=1
 while [ "$k" -le "$shards" ]; do
-    mkdir -p "$work/tmp-$k"
-    files=$(cat "$work/files-$k")
-    (
-        TMPDIR=$work/tmp-$k
-        export TMPDIR PYTHONDONTWRITEBYTECODE=1
-        # shellcheck disable=SC2086  # the file names hold no blank; PYTEST_ARGS is a list of words on purpose
-        exec python3 -I -c 'import os, signal, sys; os.setsid(); [signal.signal(n, signal.SIG_DFL) for n in (2, 3)]; os.execvp(sys.argv[1], sys.argv[1:])' \
-            taskpolicy -b "$py" -m pytest -p no:cacheprovider --timeout=30 -v -rfE --junitxml="$work/junit-$k.xml" \
-            ${PYTEST_ARGS:-} $files
-    ) >"$work/shard-$k.log" 2>&1 &
-    pids="$pids $!"
+    if [ -s "$work/files-$k" ]; then launch "$k"; else echo 0 >"$work/rc-$k"; : >"$work/junit-$k.skip"; done=$((done + 1)); fi
     k=$((k + 1))
 done
-
-# Wait for each shard and keep its exit code.
-k=1
-for p in $pids; do
-    if wait "$p"; then echo 0 >"$work/rc-$k"; else echo $? >"$work/rc-$k"; fi
-    k=$((k + 1))
-done
+settle
+if [ -s "$work/files-$last" ]; then
+    launch "$last"
+    settle
+fi
 trap - INT TERM HUP
 seconds=$(($(date +%s) - begin))
 
@@ -168,7 +207,9 @@ bad=0
 total=0
 skipped=0
 k=1
-while [ "$k" -le "$shards" ]; do
+while [ "$k" -le "$last" ]; do
+    [ -f "$work/rc-$k" ] || { k=$((k + 1)); continue; }
+    [ -f "$work/junit-$k.skip" ] && { k=$((k + 1)); continue; }
     rc=$(cat "$work/rc-$k")
     # junit_count exits 1 for zero tests or a failure; its first stdout line has the counts, its stderr says why.
     line=$(python3 -I scripts/junit_count.py "$work/junit-$k.xml" 2>"$work/count-$k.err") || true
@@ -179,7 +220,7 @@ while [ "$k" -le "$shards" ]; do
         state=RED
         bad=$((bad + 1))
     fi
-    echo "shard $k/$shards: $state (pytest exit $rc) $line"
+    echo "shard $k: $state (pytest exit $rc) $line"
     t=$(echo "$line" | sed -n 's/^junit: tests=\([0-9]*\) skipped=\([0-9]*\).*/\1 \2/p')
     if [ -n "$t" ]; then
         total=$((total + ${t% *}))
@@ -191,7 +232,7 @@ if [ "$bad" -gt 0 ]; then
     echo "--- red tests"
     grep -h '^\(FAILED\|ERROR\) ' "$work"/shard-*.log || echo "(none named: see the logs)"
 fi
-echo "lab-macos.sh: $total tests, $skipped skipped, $bad of $shards shards red, $seconds s"
+echo "lab-macos.sh: $total tests, $skipped skipped, $bad shards red, $seconds s"
 if [ "$bad" -gt 0 ]; then
     echo "lab-macos.sh: FAILED; logs and junit files in $work"
     exit 1

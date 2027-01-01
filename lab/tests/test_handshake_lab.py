@@ -191,7 +191,8 @@ def slow_host(base: Path, type_at: float | None) -> Slow:
         no_answer = None
         screen_at_plain, plain = "", False
         if type_at is None:
-            prompt = expect_prompt(s, 20)
+            # The host sleeps 7 s; the rest is the time of a slow machine (three of these hosts run at the same time).
+            prompt = expect_prompt(s, 45)
             if prompt:
                 s.type(b"echo $((6*7))\rexit 3\r")
         else:
@@ -205,7 +206,7 @@ def slow_host(base: Path, type_at: float | None) -> Slow:
             if plain:
                 # the control: what the screen and the history hold when the payload does come to a plain bash
                 s.type(f"echo CANARY\r{PAYLOAD_HEAD}\rexit 0\r".encode())
-        result = s.end(20)
+        result = s.end(30)
         wait_for(history.exists, 3)
         return Slow(
             screen_at_plain,
@@ -251,7 +252,11 @@ def test_a_key_typed_after_the_release_gets_the_line_and_a_plain_session_and_the
 @pytest.mark.timeout(90)
 def test_a_key_typed_at_2_s_is_held_until_5_s_and_then_it_is_the_same_as_typed_at_6_s(slow):
     got = slow["typed at 2 s"]
-    assert got.no_answer_at is not None and 4.0 <= got.no_answer_at <= 6.0, f"released at {got.no_answer_at}"
+    # The hold is 5 s from the start of the tool, and the clock here starts when the host begins its delay, which is
+    # later by the start of the tool: on a slow machine the reading is early by that start. What the test tells apart:
+    # a release at the key (2 s) from a release at the end of the hold (about 5 s). So: clearly after the key, and
+    # before twice the hold.
+    assert got.no_answer_at is not None and 3.0 <= got.no_answer_at <= 8.0, f"released at {got.no_answer_at}"
     assert got.plain and got.result == ("exited", 0), got.screen
     assert (got.command_runs, got.plain_runs, got.sessions) == (1, 1, 2)
     assert_payload_nowhere(got)
