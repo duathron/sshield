@@ -167,7 +167,11 @@ def test_a_pipe_that_is_not_filled_in_time_gives_the_plain_session_with_the_reas
     late = Late(tmp_path, "never")
     case = case_for()
     with session_(case, env=late.env, ready=False, share=(tmp_path,)) as s:
+        begin = time.monotonic()
         s.host.expect(f"\x01SHD:{case.ready}:NO:pipe\x01".encode(), 15)
+        # The limit is by the clock (`SECONDS`, limit 5: 4 to 5 s), not by a count of looks that a slow machine
+        # stretches to 8 s and more: the late writer of this mode comes after 8 s, so a NO before 7.5 s is the limit.
+        assert 3 < time.monotonic() - begin < 7.5
         # No payload was asked for, and the login shell follows: the session is a plain one.
         assert case.rdy not in s.host.buf
         s.host.expect(b"$ ", 10)
