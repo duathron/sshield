@@ -409,8 +409,11 @@ def tmux_cmd(socket_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def socket_dir() -> Iterator[Path]:
     """The directory of the private `tmux` server of one test; the server is killed at the end (only this one)."""
     directory = short_dir()
-    yield directory
-    tmux_cmd(directory, "kill-server")
+    try:
+        yield directory
+    finally:
+        tmux_cmd(directory, "kill-server")
+        shutil.rmtree(directory, ignore_errors=True)  # made by this fixture, with the socket of its own server in it
 
 
 @contextlib.contextmanager

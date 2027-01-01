@@ -209,7 +209,7 @@ def test_null_control_the_snapshot_sees_a_new_file_in_each_place(tmp_path: Path)
         try:
             assert name in listing(TMP, False)
         finally:
-            (TMP / name).write_text("")
+            (TMP / name).unlink(missing_ok=True)  # made by this test
 
 
 def test_no_file_is_made_and_ps_shows_neither_the_payload_nor_the_mark(tmp_path: Path):

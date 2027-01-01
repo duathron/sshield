@@ -189,19 +189,29 @@ def test_tmux_does_nothing_in_the_second_shell_no_call_and_no_line(tmp_path: Pat
     log.write_text("")
     log.chmod(0o666)
     tool = Path("/usr/local/bin/tmux")
-    tool.write_text(f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in has-session) exit 1;; esac\nexit 0\n')
-    tool.chmod(0o755)
-    with session(tmp_path / "s", "--tmux", "wk") as r:
-        first_calls = lines(log)
-        assert first_calls and all("wk" in c for c in first_calls), first_calls
-        assert b"shld: tmux session wk" in r.seen()
-        before = len(r.seen())
-        r.into()
-        r.out_of()
-        r.into()
-        assert b"tmux" not in r.seen()[before:].replace(b"command -v tmux", b"")
-        assert lines(log) == first_calls
-        r.out_of()
+    # The stand-in is gone after the test, also when it fails: a file that was there is given back with its mode, a file
+    # that was not there is removed (this test made it).
+    old = (tool.read_bytes(), tool.stat().st_mode & 0o7777) if tool.exists() else None
+    try:
+        tool.write_text(f'#!/bin/sh\necho "$*" >> {log}\ncase "$1" in has-session) exit 1;; esac\nexit 0\n')
+        tool.chmod(0o755)
+        with session(tmp_path / "s", "--tmux", "wk") as r:
+            first_calls = lines(log)
+            assert first_calls and all("wk" in c for c in first_calls), first_calls
+            assert b"shld: tmux session wk" in r.seen()
+            before = len(r.seen())
+            r.into()
+            r.out_of()
+            r.into()
+            assert b"tmux" not in r.seen()[before:].replace(b"command -v tmux", b"")
+            assert lines(log) == first_calls
+            r.out_of()
+    finally:
+        if old is None:
+            tool.unlink(missing_ok=True)
+        else:
+            tool.write_bytes(old[0])
+            tool.chmod(old[1])
 
 
 # --- a promise that the second shell cannot keep ------------------------------------------------------------------
