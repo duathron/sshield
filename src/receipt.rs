@@ -305,6 +305,10 @@ mod tests {
 
     /// The receipt of a session in which the shell of the tool never came up.
     fn not_up(modes: &Modes, shsu: usize) -> String {
+        not_up_in(modes, shsu, false)
+    }
+
+    fn not_up_in(modes: &Modes, shsu: usize, color: bool) -> String {
         text(
             &Facts {
                 host: "web01",
@@ -318,7 +322,7 @@ mod tests {
                 up: false,
                 record: Some(&closed(Some([0xab; 32]), 0, 0)),
             },
-            false,
+            color,
         )
     }
 
@@ -802,6 +806,13 @@ mod tests {
         assert!(
             !lines[7].contains("\x1b[33m") && !lines[1].contains("\x1b[33m"),
             "{plain_session}"
+        );
+        // what the tool only asked of the host is a warning: it is not known that it ran
+        let asked = not_up_in(&Modes::default(), 0, true);
+        assert!(
+            asked.lines().any(|line| line
+                == "         \x1b[33mshld asked the host to start: sh, bash, base64, stty, head; whether they ran is not known\x1b[0m"),
+            "{asked}"
         );
         // a seal that was not written is a warning
         let unsealed = receipt(
