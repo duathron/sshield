@@ -31,6 +31,8 @@ use event::{CaseName, End, Event, Seal, Stamp, StreamMark, Warn};
 struct Limits {
     /// Bytes of `stream.raw`.
     raw_max: u64,
+    /// Bytes of `stream.idx`: the limit that `verify` reads, so that a record that was written is never too large to read.
+    idx_max: u64,
     /// Bytes of `events.jsonl`; a part of `reserve` stays free for the last two lines.
     events_max: u64,
     /// `stream.raw` stops when less than this is free on the disk.
@@ -42,6 +44,7 @@ struct Limits {
 impl Limits {
     const STANDARD: Limits = Limits {
         raw_max: 2 << 30,
+        idx_max: IDX_MAX,
         events_max: 256 << 20,
         min_free: 1 << 30,
         reserve: 64 << 10,
@@ -59,7 +62,7 @@ const FREE_EVERY_BYTES: u64 = 1 << 20;
 const FREE_EVERY: Duration = Duration::from_secs(5);
 /// Warnings per session (the last one says that there are no more).
 const MAX_WARNS: u32 = 100;
-/// The limit of `stream.idx`, used by `verify` (a block of 64 KB gives a line of at most 40 bytes).
+/// The limit of `stream.idx`, for the writer and for `verify` (a block of 64 KB gives a line of at most 40 bytes).
 const IDX_MAX: u64 = 64 << 20;
 
 const RAW: &str = "stream.raw";
@@ -511,6 +514,16 @@ impl Recorder {
         }
         let micros = since.saturating_duration_since(self.started).as_micros();
         let line = format!("{micros} {bytes}\n");
+        if self.idx_written + line.len() as u64 > self.limits.idx_max {
+            // The reader would call a longer file altered: the index stops here, as after a failed write.
+            self.errors += 1;
+            self.idx_stopped = true;
+            self.warn(
+                "stream.idx stopped: the size limit is reached".into(),
+                Instant::now(),
+            );
+            return;
+        }
         match self.write(Kind::Idx, line.as_bytes()) {
             Ok(()) => {
                 self.idx_hash.update(line.as_bytes());

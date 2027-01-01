@@ -610,6 +610,62 @@ fn the_raw_size_limit_stops_the_output_counts_the_rest_and_the_session_is_incomp
     assert_eq!(report_of(&dir2).verdict, Verdict::Intact);
 }
 
+/// Five blocks of one byte each, a block each millisecond; their lines of `stream.idx` are `1000 1`, `2000 1` and so on,
+/// 7 bytes each. Returns the store (which holds the folder), the folder, the seal and the number of lines that
+/// `stream.idx` holds.
+fn five_blocks_with_an_index_of_at_most(idx_max: u64) -> (Base, PathBuf, Sealed, usize) {
+    let base = Base::new();
+    let limits = Limits { idx_max, ..lim() };
+    let mut r = rec_with(&base, limits);
+    let t0 = r.started;
+    r.event(start_event(), SystemTime::now());
+    for n in 1..=5u64 {
+        let at = t0 + Duration::from_millis(n);
+        r.output(b"x", at);
+        r.tick(at + Duration::from_millis(300));
+    }
+    let dir = r.dir().to_path_buf();
+    let sealed = r.seal(end_event());
+    assert_eq!(
+        fs::read(dir.join(RAW)).unwrap(),
+        b"xxxxx",
+        "the output is whole"
+    );
+    let lines = fs::read_to_string(dir.join(IDX)).unwrap().lines().count();
+    (base, dir, sealed, lines)
+}
+
+#[test]
+fn the_index_stops_at_its_limit_and_the_record_is_incomplete_and_never_altered() {
+    // Null control: a limit that holds all five lines (35 bytes) gives an intact record.
+    let (_base, dir, sealed, lines) = five_blocks_with_an_index_of_at_most(35);
+    assert_eq!((lines, sealed.dropped, sealed.errors), (5, 0, 0));
+    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    // One byte less: the fifth line does not fit; the index stops there and says so once.
+    let (_base, dir, sealed, lines) = five_blocks_with_an_index_of_at_most(34);
+    assert_eq!((lines, sealed.dropped, sealed.errors), (4, 0, 1));
+    assert_eq!(fs::metadata(dir.join(IDX)).unwrap().len(), 28);
+    let report = report_of(&dir);
+    assert_eq!(report.verdict, inc(0, 1), "incomplete, not altered");
+    assert_eq!(state_of(&dir), State::Incomplete);
+    let warns: Vec<String> = lines_of(&dir)
+        .iter()
+        .filter(|l| l["type"] == "warn")
+        .map(|l| l["text"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(warns, ["stream.idx stopped: the size limit is reached"]);
+    // A limit in the middle of a line: no half line is written.
+    let (_base, dir, _, lines) = five_blocks_with_an_index_of_at_most(20);
+    assert_eq!(lines, 2);
+    assert_eq!(fs::metadata(dir.join(IDX)).unwrap().len(), 14);
+    assert_eq!(report_of(&dir).verdict, inc(0, 1));
+}
+
+#[test]
+fn the_index_of_a_session_has_the_limit_that_verify_reads() {
+    assert_eq!(Limits::STANDARD.idx_max, IDX_MAX);
+}
+
 #[test]
 fn the_output_stops_when_little_space_is_left_on_the_disk() {
     let base = Base::new();
