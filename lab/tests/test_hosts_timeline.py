@@ -53,8 +53,10 @@ def good(start_source: str = "mark") -> list[dict]:
     ]
 
 
-def problems(events: list[dict], wants: list[Want] = WANTS, start_source: str = "mark") -> list[str]:
-    return timeline_problems(events, wants, start_source, TMP)
+def problems(
+    events: list[dict], wants: list[Want] = WANTS, start_source: str = "mark", ahead: tuple[int, ...] = ()
+) -> list[str]:
+    return timeline_problems(events, wants, start_source, TMP, ahead)
 
 
 def changed(events: list[dict], index: int, **fields) -> list[dict]:
@@ -171,3 +173,15 @@ def test_the_record_of_the_client_goes_next_to_its_configuration_not_into_the_ho
     # null control: the line of plain `ssh` carries it too, harmlessly, and the variable is named once
     assert line.count("XDG_DATA_HOME=") == 1
     assert "XDG_DATA_HOME" in hostlab.client_line(config, "ssh", "C.UTF-8")
+
+
+def test_a_line_typed_before_its_prompt_has_the_start_ahead_on_an_old_bash_and_the_mark_on_a_new_one():
+    old = good("enter")
+    old[3]["start_source"] = "ahead"
+    assert problems(old, start_source="enter", ahead=(1,)) == []
+    # Null controls: the same record without the line being named as typed ahead, and a new bash with `ahead`.
+    assert any("start_source" in p for p in problems(old, start_source="enter"))
+    new = good("mark")
+    assert problems(new, start_source="mark", ahead=(1,)) == []
+    new[3]["start_source"] = "ahead"
+    assert any("start_source" in p for p in problems(new, start_source="mark", ahead=(1,)))

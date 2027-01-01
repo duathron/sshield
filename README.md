@@ -333,6 +333,16 @@ it: keep it separately).
 - A command line that the shell keeps out of its history (`HISTCONTROL=ignoreboth`: a leading space or a repeat) is in
   the timeline with the text `null`. On bash 4.2 (CentOS 7) the start of a command comes from the Enter key, not from a
   mark.
+- `timeline: full` is given only when the tool knows of no way in which a command could be missing. Lines that you type
+  before their prompt (a paste, a fast hand) are one such way on a host without `C` marks (bash before 4.4): the shell
+  reads them from its input and nothing announces them. The record then has `timeline: gap` with a `cause`, and the receipt
+  says `timeline: may be incomplete`. A line that was typed ahead and whose prompt comes is a command with its text and
+  `start_source: ahead`: its start is the end of the prompt before it, so it is not exact. An Enter that came while a command
+  ran is counted as typed ahead in such a shell even when it answered a program (a password); a line that you then type at a
+  clean prompt settles it. What is not seen: a line that you type while a command runs that was itself typed ahead (on the
+  wire it looks like a line at a clean prompt); in a shell with `C` marks, lines typed during a command whose marks then stop
+  for good (`PS1` changed in the same paste); a mark that is lost on the way (the reader does not lose marks, a broken or
+  forged stream does).
 - Control sequences of the host are not filtered yet: they act on your terminal as they do with plain `ssh`. The filter
   comes with T3b.
 - If the disk under the store hangs (a network drive), the session hangs with it. Keep the store on a local disk.

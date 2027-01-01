@@ -209,7 +209,17 @@ fn visible(f: &Facts) -> Vec<Line> {
 fn timeline(f: &Facts) -> Option<Line> {
     match f.coverage {
         Coverage::Full => None,
-        Coverage::Gap { since, enters } => Some(warning(
+        Coverage::Gap {
+            cause: Some(cause), ..
+        } => Some(warning(
+            "",
+            format!("timeline: may be incomplete, {}", one(cause)),
+        )),
+        Coverage::Gap {
+            since,
+            enters,
+            cause: None,
+        } => Some(warning(
             "",
             format!(
                 "timeline: may be incomplete, no marks after {}, {} lines entered since",
@@ -560,7 +570,11 @@ mod tests {
         let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
         let gap = receipt(
             &Modes::default(),
-            &Coverage::Gap { since, enters: 3 },
+            &Coverage::Gap {
+                since,
+                enters: 3,
+                cause: None,
+            },
             0,
             None,
             false,
@@ -592,11 +606,36 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_with_a_cause_says_the_cause_and_not_a_count_of_lines_after_a_mark() {
+        let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
+        let gap = receipt(
+            &Modes::default(),
+            &Coverage::Gap {
+                since,
+                enters: 1,
+                cause: Some("lines typed before their prompt may be missing".into()),
+            },
+            0,
+            Some(&closed(Some([2; 32]), 0, 0)),
+            false,
+        );
+        assert!(
+            gap.contains("         timeline: may be incomplete, lines typed before their prompt may be missing\n"),
+            "{gap}"
+        );
+        assert!(!gap.contains("no marks after"), "{gap}");
+    }
+
+    #[test]
     fn the_timeline_is_named_when_it_may_be_incomplete_and_is_silent_when_it_is_whole() {
         let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
         let gap = receipt(
             &Modes::default(),
-            &Coverage::Gap { since, enters: 3 },
+            &Coverage::Gap {
+                since,
+                enters: 3,
+                cause: None,
+            },
             0,
             Some(&closed(Some([2; 32]), 0, 0)),
             false,

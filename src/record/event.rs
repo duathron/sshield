@@ -215,6 +215,9 @@ pub enum StartSource {
     Mark,
     /// The first Enter after the prompt: the mark is missing.
     Enter,
+    /// The line was typed before its prompt (a paste, a fast hand) in a shell that sends no `C`: the start is the mark
+    /// `B` of the prompt before it, so it is not exact; the command began after it.
+    Ahead,
 }
 
 /// A command. `off` and `len` are the range in `stream.raw` (marks included). `level` is 0 for the shell of the login
@@ -255,8 +258,15 @@ pub enum Coverage {
     Full,
     /// There were no marks at all; `reason` says why.
     None { reason: String },
-    /// The marks stopped at `since`; `enters` lines were entered after that without a mark.
-    Gap { since: Stamp, enters: u64 },
+    /// The timeline may miss a command. Without `cause`: the marks stopped at `since`, `enters` lines were entered after
+    /// that without a mark. With a `cause` (one line of text): `since` is where the doubt begins, `enters` the lines that
+    /// are in doubt (0 when that is not a count of lines).
+    Gap {
+        since: Stamp,
+        enters: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
+    },
 }
 
 /// The reason in `end.reason` of a session whose login failed: `state` shows it as `login failed`.
@@ -467,10 +477,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Coverage::Gap {
                 since: at(86_400, 0),
-                enters: 3
+                enters: 3,
+                cause: None,
             })
             .unwrap(),
             json!({"state": "gap", "since": "1970-01-02T00:00:00.000Z", "enters": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(Coverage::Gap {
+                since: at(86_400, 0),
+                enters: 1,
+                cause: Some("lines were typed before their prompt".into()),
+            })
+            .unwrap(),
+            json!({"state": "gap", "since": "1970-01-02T00:00:00.000Z", "enters": 1,
+                   "cause": "lines were typed before their prompt"})
         );
     }
 

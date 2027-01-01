@@ -21,6 +21,8 @@ user `lab` and root), at the same time on all hosts:
   timeline   (H1) three commands: the record of the session (`events.jsonl` of this run) has each with its text,
              status, directory, in order, and the start from the mark (bash 4.4 and up) or the Enter (bash 4.2)
   ignoreboth (H2) `HISTCONTROL=ignoreboth`, a command twice and one with a leading space: text `null` for the last two
+  ahead      (H3) two lines in one write, the second typed before its prompt: both in the record, the timeline full,
+             the second with `start_source` `ahead` on bash before 4.4
 
 The system without bash (Alpine) gets one check, `plain`: the session is the plain one of the login shell, with one
 line of the tool, and `exit 7` comes back. Locale: each system gets a locale of its own that has UTF-8; a system that
@@ -71,6 +73,7 @@ CHECKS = (
     "slowrc",
     "timeline",
     "ignoreboth",
+    "ahead",
     "ir",
     "no-history",
     "tmux",
@@ -679,10 +682,13 @@ def start_source_of(major: int, minor: int) -> str:
     return "mark" if (major, minor) >= (4, 4) else "enter"
 
 
-def timeline_problems(events: list[dict], wants: list[Want], start_source: str, exit_cwd: str) -> list[str]:
+def timeline_problems(
+    events: list[dict], wants: list[Want], start_source: str, exit_cwd: str, ahead: tuple[int, ...] = ()
+) -> list[str]:
     """What is wrong with the events of one session against `wants` (the commands that were typed, in order) and the
     `exit` that ends the session. Text, status, directory, order and start source of each command; the end and the
-    seal; no warning but the ones of this lab."""
+    seal; no warning but the ones of this lab. `ahead`: the commands (counted from 0) that were typed before their
+    prompt: on a shell without `C` their start is `ahead`, not the Enter."""
     problems: list[str] = []
     cmds = [e for e in events if e.get("type") == "cmd"]
     if len(cmds) != len(wants) + 1:
@@ -698,8 +704,9 @@ def timeline_problems(events: list[dict], wants: list[Want], start_source: str, 
             problems.append(f"{name}: status {got['status']!r}, want {want.status!r}")
         if got["cwd"] != want.cwd:
             problems.append(f"{name}: directory {got['cwd']!r}, want {want.cwd!r}")
-        if got["start_source"] != start_source:
-            problems.append(f"{name}: start_source {got['start_source']!r}, want {start_source!r}")
+        want_source = "ahead" if i in ahead and start_source == "enter" else start_source
+        if got["start_source"] != want_source:
+            problems.append(f"{name}: start_source {got['start_source']!r}, want {want_source!r}")
         if got["level"] != 0:
             problems.append(f"{name}: level {got['level']}")
         if got["end"] is not None and got["end"] < got["start"]:
@@ -807,6 +814,17 @@ def check_ignoreboth(cx: Ctx, set_it: bool = True) -> list[str]:
     return problems + timeline_problems(events, wants, bash_start_source(cx.c), home)
 
 
+def check_ahead(cx: Ctx, second: str = "echo ah-two") -> list[str]:
+    """H3: two lines in ONE write (a paste), the second typed before its prompt. Both are in the record with their
+    text, and the timeline is full. On bash before 4.4 the second starts as `ahead` (its start is not exact).
+    `second`: what the control types (another text than the check wants)."""
+    home = home_of(cx.user)
+    steps = [("echo ah-one; sleep 1\r" + second, printed(cx, "ah-two", 1))]
+    events, problems = typed_timeline(cx, "HISTCONTROL=\n", steps)
+    wants = [Want("echo ah-one; sleep 1", 0, home), Want("echo ah-two", 0, home)]
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=(1,))
+
+
 # --- one host --------------------------------------------------------------------------------------------------------
 
 
@@ -845,6 +863,7 @@ def check_host(
                         out["slowrc"] = check_slow_bashrc(cx)
                         out["timeline"] = check_timeline(cx)
                         out["ignoreboth"] = check_ignoreboth(cx)
+                        out["ahead"] = check_ahead(cx)
                     elif mode == "ir":
                         out["ir"] = check_ir(cx)
                     else:
@@ -991,6 +1010,7 @@ def controls() -> dict[str, list[str]]:
         out["slowrc: a start of bash without --norc"] = red(check_slow_bashrc, bare, old) if old else []
         out["timeline: a third command that does not fail"] = red(check_timeline, bare, "true")
         out["ignoreboth: a shell without the setting"] = red(check_ignoreboth, bare, False)
+        out["ahead: another text of the second line"] = red(check_ahead, bare, "echo ah-two; :")
     return out
 
 
