@@ -101,3 +101,34 @@ def test_null_control_a_script_without_set_e_goes_on_after_the_failing_command_a
     p = run(tmp_path)
     assert p.returncode == 0, p.stdout + p.stderr
     assert os.path.exists(tmp_path / "date-count")
+
+
+# --- ONLY=shared and ONLY=exclusive: the two legs of the macOS test job run every file exactly once between them
+
+
+def ran(tmp_path: Path, only: str, script: str) -> list[str]:
+    """Run one leg of a fresh tree; give the names of the test files that ran (one entry per run of a file)."""
+    tree = tmp_path / only
+    tree.mkdir()
+    scratch(tree, ["test_a.py", "test_b.py", "test_server.py"], script)
+    p = run(tree, env={"ONLY": only, "SHARDS": "2"})
+    assert p.returncode == 0, p.stdout + p.stderr
+    return sorted(m.name.rsplit(".", 1)[0] for m in (tree / "marks").iterdir())
+
+
+def test_the_two_legs_run_each_file_once_and_share_no_file(tmp_path: Path) -> None:
+    shared = ran(tmp_path, "shared", SCRIPT)
+    exclusive = ran(tmp_path, "exclusive", SCRIPT)
+    assert shared == ["test_a.py", "test_b.py"]
+    assert exclusive == ["test_server.py"]
+    assert not set(shared) & set(exclusive)
+
+
+def test_null_control_a_leg_that_empties_the_wrong_file_list_runs_a_file_twice_and_misses_one(tmp_path: Path) -> None:
+    old = 'shared) : >"$work/files-$last" ;;'
+    assert SCRIPT.count(old) == 1
+    weak = SCRIPT.replace(old, 'shared) : >"$work/files-1" ;;')
+    shared = ran(tmp_path, "shared", weak)
+    exclusive = ran(tmp_path, "exclusive", weak)
+    assert sorted(shared + exclusive) != ["test_a.py", "test_b.py", "test_server.py"]
+    assert set(shared) & set(exclusive)
