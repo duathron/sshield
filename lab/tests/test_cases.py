@@ -48,6 +48,22 @@ def test_the_prompt_search_after_ctrl_c_is_not_a_single_look():
     assert "t2.expect(LOCAL_PROMPT" in source
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\rZP$ ~& [backgrounded]\r\nexit\r\r\nConnection to 127.0.0.1 closed.\r\r\n",
+        "~& [backgrounded]\r\n\rZP$ exit\r\r\nConnection to 127.0.0.1 closed.\r\r\n",
+        "~& [backgrounded]\r\nexit\r\r\nConnection to 127.0.0.1 closed.\r\r\n\rZP$ ",
+    ],
+)
+def test_the_local_prompt_after_background_is_found_wherever_the_background_ssh_writes(text: str):
+    """The first two are the texts of two red CI runs (macOS): the prompt was there, but not at the end."""
+    assert re.search(cases.PROMPT_ANYWHERE, text)
+    # Null control: the same text without the prompt.
+    assert not re.search(cases.PROMPT_ANYWHERE, text.replace("ZP$ ", ""))
+    assert "t.expect(PROMPT_ANYWHERE, 8)" in inspect.getsource(cases._keys)
+
+
 def test_settle_waits_for_the_pause_and_keeps_the_text(tmp_path):
     t = Terminal(tmp_path)
     try:

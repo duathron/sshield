@@ -86,6 +86,10 @@ TILDE_DOT_STATUS = 255  # exit status of ssh after `~.`; checked on macOS and in
 # at the prompt waits PROMPT_SETTLE first, through `_settle()`, the one place for it.
 PROMPT_SETTLE = 0.3
 
+# After `~&` the ssh in the background still writes (`exit`, `Connection to ... closed.`), before or after the local
+# prompt, so the prompt need not be the end of the text. The text is empty before the key is typed.
+PROMPT_ANYWHERE = LOCAL_PROMPT.removesuffix("$")
+
 FLOOD_LINES = 1_000_000
 FLOOD_SECONDS = 40.0
 DETAIL_CHARS = 300
@@ -722,7 +726,7 @@ def _keys(rec: _Recorder, target: Target, lab: Lab) -> None:
             if not t.expect(re.escape(escapes.background), 5):
                 return _verdict(False, t, f"`~&` did not show {escapes.background!r}")
             if escapes.background_ends:
-                return _verdict(t.expect(LOCAL_PROMPT, 8), t, "no local prompt after `~&`")
+                return _verdict(t.expect(PROMPT_ANYWHERE, 8), t, "no local prompt after `~&`")
             t.send("\recho ST''ILL\r")
             return _verdict(t.expect("STILL", 5), t, "the session did not go on after `~&`")
 
