@@ -215,7 +215,10 @@ def test_another_user_cannot_use_the_socket(tmp_path):
 # `ssh` that ends the shared connection right after the tool's `-O check` said it was there.
 VANISHING_SSH = """#!{python}
 import os, subprocess, sys, time
-real, args = {real!r}, sys.argv[1:]
+real, args, seen = {real!r}, sys.argv[1:], {seen!r}
+if "-S" in args:  # the directory of the socket is the runtime directory of this run of the tool
+    with open(seen, "a") as record:
+        record.write(os.path.dirname(args[args.index("-S") + 1]) + "\\n")
 status = subprocess.run([real, *args], check=False).returncode
 if "-O" in args and args[args.index("-O") + 1] == "check" and status == 0:
     socket = args[args.index("-S") + 1]
@@ -227,17 +230,14 @@ sys.exit(status)
 """
 
 
-def runtime_dirs() -> set[Path]:
-    return set(Path("/tmp").glob("sshield-*"))  # noqa: S108  (where the tool makes them)
-
-
 def vanishing_ssh(directory: Path) -> str:
-    """A directory for PATH with such an `ssh` in it, in front of the real one."""
+    """A directory for PATH with such an `ssh` in it, in front of the real one. It writes the runtime directories that
+    the tool gave it to `directory / "seen"`: the test looks only at those, never at what other runs make in /tmp."""
     real = shutil.which("ssh")
     assert real, "no ssh in PATH"
     program = directory / "vanishing" / "ssh"
     program.parent.mkdir()
-    program.write_text(VANISHING_SSH.format(python=sys.executable, real=real))
+    program.write_text(VANISHING_SSH.format(python=sys.executable, real=real, seen=str(directory / "seen")))
     program.chmod(0o755)
     return f"{program.parent}{os.pathsep}{os.environ['PATH']}"
 
@@ -245,7 +245,6 @@ def vanishing_ssh(directory: Path) -> str:
 def test_a_shared_connection_that_vanishes_before_the_session_ends_the_tool_with_an_error_and_one_login(tmp_path):
     with lab("loopback", force_command=REMOTE) as lb:
         before = logins(lb)
-        existing = runtime_dirs()  # of other runs: not looked at
         argv = [shld(), "-F", str(lb.config), lb.host]
         with Session(tmp_path, "", argv=argv, env_extra={"PATH": vanishing_ssh(tmp_path)}) as s:
             status = s.end()
@@ -253,7 +252,9 @@ def test_a_shared_connection_that_vanishes_before_the_session_ends_the_tool_with
             assert b"UP" not in s.received, "a session was started"
             assert s.received.strip(), "ssh says why it ended"
             assert logins(lb) - before == 1, (lb.dir / "sshd.log").read_text(errors="replace")[-2000:]
-            assert wait_for(lambda: not (runtime_dirs() - existing)), "a directory is left"
+            dirs = {Path(line) for line in (tmp_path / "seen").read_text().split()}
+            assert dirs and all(d.name.startswith("sshield-") for d in dirs), dirs  # the runtime directory was seen
+            assert wait_for(lambda: not [d for d in dirs if d.exists()]), f"a directory is left: {dirs}"
 
 
 def test_null_control_the_same_ssh_without_the_vanishing_gives_a_session(tmp_path):
