@@ -1,8 +1,10 @@
 name: ci
 
+# An edit of the pull request text does not start this workflow (`edited` is not in the list): only the tier check reads
+# the text, and it has its own workflow (tier.yml). So an edit can neither start the long jobs again nor cancel a run.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
 
@@ -26,19 +28,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The tier step runs BEFORE any PR code is executed (check.sh runs the PR's tests).
-      # It runs the BASE branch's copy of tier.py, so a PR cannot change how it is classified, and
-      # `python3 -I` so a file planted in the working directory (for example fnmatch.py) cannot shadow
-      # the standard library. The PR body comes in through env, never through ${{ }} inside run:.
-      # It fails when the PR body declares `Tier: LIGHT` (exact line of the PR template) and tier.py says HIGH.
-      - name: tier
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          set -o pipefail
-          git -c core.fsmonitor=false show "origin/$BASE_REF:scripts/tier.py" | python3 -I - "origin/$BASE_REF" --declared-from-env PR_BODY | tee -a "$GITHUB_STEP_SUMMARY"
       # cargo-deny is downloaded, not compiled, and the archive must match this pinned sha-256
       # (release 0.22.3, asset cargo-deny-0.22.3-aarch64-unknown-linux-musl.tar.gz).
       - name: cargo-deny
@@ -62,88 +51,75 @@ jobs:
       - name: check.sh
         run: sh scripts/check.sh
 
-  # The lab tests run as three shards in parallel jobs (lab/shard.py: by test file, every file in exactly one shard),
-  # next to a job that runs the lab itself. Each job builds what it needs: the image, and the Linux binary of shld
-  # (lab/build-linux.sh, the only step with the network; the rest runs with `--network none`). The shard number comes in
-  # through env, never through ${{ }} inside run:.
+  # Only `rust` runs on a push to `main`: the branch rule `strict` makes a pull request test the tree that the merge
+  # will produce, so the tests of the other jobs have run on exactly this tree already. `check` accepts `skipped` for the
+  # others on that event and on no other.
+  #
+  # The lab tests run side by side inside a job. Linux: several containers at once (lab/shard.py deals all files, each
+  # to one container; every container has its own process table), started by scripts/parallel.sh, which is red when one
+  # of them is. Each job builds what it needs: the image, and the Linux binary of shld (lab/build-linux.sh, the only
+  # step with the network; the rest runs with `--network none`). The shard list comes in through env, never through
+  # ${{ }} inside run:.
   linux-tests:
     name: linux-tests
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/3", "2/3", "3/3"]
+        shards: ["1/6 2/6 3/6", "4/6 5/6 6/6"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: build image
-        run: docker build -t sshield-lab -f lab/Dockerfile lab
-      - name: build shld
-        run: sh lab/build-linux.sh
-      # The null control of lab/tests/test_session_killed.py: `shld` as it was before a killed tool ended its login.
-      - name: build the null control
-        run: sh lab/build-null-linux.sh
-      # The junit count turns a test module that ends the process with exit 0 into a red step. The file list of the
-      # shard is made inside the container; a failed list stops the step before pytest could run something else.
+      # The image, the Linux binary and the null control of lab/tests/test_session_killed.py (`shld` as it was before a
+      # killed tool ended its login) build side by side.
+      - name: build
+        run: >
+          sh scripts/parallel.sh
+          "docker build -t sshield-lab -f lab/Dockerfile lab"
+          "sh lab/build-linux.sh"
+          "sh lab/build-null-linux.sh"
       - name: lab tests
         env:
-          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
         run: |
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 \
-            -e SHLD_BIN=/work/target/linux/shld -e SHARD="$SHARD" \
-            -e SHLD_NULL_BIN=/work/target/linux-null/shld sshield-lab sh -c '
-            set -eu
-            files=$(python3 -I lab/shard.py "$SHARD")
-            python3 -m pytest -p no:cacheprovider --timeout=30 --junitxml=/tmp/junit.xml $files
-            python3 -I scripts/junit_count.py /tmp/junit.xml'
+          set -eu
+          for s in $SHARDS; do set -- "$@" "sh scripts/ci-linux.sh shard $s"; done
+          sh scripts/parallel.sh "$@"
 
+  # The lab runs that do not disturb each other run in two containers at once: lab/matrix.py, and the rest one after
+  # the other.
   linux-lab:
     name: linux-lab
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: build image
-        run: docker build -t sshield-lab -f lab/Dockerfile lab
-      - name: build shld
-        run: sh lab/build-linux.sh
-      - name: run.py against ssh
+      - name: build
         run: >
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          sshield-lab python3 lab/run.py --server inetd --target ssh
-      - name: run.py against ssh-forced
-        run: >
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          sshield-lab python3 lab/run.py --server inetd --target ssh-forced
-      - name: matrix.py
-        run: >
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          sshield-lab python3 lab/matrix.py --server inetd
-      - name: run.py against shld
-        run: >
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/run.py --server inetd --target shld
-      - name: run.py against shld, J2 ten times
-        run: >
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/run.py --server inetd --target shld --repeat 10
-      - name: screens.py against shld
-        run: >
-          docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1
-          -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/screens.py --server inetd --target shld
+          sh scripts/parallel.sh
+          "docker build -t sshield-lab -f lab/Dockerfile lab"
+          "sh lab/build-linux.sh"
+      - name: lab runs
+        run: sh scripts/parallel.sh "sh scripts/ci-linux.sh matrix" "sh scripts/ci-linux.sh runs"
 
+  # macOS: two legs. `shared` runs the lab tests in five workers side by side (scripts/lab-macos.sh: lab/shard.py
+  # `--only shared`, one pytest process, junit file and junit count per worker, red when one worker is); `exclusive` runs
+  # the files that read the process table of the whole machine (lab/shard.py EXCLUSIVE) alone on a machine of its own.
   macos-tests:
     name: macos-tests
+    if: github.event_name == 'pull_request'
     runs-on: macos-15
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/3", "2/3", "3/3"]
+        part: [shared, exclusive]
     env:
       UV_PYTHON: "3.14"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -155,22 +131,18 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
-      - name: sync
-        run: uv sync --locked
-      - name: cargo build
-        run: cargo build --locked
-      # The runner has no tmux: the screen tests skip with their reason; the junit count still accepts the job.
+      # The script runs uv sync and cargo build itself. The runner has no tmux: the screen tests skip with their reason;
+      # the junit count still accepts the job.
       - name: lab tests
         env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -eu
-          files=$(python3 -I lab/shard.py "$SHARD")
-          uv run pytest -p no:cacheprovider --timeout=30 --junitxml="$RUNNER_TEMP/junit.xml" $files
-          python3 -I scripts/junit_count.py "$RUNNER_TEMP/junit.xml"
+          ONLY: ${{ matrix.part }}
+          SHARDS: "5"
+        run: sh scripts/lab-macos.sh
 
+  # The lab runs one after the other: they read the process table of the whole machine, so they cannot run side by side.
   macos-lab:
     name: macos-lab
+    if: github.event_name == 'pull_request'
     runs-on: macos-15
     timeout-minutes: 15
     env:
@@ -206,10 +178,12 @@ jobs:
     needs: [rust, linux-tests, linux-lab, macos-tests, macos-lab]
     if: always()
     steps:
-      # The only required check. Red unless every needed job is exactly `success` (a matrix job only when all its
-      # legs are; skipped and cancelled are red). Results come in through env, never through ${{ }} inside run:.
+      # The only required check of this workflow. Red unless every needed job is exactly `success` (a matrix job only
+      # when all its legs are; cancelled and failure are red). `skipped` is accepted for the lab jobs on a push to `main`
+      # only, never on a pull request and never for `rust`. Results come in through env, never through ${{ }} inside run:.
       - name: every job succeeded
         env:
+          EVENT: ${{ github.event_name }}
           RUST_RESULT: ${{ needs.rust.result }}
           LINUX_TESTS_RESULT: ${{ needs.linux-tests.result }}
           LINUX_LAB_RESULT: ${{ needs.linux-lab.result }}
@@ -218,9 +192,15 @@ jobs:
         run: |
           fail=0
           for item in "rust:$RUST_RESULT" "linux-tests:$LINUX_TESTS_RESULT" "linux-lab:$LINUX_LAB_RESULT" "macos-tests:$MACOS_TESTS_RESULT" "macos-lab:$MACOS_LAB_RESULT"; do
-            if [ "${item#*:}" != success ]; then
-              echo "check: ${item%%:*} is not success (${item#*:})" >&2
-              fail=1
+            name=${item%%:*}
+            result=${item#*:}
+            if [ "$result" = success ]; then
+              continue
             fi
+            if [ "$result" = skipped ] && [ "$EVENT" = push ] && [ "$name" != rust ]; then
+              continue
+            fi
+            echo "check: $name is not success ($result)" >&2
+            fail=1
           done
           exit "$fail"

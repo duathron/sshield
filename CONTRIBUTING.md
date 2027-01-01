@@ -30,12 +30,25 @@ Container (Linux, `sshd -i`, no network, source mounted read-only):
     docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/matrix.py --server inetd
 
 CI runs the same steps in the jobs `linux-lab` and `macos-lab`, next to `rust`, `linux-tests` and `macos-tests`; the
-single required check `check` is red unless all five jobs ended with `success`.
+single required check `check` is red unless all five jobs ended with `success`. On a pull request all five run; on a push
+to `main` only `rust` runs (the branch rule `strict` makes a pull request test the tree that the merge gives), and `check`
+accepts `skipped` for the other four on that event only. The tier check is the job `tier` of `tier.yml`.
+
+The jobs run their parts side by side, each part with its own process table or its own machine:
+
+- `linux-tests`: two jobs of three containers each. `lab/shard.py` deals every test file to one of six shards;
+  `scripts/parallel.sh` starts the containers (`scripts/ci-linux.sh shard K/6`) and is red when one of them is.
+- `linux-lab`: `lab/matrix.py` in one container and the other runs (`scripts/ci-linux.sh runs`) in another.
+- `macos-tests`: two legs on two machines. `shared` runs five workers side by side (`ONLY=shared SHARDS=5`); `exclusive` runs
+  the files that read the process table of the whole machine alone (`EXCLUSIVE` in `lab/shard.py`, the one list).
+- `macos-lab`: one step after the other; these runs read the process table of the whole machine, so they cannot run side
+  by side. With the two legs of `macos-tests` these are three macOS jobs in all, which is the limit to keep.
 
 Before a push that touches `src/` or `lab/`: run `sh scripts/check.sh` and `sh scripts/lab-macos.sh`. `scripts/check.sh`
 does not run `lab/tests`. `scripts/lab-macos.sh` runs all files of `lab/tests` as the `macos-tests` job does (3 shards by
-`lab/shard.py`, `--timeout=30`, no `tmux` in `PATH`) and takes about as long as CI (a few minutes); it ends with the counts
-and exits 1 for a red shard or one with no test. `sh scripts/lab-macos.sh lab/tests/test_x.py` runs only the files you
+`lab/shard.py`, then the exclusive files alone, `--timeout=30`, no `tmux` in `PATH`; `ONLY=shared` or `ONLY=exclusive` runs
+one of the two groups) and takes about as long as CI (a few minutes); it ends with the counts and exits 1 for a red shard
+or one with no test. `sh scripts/lab-macos.sh lab/tests/test_x.py` runs only the files you
 name. A new or changed lab test runs 20 times in a row with no red on a slow machine: `sh scripts/lab-macos.sh --slow
 lab/tests/test_x.py` (background priority, about 8 times slower than CI), or `for i in $(seq 20); do taskpolicy -b uv run
 pytest -p no:cacheprovider --timeout=30 lab/tests/test_x.py -k name || break; done`. Wait for an end mark that the typed
@@ -126,8 +139,12 @@ no user name, host name or path. Commit it as its own commit (`test: PART full r
   `scripts/check.sh` therefore also requires a junit file with tests that really ran. The reviewer reads tests before
   running them. Never run `scripts/check.sh` on a PR branch you have not read. Never put secrets into the env of the
   `scripts/check.sh` step.
-- CI runs the BASE branch's `scripts/tier.py` (so a PR cannot change its own classification) before any PR code runs,
-  and fails a PR whose body declares `Tier: LIGHT` while the changed files are HIGH.
+- CI runs the BASE branch's `scripts/tier.py` (so a PR cannot change the rules by changing `tier.py`) before any PR
+  code runs, and fails a PR whose body declares `Tier: LIGHT` while the changed files are HIGH. This is the job `tier`
+  of its own workflow `.github/workflows/tier.yml`, which an edit of the PR text starts again; the long jobs of
+  `ci.yml` do not start on an edit, and an edit never cancels a run of them. A PR can still change `tier.yml` and
+  `ci.yml` themselves (a pull request runs the workflow files of its merge commit): the base copy of `tier.py` does not
+  protect against that, a review of the workflow files does.
 
 ## Merge
 
