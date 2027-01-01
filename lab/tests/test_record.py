@@ -140,6 +140,19 @@ def test_a_session_is_recorded_and_sealed_and_its_files_are_private(tmp_path):
     assert (store(tmp_path) / "cases" / "default").stat().st_mode & 0o777 == 0o700
 
 
+def test_a_caller_that_ignores_sigchld_still_gets_a_record(tmp_path):
+    # `trap '' CHLD`: the kernel would reap `ssh -G` before the tool can wait for it: a plain session, no record.
+    with (
+        real_run(tmp_path, None) as lb,
+        Session(tmp_path, "", argv=argv_for("shld", lb), ignore=(signal.SIGCHLD,)) as s,
+    ):
+        assert expect_prompt(s, WAIT_REAL), s.received
+        s.type(b"exit 4\r")
+        assert s.end(10) == ("exited", 4)
+        assert b"not recorded" not in s.received, s.received
+    seal_of(the_session(tmp_path))
+
+
 def test_null_control_the_chain_check_sees_a_changed_byte(tmp_path):
     with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
         assert expect_prompt(s, WAIT_REAL), s.received

@@ -94,6 +94,9 @@ fn session(args: &[OsString], request: &Request) -> ExitCode {
     // A file size limit of the user (`ulimit -f`) makes a write to the record fail, and the record goes on without it;
     // it must not end the tool, and with it the session. The programs of the tool get the signal as it was at the start.
     let _ = pty::sys::survive_size_limit();
+    // A caller that ignores SIGCHLD would make the kernel reap `ssh -G` and the monitor before the tool can wait for
+    // them. `ssh` and every program that the tool becomes get the disposition of the caller back.
+    let _ = pty::sys::reap_normally();
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
         Err(message) => return fail(&message),

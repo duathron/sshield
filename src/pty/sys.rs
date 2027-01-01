@@ -386,6 +386,9 @@ impl Exec {
 
 /// Whether SIGPIPE was ignored when the process was started, before the Rust runtime set it to ignored.
 static SIGPIPE_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
+/// Whether SIGCHLD was ignored when the process was started (`trap '' CHLD`, some launchers): the kernel then reaps every
+/// child at once and `wait` finds nothing, so the tool must not run with it; `ssh` gets it back.
+static SIGCHLD_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
 /// Bit n is set when the standard descriptor n was closed at the start. The runtime opens `/dev/null` for each.
 static CLOSED_AT_START: AtomicU8 = AtomicU8::new(0);
 
@@ -403,6 +406,18 @@ extern "C" fn read_start_state() {
     if let Ok(was) = disposition(SIGPIPE) {
         SIGPIPE_IGNORED_AT_START.store(was.is_ignored(), Ordering::Relaxed);
     }
+    if let Ok(was) = disposition(libc::SIGCHLD) {
+        SIGCHLD_IGNORED_AT_START.store(was.is_ignored(), Ordering::Relaxed);
+    }
+}
+
+/// The tool waits for its own children, so SIGCHLD must have its default action in the tool (and in what it forks). What
+/// the caller had is given back to `ssh` and to the programs that the tool becomes (`put_back_start_state`).
+pub fn reap_normally() -> io::Result<()> {
+    if disposition(libc::SIGCHLD)?.is_ignored() {
+        set_default(libc::SIGCHLD)?;
+    }
+    Ok(())
 }
 
 // SAFETY: a table entry that the loader calls once before `main`, with the argument types of a C `main` that it
@@ -418,8 +433,16 @@ static START_STATE: extern "C" fn() = read_start_state;
 #[used]
 static START_STATE: extern "C" fn() = read_start_state;
 
+/// SIGCHLD as the caller had it, for a process that is about to become `ssh` or another program.
+pub fn give_back_sigchld() {
+    if SIGCHLD_IGNORED_AT_START.load(Ordering::Relaxed) {
+        let _ = set_ignored(libc::SIGCHLD);
+    }
+}
+
 /// Give back to the process what it had at the start, as far as the Rust runtime changed it.
 pub fn put_back_start_state() {
+    give_back_sigchld();
     let _ = if SIGPIPE_IGNORED_AT_START.load(Ordering::Relaxed) {
         set_ignored(SIGPIPE)
     } else {
@@ -1033,6 +1056,31 @@ mod tests {
         assert!(disposition(SIGXFSZ).unwrap().is_ignored());
         assert_eq!(status_of_a_program_that_writes_past_the_limit(), Some(1));
         restore(SIGXFSZ, &before).unwrap();
+    }
+
+    #[test]
+    fn sigchld_that_the_caller_ignored_is_default_in_the_tool_and_ignored_again_in_ssh() {
+        let ok = crate::pty::support::in_child(|| {
+            SIGCHLD_IGNORED_AT_START.store(true, Ordering::Relaxed);
+            set_ignored(libc::SIGCHLD).unwrap();
+            reap_normally().unwrap();
+            let tool = disposition(libc::SIGCHLD).unwrap().is_default();
+            // What `ssh` is started with (an ignored signal stays ignored over `exec`).
+            give_back_sigchld();
+            let given_back = disposition(libc::SIGCHLD).unwrap().is_ignored();
+            // The same for a program that the tool becomes (`--plain`, a program of `run_job`).
+            set_default(libc::SIGCHLD).unwrap();
+            put_back_start_state();
+            let program = disposition(libc::SIGCHLD).unwrap().is_ignored();
+            // Null control: a caller that did not ignore it gets nothing changed.
+            set_default(libc::SIGCHLD).unwrap();
+            SIGCHLD_IGNORED_AT_START.store(false, Ordering::Relaxed);
+            reap_normally().unwrap();
+            give_back_sigchld();
+            let untouched = disposition(libc::SIGCHLD).unwrap().is_default();
+            tool && given_back && program && untouched
+        });
+        crate::pty::support::ok_child(ok);
     }
 
     #[test]

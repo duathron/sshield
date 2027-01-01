@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import signal
+import subprocess
+import sys
 import time
 
 import pytest
@@ -24,6 +26,25 @@ def ignored_by_ssh(tmp_path, *ignored: signal.Signals) -> list[int]:
 @pytest.mark.parametrize("sig", SIGNALS)
 def test_a_signal_that_was_ignored_at_the_start_is_ignored_by_ssh_inside(tmp_path, sig):
     assert ignored_by_ssh(tmp_path, sig) == [int(sig)]
+
+
+def sh_keeps_an_ignored_sigchld() -> bool:
+    """The stand-in for `ssh` starts through `/bin/sh`; dash resets an ignored SIGCHLD, so a test that looks at the
+    stand-in proves nothing there (the record test in test_record.py and the unit tests do)."""
+    code = "import signal,sys; sys.exit(signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN)"
+    done = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", f'exec "$0" -c "{code}"', sys.executable],
+        preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN),  # noqa: PLW1509
+        check=False,
+    )
+    return done.returncode == 1
+
+
+@pytest.mark.skipif(not sh_keeps_an_ignored_sigchld(), reason="/bin/sh resets an ignored SIGCHLD (dash)")
+def test_sigchld_that_was_ignored_at_the_start_is_ignored_by_ssh_inside(tmp_path):
+    # The tool takes the default for itself (the kernel would reap `ssh -G` and the monitor), and `ssh` gets the
+    # disposition of the caller back, as with plain `ssh`.
+    assert ignored_by_ssh(tmp_path, signal.SIGCHLD) == [int(signal.SIGCHLD)]
 
 
 def test_null_control_ssh_sees_no_ignored_signal_when_none_was_ignored(tmp_path):

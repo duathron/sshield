@@ -225,7 +225,10 @@ fn call(
         end(&mut child, pid, group);
         return None;
     }
-    let start = Instant::now();
+    // The limit counts the time in which the tool ran. A stop of the group (Ctrl-Z, then `fg`) is a gap between two looks
+    // that is far longer than one wait: it does not count, as plain `ssh` does not lose its time while it is stopped.
+    let mut awake = Duration::ZERO;
+    let mut last = Instant::now();
     let mut said = Vec::new();
     let mut open = fd.is_some();
     let mut ended = None;
@@ -244,7 +247,13 @@ fn call(
             break true;
         }
         let cut_short = wait == Wait::UntilSignal && killed().is_some();
-        if start.elapsed() >= limit || cut_short {
+        let now = Instant::now();
+        let gap = now.saturating_duration_since(last);
+        last = now;
+        if gap < STOPPED_GAP {
+            awake += gap;
+        }
+        if awake >= limit || cut_short {
             break false;
         }
         match fd.filter(|_| open) {
@@ -269,6 +278,10 @@ fn call(
         whole,
     })
 }
+
+/// A gap between two looks at the call that is longer than this was a stop of the tool (or a machine that did not run it),
+/// and it does not count for the limit: one wait lasts `POLL_MS`.
+const STOPPED_GAP: Duration = Duration::from_millis(500);
 
 /// How long one wait for the output or for the end of `ssh` lasts, at most, in milliseconds.
 const POLL_MS: i32 = 5;
@@ -745,5 +758,68 @@ echo "OpenSSH_$g" >&2"#,
             find_in(OsStr::new("bin:.::"), "sh", (0, 0)).is_none(),
             "relative entries are not searched"
         );
+    }
+
+    #[test]
+    fn a_caller_that_ignores_sigchld_does_not_take_the_answer_of_ssh_dash_g_away() {
+        let (dir, ok) = stand_in("chld", "echo user lab");
+        crate::pty::support::ok_child(crate::pty::support::in_child(|| {
+            if sys::set_ignored(libc::SIGCHLD).is_err() {
+                return false;
+            }
+            // Null control: the kernel reaps the call at once; the tool cannot tell how it ended.
+            let lost =
+                configuration_within(&ok, &[], OsStr::new("h"), Duration::from_secs(20)).is_none();
+            // The tool takes the default back for itself.
+            let fixed = sys::reap_normally().is_ok()
+                && sys::disposition(libc::SIGCHLD).is_ok_and(|d| d.is_default())
+                && configuration_within(&ok, &[], OsStr::new("h"), Duration::from_secs(20))
+                    .is_some_and(|said| said == b"user lab\n");
+            lost && fixed
+        }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `ssh -G` that stops the tool and itself (as Ctrl-Z does to a group), and the tool is continued `stop_for` later.
+    fn configuration_over_a_stop(limit: Duration, stop_for: Duration) -> bool {
+        let (dir, ssh) = stand_in(
+            "stop",
+            "kill -STOP $PPID\nkill -STOP $$\nsleep 1\necho user lab",
+        );
+        let pid = crate::pty::support::in_child(move || {
+            configuration_within(&ssh, &[], OsStr::new("h"), limit)
+                .is_some_and(|said| said == b"user lab\n")
+        });
+        // The tool stops with the call; it is `fg` after a while.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !crate::pty::support::stopped(pid) {
+            assert!(Instant::now() < deadline, "the tool did not stop");
+            sys::sleep_ms(20);
+        }
+        sys::sleep_ms(i32::try_from(stop_for.as_millis()).unwrap_or(i32::MAX));
+        sys::kill_group(pid, libc::SIGCONT).unwrap();
+        let ok = matches!(crate::pty::support::outcome(pid), Some(sys::Ended::Exit(0)));
+        let _ = std::fs::remove_dir_all(dir);
+        ok
+    }
+
+    #[test]
+    fn the_time_in_which_the_tool_is_stopped_does_not_count_for_the_limit_of_ssh_dash_g() {
+        // The limit is 2 s, the stop lasts 3 s, the call itself needs 1 s.
+        assert!(configuration_over_a_stop(
+            Duration::from_secs(2),
+            Duration::from_secs(3)
+        ));
+        // Null control: the time in which the tool runs still counts: 1 s of run is more than a limit of 0.5 s.
+        assert!(!configuration_over_a_stop(
+            Duration::from_millis(500),
+            Duration::from_secs(1)
+        ));
+        // Null control: without a stop the same call needs more than a limit of 0.5 s.
+        let (dir, slow) = stand_in("slow", "sleep 1\necho user lab");
+        assert!(
+            configuration_within(&slow, &[], OsStr::new("h"), Duration::from_millis(500)).is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

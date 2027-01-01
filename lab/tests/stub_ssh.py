@@ -115,6 +115,7 @@ def report(directory: Path) -> None:
                 signal.SIGTERM,
                 signal.SIGTSTP,
                 signal.SIGWINCH,
+                signal.SIGCHLD,
             )
             if signal.getsignal(sig) == signal.SIG_IGN
         ),
