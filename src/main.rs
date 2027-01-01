@@ -240,6 +240,7 @@ fn shared_session(
                 coverage: &ran.coverage,
                 modes: &request.modes,
                 shsu: ran.shsu,
+                up: ran.up,
                 record: closed.as_ref(),
             });
             true

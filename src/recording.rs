@@ -99,6 +99,8 @@ pub struct Ran {
     pub commands: u64,
     /// How many times `shsu` ran.
     pub shsu: usize,
+    /// The shell of the tool came up on the host (the handshake saw `UP`): the programs of the start command ran.
+    pub up: bool,
 }
 
 /// The output of the session is over: what the timeline holds open ends, and the timeline says how far it can be
@@ -112,6 +114,7 @@ pub fn finish(handshake: &mut Handshake, record: Option<&mut Record>) -> Ran {
         coverage,
         commands: handshake.commands(),
         shsu: handshake.shsu_requests(),
+        up: handshake.up_seen(),
     };
     if let Some(record) = record {
         for (at, event) in events {
@@ -793,6 +796,7 @@ mod tests {
                 coverage: Coverage::Full,
                 commands: 2,
                 shsu: 0,
+                up: true,
             }),
         };
         record.start(&request(&[], "web01"), &[], "lab", None, None);
@@ -851,6 +855,7 @@ mod tests {
         };
         let ran = finish(&mut r.hs, Some(&mut record));
         assert_eq!((ran.commands, ran.shsu), (1, 0));
+        assert!(!ran.up, "this handshake never saw UP");
         assert!(matches!(ran.coverage, Coverage::Full), "{:?}", ran.coverage);
         let closed = record.seal(Some(0), None);
         assert!(closed.problem().is_none());
@@ -860,6 +865,7 @@ mod tests {
         one_command(&mut second);
         let ran = finish(&mut second.hs, None);
         assert_eq!((ran.commands, ran.shsu), (1, 0));
+        assert!(!ran.up, "this handshake never saw UP");
         // Null control: a session with no command counts none.
         let mut empty = rig();
         let first = empty.prompt(1, 0);

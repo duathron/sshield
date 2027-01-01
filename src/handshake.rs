@@ -923,6 +923,12 @@ impl Handshake {
         self.timeline.commands()
     }
 
+    /// The shell of the tool came up: `UP` followed the confirmation of the payload. Only then is it known that the
+    /// programs of the start command ran on the host.
+    pub fn up_seen(&self) -> bool {
+        self.up_seen
+    }
+
     /// How many requests of `shsu` the session took (each is a `sudo` that the rc started).
     pub fn shsu_requests(&self) -> usize {
         self.requests.len()
@@ -3840,6 +3846,34 @@ mod tests {
         let req = r.req(&b2(1));
         r.out(&req, ms(1));
         assert_eq!(r.h.shsu_requests(), 0);
+    }
+
+    #[test]
+    fn the_shell_is_seen_up_when_up_follows_the_confirmation_and_not_before_or_without_it() {
+        // Nothing yet, and the confirmation alone is not the shell.
+        let mut r = rig(None);
+        assert!(!r.h.up_seen());
+        r.handshake();
+        assert!(!r.h.up_seen(), "confirmed, but no UP");
+        // UP after the confirmation: up, with and without a promise.
+        let up = r.up();
+        r.out(&up, ms(5));
+        assert!(r.h.up_seen());
+        let mut r = rig(Some("--ir"));
+        r.handshake();
+        let up = r.up();
+        r.out(&up, ms(5));
+        assert!(r.h.up_seen());
+        assert!(rig_up().h.up_seen());
+        // Null control: UP before the confirmation is nothing.
+        let mut r = rig(None);
+        let up = r.up();
+        r.out(&up, ms(1));
+        assert!(!r.h.up_seen());
+        let mut r = rig(Some("--ir"));
+        let up = r.up();
+        r.out(&up, ms(1));
+        assert!(!r.h.up_seen());
     }
 
     #[test]

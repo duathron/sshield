@@ -24,6 +24,9 @@ pub struct Facts<'a> {
     pub modes: &'a Modes,
     /// How many times `shsu` ran in the session.
     pub shsu: usize,
+    /// The shell of the tool came up on the host (the handshake saw `UP`). Only then is it known that the programs of the
+    /// start command ran; before that they were asked for.
+    pub up: bool,
     /// The record as it was closed; `None` with `--no-record`.
     pub record: Option<&'a Closed>,
 }
@@ -145,24 +148,31 @@ fn visible(f: &Facts) -> Vec<Line> {
             "to the system owner: login records, shell history (kept as the host keeps it)",
         ));
     }
+    // What the tool asked of the host is known from what it sent; that it ran is known only when the shell came up. A
+    // host that does not run the command (a forced command, a device, no bash) gives a session without it.
     let named: Vec<String> = HOST_PROGRAMS
         .iter()
         .filter_map(|p| match p.needs {
             Needs::Always => Some(p.name.to_string()),
             Needs::Ir => f.modes.ir.then(|| format!("{} (--ir)", p.name)),
-            Needs::Shsu => (f.shsu > 0).then(|| format!("{} (shsu)", p.name)),
-            Needs::Tmux => f
-                .modes
-                .tmux
-                .is_some()
-                .then(|| format!("{} (--tmux)", p.name)),
-            Needs::Bash3 => None,
+            // A request of `shsu` is counted after `UP`: the shell started `sudo` for it.
+            Needs::Shsu => (f.up && f.shsu > 0).then(|| format!("{} (shsu)", p.name)),
+            // Whether `tmux` started is not reported by the host: it has a line of its own below.
+            Needs::Tmux | Needs::Bash3 => None,
         })
         .collect();
-    out.push(line(
-        "",
-        format!("programs shld started on the host: {}", named.join(", ")),
-    ));
+    let programs = named.join(", ");
+    if f.up {
+        out.push(line(
+            "",
+            format!("programs shld started on the host: {programs}"),
+        ));
+    } else {
+        out.push(warning(
+            "",
+            format!("shld asked the host to start: {programs}; whether they ran is not known"),
+        ));
+    }
     // A host with bash 3 is not known to the tool; `--ir` is refused there, so with it no program of this kind ran.
     let may: Vec<&str> = HOST_PROGRAMS
         .iter()
@@ -179,7 +189,18 @@ fn visible(f: &Facts) -> Vec<Line> {
         ));
     }
     if let Some(name) = &f.modes.tmux {
-        out.push(line("", format!("tmux session {}: not checked", one(name))));
+        let name = one(name);
+        out.push(if f.up {
+            line(
+                "",
+                format!("tmux session {name}: asked for (--tmux), whether it started is not known"),
+            )
+        } else {
+            line(
+                "",
+                format!("tmux session {name}: not started, the session is a plain one"),
+            )
+        });
     }
     out
 }
@@ -275,9 +296,29 @@ mod tests {
                 coverage,
                 modes,
                 shsu,
+                up: true,
                 record,
             },
             color,
+        )
+    }
+
+    /// The receipt of a session in which the shell of the tool never came up.
+    fn not_up(modes: &Modes, shsu: usize) -> String {
+        text(
+            &Facts {
+                host: "web01",
+                duration: Duration::from_secs(5),
+                commands: 0,
+                coverage: &Coverage::None {
+                    reason: "no marks came from the host".into(),
+                },
+                modes,
+                shsu,
+                up: false,
+                record: Some(&closed(Some([0xab; 32]), 0, 0)),
+            },
+            false,
         )
     }
 
@@ -323,14 +364,16 @@ mod tests {
         });
         assert!(ir.contains("head, env (--ir)\n"), "{ir}");
         assert!(!ir.contains("sleep") && !ir.contains("may also"), "{ir}");
-        // `tmux` only with `--tmux`, and the session is not checked.
+        // `tmux` only with `--tmux`, and it is asked for, not claimed: the host does not say that it started.
         let tmux = plain(&Modes {
             tmux: Some("work".into()),
             ..Modes::default()
         });
-        assert!(tmux.contains("head, tmux (--tmux)\n"), "{tmux}");
+        assert!(!tmux.contains("tmux (--tmux)"), "{tmux}");
         assert!(
-            tmux.contains("         tmux session work: not checked\n"),
+            tmux.contains(
+                "         tmux session work: asked for (--tmux), whether it started is not known\n"
+            ),
             "{tmux}"
         );
         // `sudo` only after `shsu`.
@@ -345,6 +388,121 @@ mod tests {
         // Null control: the bash 3 program is never a plain claim.
         assert!(text.contains("may also have been started: sleep"), "{text}");
         assert!(!text.contains("head, sleep"), "{text}");
+    }
+
+    #[test]
+    fn the_programs_are_said_to_have_started_only_when_the_shell_came_up() {
+        let ir = Modes {
+            ir: true,
+            ..Modes::default()
+        };
+        // Up: started. Not up: asked for, and it is not known that they ran.
+        let up = plain(&ir);
+        assert!(
+            up.contains("         programs shld started on the host: sh, bash, base64, stty, head, env (--ir)\n"),
+            "{up}"
+        );
+        assert!(!up.contains("asked the host"), "{up}");
+        let down = not_up(&ir, 0);
+        assert!(
+            down.contains("         shld asked the host to start: sh, bash, base64, stty, head, env (--ir); whether they ran is not known\n"),
+            "{down}"
+        );
+        assert!(
+            !down.contains("started on the host") && !down.contains("programs shld"),
+            "{down}"
+        );
+        // Without `--ir` the bash 3 line stays, it is a `may` in both.
+        let plain_down = not_up(&Modes::default(), 0);
+        assert!(
+            plain_down.contains("asked the host to start: sh, bash, base64, stty, head; whether"),
+            "{plain_down}"
+        );
+        assert!(
+            plain_down.contains("may also have been started: sleep"),
+            "{plain_down}"
+        );
+    }
+
+    #[test]
+    fn the_claims_of_the_receipt_for_every_combination_of_up_ir_shsu_and_tmux() {
+        for up in [true, false] {
+            for ir in [true, false] {
+                for shsu in [0, 2] {
+                    for tmux in [None, Some("w1".to_string())] {
+                        let modes = Modes {
+                            ir,
+                            tmux: tmux.clone(),
+                            ..Modes::default()
+                        };
+                        let text = receipt_of_up(&modes, shsu, up);
+                        let why = format!("up {up} ir {ir} shsu {shsu} tmux {tmux:?}\n{text}");
+                        // `started` is said with `UP` and never without it.
+                        assert_eq!(text.contains("started on the host:"), up, "{why}");
+                        assert_eq!(text.contains("asked the host to start:"), !up, "{why}");
+                        // `sudo` only for a request of `shsu` that the shell took, so only when it is up.
+                        assert_eq!(text.contains("sudo (shsu)"), up && shsu > 0, "{why}");
+                        // `env` is asked for with `--ir`, in both.
+                        assert_eq!(text.contains("env (--ir)"), ir, "{why}");
+                        // `tmux` is never among the programs that started.
+                        assert!(!text.contains("tmux (--tmux)"), "{why}");
+                        assert_eq!(
+                            text.contains("tmux session w1: asked for"),
+                            up && tmux.is_some(),
+                            "{why}"
+                        );
+                        assert_eq!(
+                            text.contains("tmux session w1: not started"),
+                            !up && tmux.is_some(),
+                            "{why}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A receipt with the given answer to: did the shell of the tool come up.
+    fn receipt_of_up(modes: &Modes, shsu: usize, up: bool) -> String {
+        if up {
+            receipt(
+                modes,
+                &Coverage::Full,
+                shsu,
+                Some(&closed(Some([0xab; 32]), 0, 0)),
+                false,
+            )
+        } else {
+            not_up(modes, shsu)
+        }
+    }
+
+    #[test]
+    fn a_shell_that_is_up_without_marks_has_its_programs_started_all_the_same() {
+        // `UP` and no marks (a read-only prompt variable): the timeline says none, the programs did run.
+        let text = text(
+            &Facts {
+                host: "web01",
+                duration: Duration::from_secs(5),
+                commands: 0,
+                coverage: &Coverage::None {
+                    reason: "PROMPT_COMMAND is read-only".into(),
+                },
+                modes: &Modes::default(),
+                shsu: 0,
+                up: true,
+                record: None,
+            },
+            false,
+        );
+        assert!(
+            text.contains("programs shld started on the host: sh, bash"),
+            "{text}"
+        );
+        assert!(
+            text.contains("timeline: none (PROMPT_COMMAND is read-only)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -513,6 +671,7 @@ mod tests {
                 coverage: &Coverage::Full,
                 modes: &modes,
                 shsu: 0,
+                up: true,
                 record: None,
             },
             false,
@@ -691,6 +850,7 @@ mod tests {
                 coverage: &Coverage::Full,
                 modes: &modes,
                 shsu: 0,
+                up: true,
                 record: None,
             },
             false,
