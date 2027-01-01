@@ -99,12 +99,20 @@ WEIGHTS_MACOS: dict[str, int] = {
 }
 SYSTEMS = {"linux": WEIGHTS, "macos": WEIGHTS_MACOS}
 DEFAULT_WEIGHT = 30
-# Files that look at the process table of the whole machine (the `sshd` of every lab before and after; the attacker of
-# test_shsu_attack reads the identifier from any `sudo` on the machine). On a Mac they cannot run next to other test
-# files, so `--only exclusive` gives them and `--only shared` the rest; the macOS runs (scripts/lab-macos.sh, the macOS
-# jobs of CI) take both lists from here. In a container every run has its own process table, so the Linux runs deal
-# all files without `--only`. This is the one list.
-EXCLUSIVE = ("test_run.py", "test_server.py", "test_session_killed.py", "test_shsu_attack.py")
+# Files that look at the process table or at a folder of the whole machine (the `sshd` of every lab before and after;
+# the attacker of test_shsu_attack reads the identifier from any `sudo` on the machine; test_bootstrap_command lists the
+# whole of /tmp before and after a start, and the `shld` of a test in another worker makes a `sshield-<uid>-...` folder
+# there: red in a CI run with five workers). On a Mac they cannot run next to other test files, so `--only exclusive`
+# gives them and `--only shared` the rest; the macOS runs (scripts/lab-macos.sh, the macOS jobs of CI) take both lists
+# from here. In a container every run has its own process table and /tmp, so the Linux runs deal all files without
+# `--only`. This is the one list.
+EXCLUSIVE = (
+    "test_bootstrap_command.py",
+    "test_run.py",
+    "test_server.py",
+    "test_session_killed.py",
+    "test_shsu_attack.py",
+)
 SPEC = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 
 
