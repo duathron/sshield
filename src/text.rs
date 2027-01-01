@@ -501,9 +501,10 @@ pub(crate) fn growth(small: usize, large: usize, f: impl Fn(usize)) -> f64 {
     let best = |n: usize| {
         (0..5)
             .map(|_| {
-                let started = std::time::Instant::now();
+                // The processor time of this thread, not the wall clock: other processes on the machine do not count.
+                let started = crate::pty::sys::thread_cpu_micros();
                 f(n);
-                started.elapsed().as_secs_f64()
+                (crate::pty::sys::thread_cpu_micros() - started) as f64 * 1e-6
             })
             .fold(f64::MAX, f64::min)
     };

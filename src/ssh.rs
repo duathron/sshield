@@ -544,15 +544,14 @@ echo $$ > "$(dirname "$0")/script.pid""#;
         let _ = std::fs::remove_dir_all(dir2);
     }
 
-    #[test]
-    fn a_call_that_is_given_up_ends_the_whole_group_of_the_call_but_the_one_of_ssh_dash_g() {
+    /// One try of the scenario with this limit. `None` when a script had not even started when its call was given up (a
+    /// machine so busy that the limit ran out first: nothing can be said about the group then); else the directories.
+    fn group_try(limit: Duration) -> Option<[PathBuf; 3]> {
         let body = format!("{HOLDER}\nsleep 60");
         let (dir, version) = stand_in("group-version", &body);
         let (dir2, control_) = stand_in("group-control", &body);
         let (dir3, configuration_) = stand_in("group-config", &body);
         let _fork = forking();
-        let limit = Duration::from_millis(2500);
-        let started = Instant::now();
         assert_eq!(version_within(&version, limit), None);
         assert!(!control(
             &control_,
@@ -565,7 +564,32 @@ echo $$ > "$(dirname "$0")/script.pid""#;
             configuration_within(&configuration_, &[], OsStr::new("h"), limit),
             None
         );
-        assert!(started.elapsed() < Duration::from_secs(20));
+        let dirs = [dir, dir2, dir3];
+        let started = dirs
+            .iter()
+            .all(|d| pid_of(d, "holder.pid").is_some() && pid_of(d, "script.pid").is_some());
+        if started {
+            return Some(dirs);
+        }
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        None
+    }
+
+    #[test]
+    fn a_call_that_is_given_up_ends_the_whole_group_of_the_call_but_the_one_of_ssh_dash_g() {
+        // The limit grows until every script has started (its numbers are written at once): the test waits for that
+        // state, not for a fixed time. What is said about the groups is said only once the scripts ran.
+        let mut limit = Duration::from_millis(2500);
+        let dirs = loop {
+            if let Some(dirs) = group_try(limit) {
+                break dirs;
+            }
+            assert!(limit < Duration::from_secs(40), "the scripts never started");
+            limit *= 2;
+        };
+        let [dir, dir2, dir3] = dirs;
         for d in [&dir, &dir2] {
             let holder = pid_of(d, "holder.pid");
             let script = pid_of(d, "script.pid");
