@@ -1809,6 +1809,136 @@ mod tests {
     }
 
     #[test]
+    fn a_state_that_is_dropped_says_goodbye_to_the_monitor() {
+        let _own = own_descriptors();
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.ack = Some(w);
+        drop(s);
+        assert!(wait_for_ack(r.as_raw_fd()), "the byte of goodbye was sent");
+        // Null control: a state that has no pipe left says nothing, and the reader sees no goodbye.
+        let (r, w) = sys::pipe_cloexec().unwrap();
+        drop(w);
+        assert!(!wait_for_ack(r.as_raw_fd()));
+    }
+
+    /// A hook that notes that `end` reached it and when it wants to be called.
+    struct Noting {
+        ended: bool,
+        due: Option<Instant>,
+    }
+
+    impl Hook for Noting {
+        fn output(&mut self, _data: &[u8], _now: Instant, _turn: &mut Turn) {}
+        fn input(&mut self, _data: &[u8], _now: Instant, _turn: &mut Turn) {}
+        fn tick(&mut self, _now: Instant, _turn: &mut Turn) {}
+        fn deadline(&self) -> Option<Instant> {
+            self.due
+        }
+        fn end(&mut self, _turn: &mut Turn) {
+            self.ended = true;
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_output_reaches_the_hook_behind_borrowed() {
+        let mut inner = Noting {
+            ended: false,
+            due: None,
+        };
+        let mut turn = Turn::default();
+        Borrowed(&mut inner).end(&mut turn);
+        assert!(inner.ended);
+    }
+
+    #[test]
+    fn the_poll_waits_for_the_deadline_of_the_hook_and_for_ever_without_one() {
+        let _own = own_descriptors();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        s.hook = Box::new(Noting {
+            ended: false,
+            due: None,
+        });
+        assert_eq!(s.timeout(), -1, "no deadline: wait until something comes");
+        s.hook = Box::new(Noting {
+            ended: false,
+            due: Some(Instant::now() + std::time::Duration::from_secs(5)),
+        });
+        let wait = s.timeout();
+        assert!(
+            (4000..=5000).contains(&wait),
+            "a deadline in 5 s: wait that long, not {wait} ms"
+        );
+        s.hook = Box::new(Noting {
+            ended: false,
+            due: Some(Instant::now() - std::time::Duration::from_secs(1)),
+        });
+        assert_eq!(s.timeout(), 0, "a deadline that has passed: do not wait");
+    }
+
+    #[test]
+    fn input_typed_after_ssh_has_ended_is_not_queued_and_before_it_is() {
+        let _own = own_descriptors();
+        let mut sink = ignore;
+        let (mut s, _rig) = rig(&mut sink);
+        let mut turn = Turn::default();
+        turn.host.extend_from_slice(b"early");
+        s.apply(&mut turn);
+        assert_eq!(s.in_q.len(), 5, "null control: while ssh runs it is queued");
+        s.in_q.consume(5);
+        s.ended = Some(0);
+        let mut turn = Turn::default();
+        turn.host.extend_from_slice(b"late");
+        s.apply(&mut turn);
+        assert!(s.in_q.is_empty(), "after the end nothing is queued");
+    }
+
+    /// `wait_for_ssh` after a hang-up, for a child that ends after `life_ms` (0: at once; None: never). Returns how
+    /// it ended and how long the wait took. In a child process: `HUNG_UP` belongs to the process.
+    fn after_hangup(life_ms: Option<i32>) -> (sys::Ended, u128) {
+        HUNG_UP.store(true, Ordering::SeqCst);
+        let pid = sys::fork().unwrap();
+        if pid == 0 {
+            match life_ms {
+                Some(ms) => sys::sleep_ms(ms),
+                None => loop {
+                    sys::sleep_ms(1000);
+                },
+            }
+            sys::exit_now(0);
+        }
+        let t = Instant::now();
+        let peek = wait_for_ssh(pid).unwrap().unwrap();
+        let took = t.elapsed().as_millis();
+        let sys::Peek::Ended(status) = peek else {
+            panic!("stopped");
+        };
+        let _ = sys::reap(pid);
+        (sys::decode(status), took)
+    }
+
+    #[test]
+    fn after_a_hang_up_ssh_gets_its_time_to_end_and_is_not_waited_for_longer() {
+        // Ends at once: found at the first look, no sleeping (the limit is 500 ms).
+        ok_child(in_child(|| {
+            let (ended, took) = after_hangup(Some(0));
+            ended == sys::Ended::Exit(0) && took < 300
+        }));
+        // Needs a moment (200 ms): it gets it, and is not killed.
+        ok_child(in_child(|| {
+            let (ended, took) = after_hangup(Some(200));
+            ended == sys::Ended::Exit(0) && (150..450).contains(&took)
+        }));
+        // Never ends: killed once the time is over, not before.
+        ok_child(in_child(|| {
+            let (ended, took) = after_hangup(None);
+            ended == sys::Ended::Signal(sys::SIGKILL) && (450..3000).contains(&took)
+        }));
+    }
+
+    #[test]
     fn the_end_of_ssh_is_noted_typed_input_is_dropped_and_the_monitor_is_let_go() {
         let _own = own_descriptors();
         let (_r, w) = sys::pipe_cloexec().unwrap();

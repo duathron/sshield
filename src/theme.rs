@@ -118,6 +118,32 @@ mod tests {
         OsString::from(text)
     }
 
+    // The 256-colour step, worked out by hand. Grey level of step n is 8 + 10n (index 232 + n); the cube levels are
+    // 0, 95, 135, 175, 215, 255 (index 16 + 36r + 6g + b).
+
+    #[test]
+    fn the_mean_of_the_three_parts_is_rounded_to_the_nearest_grey() {
+        // (0,0,38): sum 38, mean (38+1)/3 = 13, step (13-8+5)/10 = 1, grey 18. Distance to grey 18,18,18:
+        // 324+324+400 = 1048. The cube gives (0,0,0) (38 is nearer to 0 than to 95): 38*38 = 1444. Grey wins: 232+1.
+        assert_eq!(nearest_256(Rgb(0, 0, 38)), 233);
+        // Without the +1 the mean would be 12 and the step 0 (index 232).
+        assert_ne!(nearest_256(Rgb(0, 0, 38)), 232);
+    }
+
+    #[test]
+    fn at_a_tie_between_grey_and_cube_the_cube_wins() {
+        // (0,0,12): mean (12+1)/3 = 4, step 0, grey 8: 64+64+16 = 144. Cube (0,0,0): 12*12 = 144. A tie: index 16.
+        assert_eq!(nearest_256(Rgb(0, 0, 12)), 16);
+    }
+
+    #[test]
+    fn the_distance_adds_the_squares_of_the_three_parts() {
+        assert_eq!(distance(Rgb(0, 0, 0), Rgb(2, 3, 5)), 4 + 9 + 25);
+        assert_eq!(distance(Rgb(2, 3, 5), Rgb(0, 0, 0)), 4 + 9 + 25);
+        // (0,0,13): mean (13+1)/3 = 4, step 0, grey 8: 64+64+25 = 153. Cube (0,0,0): 169. Grey is nearer: 232.
+        assert_eq!(nearest_256(Rgb(0, 0, 13)), 232);
+    }
+
     #[test]
     fn the_depth_comes_from_the_two_variables() {
         let truecolor = os("truecolor");
