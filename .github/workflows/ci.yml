@@ -110,7 +110,7 @@ jobs:
       - name: lab runs
         run: sh scripts/parallel.sh "sh scripts/ci-linux.sh matrix" "sh scripts/ci-linux.sh runs"
 
-  # macOS: two legs. `shared` runs the lab tests in four workers side by side (scripts/lab-macos.sh: lab/shard.py
+  # macOS: two legs. `shared` runs the lab tests in five workers side by side (scripts/lab-macos.sh: lab/shard.py
   # `--only shared`, one pytest process, junit file and junit count per worker, red when one worker is); `exclusive` runs
   # the files that read the process table of the whole machine (lab/shard.py EXCLUSIVE) alone on a machine of its own.
   macos-tests:
@@ -139,7 +139,7 @@ jobs:
       - name: lab tests
         env:
           ONLY: ${{ matrix.part }}
-          SHARDS: "4"
+          SHARDS: "5"
           KEEP: "1"
         run: sh scripts/lab-macos.sh
       - name: worker logs

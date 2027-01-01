@@ -39,7 +39,7 @@ The jobs run their parts side by side, each part with its own process table or i
 - `linux-tests`: two jobs of three containers each. `lab/shard.py` deals every test file to one of six shards;
   `scripts/parallel.sh` starts the containers (`scripts/ci-linux.sh shard K/6`) and is red when one of them is.
 - `linux-lab`: `lab/matrix.py` in one container and the other runs (`scripts/ci-linux.sh runs`) in another.
-- `macos-tests`: two legs on two machines. `shared` runs four workers side by side (`ONLY=shared SHARDS=4`); `exclusive` runs
+- `macos-tests`: two legs on two machines. `shared` runs five workers side by side (`ONLY=shared SHARDS=5`); `exclusive` runs
   the files that read the process table of the whole machine alone (`EXCLUSIVE` in `lab/shard.py`, the one list).
 - `macos-lab`: one step after the other; these runs read the process table of the whole machine, so they cannot run side
   by side. With the two legs of `macos-tests` these are three macOS jobs in all, which is the limit to keep.

@@ -179,3 +179,36 @@ def test_null_control_shared_and_all_files_together_deal_the_exclusive_files_twi
     names = shard.test_files(TESTS)
     problems = shard.coverage_problems([shard.select(names, None), dealt(2, "shared")], names)
     assert problems and all(p.startswith("twice: ") for p in problems)
+
+
+@pytest.mark.parametrize("system", sorted(shard.SYSTEMS))
+@pytest.mark.parametrize("count", [3, 4, 5, 6])
+def test_every_system_deals_every_file_once_and_balanced(system: str, count: int) -> None:
+    """The weights of each system cover the split rule: no file twice or missing, the heaviest shard at most the average
+    plus the heaviest file (the bound of the greedy rule), with the files that run next to each other (shared)."""
+    weights = shard.SYSTEMS[system]
+    names = shard.select(shard.test_files(TESTS), "shared")
+    shards = shard.split(names, count, weights)
+    assert shard.coverage_problems(shards, names) == []
+    load = [sum(weights.get(n, shard.DEFAULT_WEIGHT) for n in s) for s in shards]
+    assert max(load) <= sum(load) / count + max(weights.get(n, shard.DEFAULT_WEIGHT) for n in names), load
+
+
+def test_the_system_changes_the_deal_and_the_default_is_linux() -> None:
+    """The command line takes the weights of the system asked for: macOS deals differently from Linux (the files of
+    `shsu` weigh little there), and without the option it is Linux."""
+    deals = {
+        system: [
+            run_shard("1/4", "--dir", str(TESTS), "--only", "shared", *opt).stdout for opt in ([], ["--system", system])
+        ]
+        for system in ("linux", "macos")
+    }
+    assert deals["linux"][0] == deals["linux"][1]
+    assert deals["macos"][1] != deals["linux"][1]
+    assert deals["macos"][1] != deals["macos"][0]  # the default is not macOS
+
+
+def test_an_unknown_system_is_refused() -> None:
+    p = run_shard("1/2", "--system", "beos")
+    assert p.returncode == 2
+    assert p.stdout == ""

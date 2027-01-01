@@ -136,14 +136,14 @@ py=$repo/.venv/bin/python
 # The files of each shard. Files that look at the process table of the whole machine (lab/shard.py, EXCLUSIVE, the one
 # list) cannot run next to the other shards: on CI every job has a machine of its own. Measured: next to the others, 10 of
 # their tests were red. They run alone, after the shards, as the shard number $last. Without arguments the shards get
-# the other files of lab/tests (lab/shard.py --only shared) and the last one the exclusive files; with files given, they
-# are dealt one by one and the exclusive ones among them move to the last.
+# the other files of lab/tests (lab/shard.py --only shared, with the weights of macOS) and the last one the exclusive
+# files; with files given, they are dealt one by one and the exclusive ones among them move to the last.
 last=$((shards + 1))
 : >"$work/files-$last"
 if [ "$#" -eq 0 ]; then
     k=1
     while [ "$k" -le "$shards" ]; do
-        python3 -I lab/shard.py "$k/$shards" --only shared >"$work/files-$k" || {
+        python3 -I lab/shard.py "$k/$shards" --only shared --system macos >"$work/files-$k" || {
             echo "lab-macos.sh: lab/shard.py failed for shard $k/$shards" >&2
             exit 2
         }

@@ -1,13 +1,13 @@
 """Split the lab tests into shards that run in parallel jobs.
 
-    python3 -I lab/shard.py K/N [--dir lab/tests] [--only shared|exclusive]
+    python3 -I lab/shard.py K/N [--dir lab/tests] [--only shared|exclusive] [--system linux|macos]
                                                      print the test files of shard K of N, one per line
 
 The split is by test file: every test file of the directory (`test_*.py`, `*_test.py`) goes into exactly one shard.
 The files are dealt out by weight, heaviest first, each to the shard with the least weight so far (ties: the lowest
-number). `WEIGHTS` holds a rough measured duration in seconds per file; a file that is not in it (a new file) counts as
-`DEFAULT_WEIGHT`, so a new test file is covered without an edit. The result depends only on the file names and on
-`WEIGHTS`.
+number). `WEIGHTS` (Linux) and `WEIGHTS_MACOS` hold a rough measured duration in seconds per file, from CI runs; a file
+that is not in them (a new file) counts as `DEFAULT_WEIGHT`, so a new test file is covered without an edit. The result
+depends only on the file names, on `--only` and on the weights of `--system`.
 Python 3.12+, standard library only.
 """
 
@@ -57,6 +57,47 @@ WEIGHTS: dict[str, int] = {
     "test_source_rules.py": 1,
     "test_helpers.py": 1,
 }
+# The same for the macOS job of CI (four workers at once on three cores; the tests of `shsu` and the screen tests skip
+# there, and some files wait for other things than on Linux). `--system macos` deals with these.
+WEIGHTS_MACOS: dict[str, int] = {
+    "test_matrix.py": 119,
+    "test_session_ignored.py": 83,
+    "test_login.py": 80,
+    "test_d2.py": 73,
+    "test_repeat.py": 71,
+    "test_handshake.py": 61,
+    "test_server.py": 60,
+    "test_shsu_attack.py": 58,
+    "test_session_killed.py": 53,
+    "test_bash3_start.py": 48,
+    "test_run.py": 44,
+    "test_handshake_lab.py": 42,
+    "test_session.py": 38,
+    "test_shsu_typeahead.py": 37,
+    "test_cases.py": 35,
+    "test_shsu.py": 32,
+    "test_term.py": 25,
+    "test_session_core.py": 21,
+    "test_shard.py": 20,
+    "test_result.py": 18,
+    "test_passthrough.py": 17,
+    "test_session_termgone.py": 13,
+    "test_modes.py": 12,
+    "test_rc_host.py": 11,
+    "test_d1_tools.py": 11,
+    "test_rc.py": 11,
+    "test_session_stty.py": 8,
+    "test_session_hardkill.py": 7,
+    "test_bootstrap_command.py": 5,
+    "test_ssh_options.py": 4,
+    "test_session_fixes.py": 2,
+    "test_screens.py": 1,  # skipped: the runner has no tmux
+    "test_shsu_modes.py": 1,  # skipped on macOS
+    "test_residue_compare.py": 1,
+    "test_source_rules.py": 1,
+    "test_helpers.py": 1,
+}
+SYSTEMS = {"linux": WEIGHTS, "macos": WEIGHTS_MACOS}
 DEFAULT_WEIGHT = 30
 # Files that look at the process table of the whole machine (the `sshd` of every lab before and after; the attacker of
 # test_shsu_attack reads the identifier from any `sudo` on the machine). On a Mac they cannot run next to other test
@@ -104,6 +145,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="shard.py")
     ap.add_argument("spec", help="K/N: shard K of N (K from 1)")
     ap.add_argument("--dir", default=str(Path(__file__).resolve().parent / "tests"))
+    ap.add_argument("--system", choices=sorted(SYSTEMS), default="linux", help="the weights of this system's runs")
     ap.add_argument(
         "--only",
         choices=("shared", "exclusive"),
@@ -120,7 +162,7 @@ def main(argv: list[str]) -> int:
     if not names:
         print(f"shard.py: no test files in {directory}", file=sys.stderr)
         return 1
-    mine = split(names, n)[k - 1]
+    mine = split(names, n, SYSTEMS[args.system])[k - 1]
     if not mine:  # pytest without file arguments would run something else
         print(f"shard.py: shard {args.spec} has no file ({len(names)} files)", file=sys.stderr)
         return 1

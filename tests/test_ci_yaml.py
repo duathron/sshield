@@ -402,7 +402,7 @@ def rule_shards(t: Tree) -> list[str]:
         bad.append("shards: ci-linux.sh does not hand the file list to pytest")
     if "lab/tests" in body:
         bad.append("shards: ci-linux.sh names lab/tests, which would run all of it in every container")
-    if '--only shared >"$work/files-$k"' not in t.mac or "--only exclusive" not in t.mac:
+    if '--only shared --system macos >"$work/files-$k"' not in t.mac or "--only exclusive" not in t.mac:
         bad.append("shards: lab-macos.sh does not deal the shared and the exclusive files from lab/shard.py")
     if 'cmp -s "$work/expected" "$work/dealt"' not in t.mac:
         bad.append("shards: lab-macos.sh does not check that every test file is dealt exactly once")
@@ -732,11 +732,16 @@ NULL_CONTROLS = [
         "macos: red script hidden",
         lambda: ci("run: sh scripts/lab-macos.sh", "run: sh scripts/lab-macos.sh || true"),
     ),
+    (
+        rule_shards,
+        "macos: the weights of Linux",
+        lambda: mac('--only shared --system macos >"$work/files-$k"', '--only shared --system linux >"$work/files-$k"'),
+    ),
     (rule_shards, "macos: no coverage check", lambda: mac('cmp -s "$work/expected" "$work/dealt"', "true")),
     (
         rule_shards,
         "macos: shared files not dealt apart",
-        lambda: mac('--only shared >"$work/files-$k"', '>"$work/files-$k"'),
+        lambda: mac('--only shared --system macos >"$work/files-$k"', '>"$work/files-$k"'),
     ),
     (
         rule_shards,
