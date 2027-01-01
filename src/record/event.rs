@@ -183,6 +183,9 @@ pub struct Start {
     pub payload_sha256: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// The command line, the host or the user was cut so that the line fits the limit that `verify` reads.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// The connection as the host reports it (`SSH_CONNECTION`).
@@ -346,6 +349,7 @@ mod tests {
             payload_sha256: None,
             cols: 80,
             rows: 24,
+            cut: false,
         })
     }
 

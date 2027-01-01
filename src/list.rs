@@ -482,6 +482,7 @@ mod tests {
             payload_sha256: None,
             cols: 80,
             rows: 24,
+            cut: false,
         })
     }
 

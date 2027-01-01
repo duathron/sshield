@@ -17,6 +17,10 @@ use crate::record::event::{Coverage, End, Event, Start, Warn};
 use crate::record::verify::missing;
 use crate::record::{Recorder, Sealed, hex, open_store};
 use crate::text;
+use crate::timeline::MAX_TEXT;
+
+/// The most bytes of the host and of the user in the start event.
+const WORD_MAX: usize = 4096;
 
 /// A hook whose events can be taken: the handshake (it reads the marks) and the plain session (it reads none).
 pub trait Marked: Hook {
@@ -244,15 +248,30 @@ pub fn start_event(
 ) -> Event {
     let host = request.host.to_string_lossy();
     let host = host.rsplit('@').next().unwrap_or("");
-    let argv = args
-        .iter()
-        .map(|a| text::redact(&a.to_string_lossy()).0)
-        .collect();
+    // The start line must fit the line limit of `verify` (1 MiB) with every byte written as `\u00XX`: the command line
+    // gets 64 KB, host and user 4 KB each, and `cut` says that something was cut.
+    let mut cut = false;
+    let mut left = MAX_TEXT;
+    let mut argv = Vec::new();
+    for arg in args {
+        if left == 0 {
+            cut = true;
+            break;
+        }
+        let mut word = text::redact(&arg.to_string_lossy()).0;
+        cut |= shorten(&mut word, left - 1);
+        left -= word.len() + 1;
+        argv.push(word);
+    }
+    let mut host = host.to_string();
+    let mut user = user.to_string();
+    cut |= shorten(&mut host, WORD_MAX);
+    cut |= shorten(&mut user, WORD_MAX);
     Event::Start(Start {
         kind: "session".into(),
         case: request.case.to_string(),
-        host: host.into(),
-        user: user.into(),
+        host,
+        user,
         hostkey: None,
         ssh_version,
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -261,7 +280,21 @@ pub fn start_event(
         payload_sha256: payload.map(|p| hex(&Sha256::digest(p))),
         cols: size.0,
         rows: size.1,
+        cut,
     })
+}
+
+/// Cuts `text` to at most `max` bytes at a character boundary; true when something went.
+fn shorten(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
+    }
+    let mut at = max;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    text.truncate(at);
+    true
 }
 
 /// The user of the session from the output of `ssh -G`.
@@ -294,11 +327,15 @@ mod tests {
     }
 
     fn rig() -> Rig {
+        rig_with(&[], "web01", "lab")
+    }
+
+    fn rig_with(args: &[OsString], host: &str, user: &str) -> Rig {
         let base = crate::testdir::fresh("shl-rc4-");
         let t0 = Instant::now();
         let mut recorder =
             Recorder::create(&base, &CaseName::default_case(), "web01", SystemTime::now()).unwrap();
-        let start = start_event(&request(&[], "web01"), &[], "lab", None, (80, 24), None);
+        let start = start_event(&request(&[], host), args, user, None, (80, 24), None);
         recorder.event(start, SystemTime::now());
         let bootstrap = Bootstrap {
             command: OsString::new(),
@@ -383,6 +420,61 @@ mod tests {
 
     fn tidy(base: &Path) {
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The start line has the length limit of `verify`: an untouched record of a call with a huge command line is not
+    /// "altered", and the event says that something in it was cut.
+    #[test]
+    fn a_start_line_stays_within_the_limit_of_verify_and_says_that_it_was_cut() {
+        let many: Vec<OsString> = (0..100_000)
+            .map(|_| OsString::from("-oLogLevel=QUIET"))
+            .collect();
+        // One word that the JSON writer expands six times (control characters), and a host and user of absurd size.
+        let wide = vec![OsString::from("\u{1}".repeat(300_000))];
+        let long = "h".repeat(2_000_000);
+        let word = |n: usize| vec![OsString::from("a".repeat(n))];
+        let lab = || "lab".to_string();
+        let web = || "web01".to_string();
+        let cases = [
+            (many, web(), lab(), true),
+            (wide, web(), lab(), true),
+            (vec![], long.clone(), long.clone(), true),
+            (vec![], long.clone(), lab(), true),
+            (vec![], web(), long, true),
+            // The edges: what just fits is not cut, one byte more is.
+            (word(MAX_TEXT - 1), web(), lab(), false),
+            (word(MAX_TEXT), web(), lab(), true),
+            // A cut never splits a multi-byte character.
+            (vec![OsString::from("é".repeat(40_000))], web(), lab(), true),
+            (vec![], format!("a{}", "é".repeat(3_000)), lab(), true),
+            (vec![], "h".repeat(WORD_MAX), lab(), false),
+            (vec![], "h".repeat(WORD_MAX + 1), lab(), true),
+            (vec![], web(), "u".repeat(WORD_MAX), false),
+            (vec![], web(), "u".repeat(WORD_MAX + 1), true),
+        ];
+        for (args, host, user, expect) in cases {
+            let r = rig_with(&args, &host, &user);
+            let (dir, events, base) = r.sealed();
+            let first = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            assert!(first.lines().next().unwrap().len() <= 1 << 20);
+            assert_eq!(verify::verify(&dir).unwrap(), Verdict::Intact);
+            assert_eq!(
+                events[0].get("cut").is_some(),
+                expect,
+                "{} args, host {}, user {}",
+                args.len(),
+                host.len(),
+                user.len()
+            );
+            tidy(&base);
+        }
+        // Null control: a call that fits says nothing about a cut.
+        let r = rig_with(&[OsString::from("-v")], "web01", "lab");
+        let (dir, events, base) = r.sealed();
+        assert!(events[0].get("cut").is_none());
+        assert_eq!(events[0]["argv"][0], "-v");
+        assert_eq!(verify::verify(&dir).unwrap(), Verdict::Intact);
+        tidy(&base);
     }
 
     /// Bytes, each once and in order, whatever the size of the reads: the marks are in `stream.raw` too.
