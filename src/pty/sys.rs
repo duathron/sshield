@@ -329,6 +329,19 @@ pub fn kill(pid: Pid, sig: c_int) -> io::Result<()> {
     check(unsafe { libc::kill(pid, sig) }).map(|_| ())
 }
 
+/// Send a signal to every process of the process group `group`, one that this tool made for a child (`process_group(0)`:
+/// the group has the pid of the child, above 1). Refuses 0 (own group), 1 and -1 like `kill`.
+pub fn kill_group(group: Pid, sig: c_int) -> io::Result<()> {
+    if group <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to signal group 1 or lower",
+        ));
+    }
+    // SAFETY: no pointer, no memory effect.
+    check(unsafe { libc::killpg(group, sig) }).map(|_| ())
+}
+
 /// What `ssh` is started with, built before the fork: `execve` itself is async-signal-safe, building its arguments is not.
 pub struct Exec {
     path: CString,
@@ -890,6 +903,7 @@ mod tests {
     use super::super::support::{child_ending_with, own_descriptors, test_child};
     use super::*;
     use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
 
     fn core_limit() -> libc::rlimit {
         let mut limit = libc::rlimit {
@@ -926,6 +940,29 @@ mod tests {
             let err = kill(pid, 0).err().map(|e| e.kind());
             assert_eq!(err, Some(io::ErrorKind::InvalidInput), "pid {pid}");
         }
+    }
+
+    #[test]
+    fn kill_group_refuses_group_0_1_and_minus_1_and_takes_a_group_of_a_child() {
+        // Signal 0 only: nothing is sent, whatever the group is.
+        for group in [0, 1, -1, -2, i32::MIN] {
+            let err = kill_group(group, 0).err().map(|e| e.kind());
+            assert_eq!(err, Some(io::ErrorKind::InvalidInput), "group {group}");
+        }
+        // Null control: 2 is not refused by the tool (the system may have no such group, or not let us: no refusal kind).
+        let not_refused = kill_group(2, 0).err().map(|e| e.kind());
+        assert_ne!(not_refused, Some(io::ErrorKind::InvalidInput));
+        // A group of a child that leads it goes through, and the signal ends every process of it.
+        let _fork = super::super::support::forking();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = Pid::try_from(child.id()).unwrap();
+        assert!(kill_group(group, 0).is_ok());
+        assert!(kill_group(group, SIGKILL).is_ok());
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]

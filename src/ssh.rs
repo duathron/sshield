@@ -36,19 +36,35 @@ fn is_program(path: &Path, own: (u64, u64)) -> bool {
     })
 }
 
-/// The output of `ssh -G` for these arguments, or `None` when it failed (`ssh` says why on a real start). The standard
-/// input is closed and the error output is dropped: nothing of it reaches the user.
+/// How long `ssh -G` may take. After that the session is plain `ssh` (as for a failure), which then says what is wrong.
+const CONFIG_LIMIT: Duration = Duration::from_secs(10);
+/// The most that `ssh -G` may say: the whole answer is needed, so one that is longer is no answer.
+const CONFIG_MAX: usize = 1 << 20;
+
+/// The output of `ssh -G` for these arguments, or `None` when it failed or did not end, with all of its output, within
+/// ten seconds (`ssh` says why on a real start). The standard input is closed and the error output is dropped: nothing
+/// of it reaches the user.
 pub fn configuration(ssh: &Path, ssh_args: &[OsString], host: &OsStr) -> Option<Vec<u8>> {
-    let output = Command::new(ssh)
-        .args(ssh_args)
-        .arg("-G")
-        .arg("--")
-        .arg(host)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    configuration_within(ssh, ssh_args, host, CONFIG_LIMIT)
+}
+
+fn configuration_within(
+    ssh: &Path,
+    ssh_args: &[OsString],
+    host: &OsStr,
+    limit: Duration,
+) -> Option<Vec<u8>> {
+    let mut args = ssh_args.to_vec();
+    args.extend(["-G", "--"].map(OsString::from));
+    args.push(host.to_owned());
+    let call = call(
+        ssh,
+        &args,
+        Capture::Stdout(CONFIG_MAX),
+        limit,
+        Wait::ToTheEnd,
+    )?;
+    (call.success && call.whole).then_some(call.said)
 }
 
 /// How long `ssh -V` may take; after that the record says `null`.
@@ -63,41 +79,17 @@ pub fn version(ssh: &Path) -> Option<String> {
 }
 
 fn version_within(ssh: &Path, limit: Duration) -> Option<String> {
-    use std::io::Read;
-    let mut child = Command::new(ssh)
-        .arg("-V")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() < limit && killed().is_none() => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            _ => break None,
-        }
-    };
-    let answered = status.is_some_and(|s| s.success());
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    if !answered {
+    let call = call(
+        ssh,
+        &[OsString::from("-V")],
+        Capture::Stderr(VERSION_READ),
+        limit,
+        Wait::UntilSignal,
+    )?;
+    if !call.success {
         return None;
     }
-    let mut said = Vec::new();
-    child
-        .stderr
-        .take()?
-        .take(4096)
-        .read_to_end(&mut said)
-        .ok()?;
-    let said = String::from_utf8_lossy(&said);
+    let said = String::from_utf8_lossy(&call.said);
     let line = said.lines().next()?;
     let mut cut = line.len().min(VERSION_MAX);
     while !line.is_char_boundary(cut) {
@@ -106,6 +98,9 @@ fn version_within(ssh: &Path, limit: Duration) -> Option<String> {
     let line = sanitize(line[..cut].trim(), Lines::One);
     (!line.is_empty()).then_some(line)
 }
+
+/// How much of what `ssh -V` says is read.
+const VERSION_READ: usize = 4096;
 
 /// How long the shared connection may take to end (`-O exit`): at the end of a login, and for one a killed tool left.
 pub const EXIT_LIMIT: Duration = Duration::from_secs(2);
@@ -132,28 +127,148 @@ pub fn control_args(socket: &Path, request: &str) -> Vec<OsString> {
 /// `Wait::UntilSignal` a signal that asks the tool to end cuts the wait short (false); with `Wait::ToTheEnd` it does
 /// not: the clean-up after a signal needs the call.
 pub fn control(ssh: &Path, socket: &Path, request: &str, limit: Duration, wait: Wait) -> bool {
-    let spawned = Command::new(ssh)
-        .args(control_args(socket, request))
+    call(
+        ssh,
+        &control_args(socket, request),
+        Capture::Nothing,
+        limit,
+        wait,
+    )
+    .is_some_and(|call| call.success)
+}
+
+/// What of the output of a call of `ssh` is kept.
+#[derive(Clone, Copy)]
+enum Capture {
+    Nothing,
+    /// The standard output, at most this many bytes.
+    Stdout(usize),
+    /// The error output, at most this many bytes.
+    Stderr(usize),
+}
+
+/// What a call of `ssh` handed back.
+struct Call {
+    /// `ssh` ended with status 0 within the limit.
+    success: bool,
+    /// What it wrote on the captured stream, up to the limit of bytes.
+    said: Vec<u8>,
+    /// The stream came to its end and nothing of it was cut off (no other process of the call holds it any more).
+    whole: bool,
+}
+
+/// One call of `ssh` with a time limit that holds for the waiting for the process and for the reading of its output.
+/// `ssh` runs in a process group of its own (nothing of the terminal's Ctrl-C and Ctrl-Z reaches it), its standard
+/// input is closed and what is not captured is dropped. When the limit has passed, or a signal that asks the tool to end
+/// cuts the wait short (`Wait::UntilSignal`), the whole group is ended, not only `ssh`: a wrapper script that leaves a
+/// process behind, holding the output, does not hold the tool up. `None` when `ssh` could not be started.
+fn call(
+    ssh: &Path,
+    args: &[OsString],
+    capture: Capture,
+    limit: Duration,
+    wait: Wait,
+) -> Option<Call> {
+    use std::io::Read;
+    use std::sync::mpsc::{Receiver, TryRecvError, channel};
+    let mut command = Command::new(ssh);
+    command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let Ok(mut child) = spawned else {
-        return false;
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if wait == Wait::UntilSignal && killed().is_some() => break,
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
-            _ => break,
+        .process_group(0);
+    match capture {
+        Capture::Nothing => {}
+        Capture::Stdout(_) => {
+            command.stdout(Stdio::piped());
+        }
+        Capture::Stderr(_) => {
+            command.stderr(Stdio::piped());
         }
     }
+    let mut child = command.spawn().ok()?;
+    let group = i32::try_from(child.id()).unwrap_or(0);
+    let start = Instant::now();
+    // The output is read by a thread of its own: a read on a pipe has no time limit. The thread passes on at most `keep`
+    // bytes (and one more, to see that there was more), reads on to the end so that `ssh` is never held up by a full
+    // pipe, and ends with the pipe. A process of another group that holds the pipe for good keeps the thread waiting;
+    // the tool does not.
+    let (keep, reader): (usize, Option<Box<dyn Read + Send>>) = match capture {
+        Capture::Nothing => (0, None),
+        Capture::Stdout(keep) => (keep, child.stdout.take().map(|p| Box::new(p) as _)),
+        Capture::Stderr(keep) => (keep, child.stderr.take().map(|p| Box::new(p) as _)),
+    };
+    let chunks: Option<Receiver<Vec<u8>>> = match reader {
+        None => None,
+        Some(mut pipe) => {
+            let (sender, receiver) = channel();
+            let thread = std::thread::Builder::new().spawn(move || {
+                let mut kept = 0usize;
+                let mut buffer = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+                    if kept <= keep {
+                        let part = n.min(keep + 1 - kept);
+                        kept += part;
+                        if sender.send(buffer[..part].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            if thread.is_err() {
+                end_group(&mut child, group);
+                return None;
+            }
+            Some(receiver)
+        }
+    };
+    let mut said = Vec::new();
+    let mut status = None;
+    let mut open = chunks.is_some();
+    let in_time = loop {
+        while let Some(receiver) = chunks.as_ref().filter(|_| open) {
+            match receiver.try_recv() {
+                Ok(part) => said.extend_from_slice(&part),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => open = false,
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(done)) => status = Some(done),
+                Ok(None) => {}
+                Err(_) => break false,
+            }
+        }
+        if status.is_some() && !open {
+            break true;
+        }
+        let cut_short = wait == Wait::UntilSignal && killed().is_some();
+        if start.elapsed() >= limit || cut_short {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    // Every way out but the one in which `ssh` ended and its output came to the end.
+    if !in_time {
+        end_group(&mut child, group);
+    }
+    let whole = !open && said.len() <= keep;
+    said.truncate(keep);
+    Some(Call {
+        success: status.is_some_and(|done| done.success()),
+        said,
+        whole,
+    })
+}
+
+/// End the process group of a call and the call itself. The group is signalled before `ssh` is waited for: while
+/// a process of the group is alive the number of the group is not given to another one.
+fn end_group(child: &mut std::process::Child, group: i32) {
+    let _ = crate::pty::sys::kill_group(group, crate::pty::sys::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
-    false
 }
 
 #[cfg(test)]
@@ -321,6 +436,189 @@ mod tests {
             assert!(waited >= limit, "{waited:?}: not before the limit");
             assert!(waited < Duration::from_secs(20), "{waited:?}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    /// The number that a stand-in wrote to a file of its directory (`echo $! > "$(dirname "$0")/NAME"`), if it did.
+    fn pid_of(dir: &Path, name: &str) -> Option<i32> {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
+    /// Whether the process has ended, within ten seconds: it is not there, or only as a zombie that nobody has taken away
+    /// yet (in a container without an init the parent of an orphan never does).
+    fn gone(pid: i32) -> bool {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            let state = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_else(|_| "ps cannot be run".to_string());
+            if state.is_empty() || state.starts_with('Z') {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A wrapper script that leaves a process behind which holds the output of the call for a minute.
+    const HOLDER: &str = r#"sleep 60 &
+echo $! > "$(dirname "$0")/holder.pid"
+echo $$ > "$(dirname "$0")/script.pid""#;
+
+    #[test]
+    fn a_process_that_is_left_behind_and_holds_the_output_does_not_hold_the_version_up() {
+        let (dir, wrapper) = stand_in(
+            "version-holder",
+            &format!("{HOLDER}\necho OpenSSH_9.9 >&2\nexit 0"),
+        );
+        // Null control: without the holder the answer comes at once, long before the limit.
+        let (dir2, plain) = stand_in("version-no-holder", "echo OpenSSH_9.9 >&2\nexit 0");
+        let _fork = forking();
+        let limit = Duration::from_millis(700);
+        let started = Instant::now();
+        let fast = version_within(&plain, Duration::from_secs(20));
+        assert_eq!(fast.as_deref(), Some("OpenSSH_9.9"));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let started = Instant::now();
+        let held = version_within(&wrapper, limit);
+        let took = started.elapsed();
+        assert_eq!(held.as_deref(), Some("OpenSSH_9.9"), "what it said is kept");
+        assert!(took >= limit, "{took:?}: the output may still come");
+        assert!(took < Duration::from_secs(10), "{took:?}: not the minute");
+        let holder = pid_of(&dir, "holder.pid");
+        assert!(holder.is_some_and(gone), "the process left behind is ended");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn a_call_that_is_given_up_ends_the_whole_group_of_the_call() {
+        let body = format!("{HOLDER}\nsleep 60");
+        let (dir, version) = stand_in("group-version", &body);
+        let (dir2, control_) = stand_in("group-control", &body);
+        let (dir3, configuration_) = stand_in("group-config", &body);
+        let _fork = forking();
+        let limit = Duration::from_millis(400);
+        let started = Instant::now();
+        assert_eq!(version_within(&version, limit), None);
+        assert!(!control(
+            &control_,
+            &dir2.join("s"),
+            "check",
+            limit,
+            Wait::ToTheEnd
+        ));
+        assert_eq!(
+            configuration_within(&configuration_, &[], OsStr::new("h"), limit),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        for d in [&dir, &dir2, &dir3] {
+            let holder = pid_of(d, "holder.pid");
+            let script = pid_of(d, "script.pid");
+            assert!(holder.is_some_and(gone), "{d:?}: the process left behind");
+            assert!(script.is_some_and(gone), "{d:?}: the script");
+        }
+        for d in [dir, dir2, dir3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn the_configuration_is_the_whole_output_of_ssh_dash_g_for_these_arguments() {
+        let (dir, asked) = stand_in("config-args", r#"echo "$@""#);
+        let (dir2, failing) = stand_in("config-fail", "echo host x\nexit 1");
+        let (dir3, noisy) = stand_in("config-noise", "echo 'error text' >&2\necho host x");
+        let _fork = forking();
+        let limit = Duration::from_secs(20);
+        let args = [OsString::from("-p"), OsString::from("22")];
+        assert_eq!(
+            configuration_within(&asked, &args, OsStr::new("web"), limit),
+            Some(b"-p 22 -G -- web\n".to_vec()),
+            "the words and their order"
+        );
+        // The call that the tool makes has a limit that lets a quick `ssh` answer.
+        assert_eq!(
+            configuration(&asked, &args, OsStr::new("web")),
+            Some(b"-p 22 -G -- web\n".to_vec())
+        );
+        assert_eq!(
+            configuration_within(&failing, &[], OsStr::new("h"), limit),
+            None,
+            "a status that is not 0 is no configuration"
+        );
+        assert_eq!(
+            configuration_within(&noisy, &[], OsStr::new("h"), limit),
+            Some(b"host x\n".to_vec()),
+            "what ssh says on the error output is not part of it"
+        );
+        assert_eq!(
+            configuration_within(&dir.join("no-such-ssh"), &[], OsStr::new("h"), limit),
+            None
+        );
+        for d in [dir, dir2, dir3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_is_longer_than_the_limit_of_bytes_is_no_configuration() {
+        let (dir, exact) = stand_in(
+            "config-exact",
+            &format!("head -c {CONFIG_MAX} /dev/zero | tr '\\0' a"),
+        );
+        let (dir2, more) = stand_in(
+            "config-more",
+            &format!("head -c {} /dev/zero | tr '\\0' a", CONFIG_MAX + 1),
+        );
+        let _fork = forking();
+        let limit = Duration::from_secs(20);
+        let got = configuration_within(&exact, &[], OsStr::new("h"), limit);
+        assert_eq!(got.map(|bytes| bytes.len()), Some(CONFIG_MAX));
+        assert_eq!(
+            configuration_within(&more, &[], OsStr::new("h"), limit),
+            None
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn a_signal_that_asks_the_tool_to_end_cuts_the_wait_short_only_when_the_call_says_so() {
+        let (dir, hanging) = stand_in("signal-hang", "exec sleep 60");
+        let (dir2, slow) = stand_in("signal-slow", "sleep 0.3\necho OpenSSH_9.9 >&2");
+
+        // In a child: the mark that a signal has come is of the whole process.
+        crate::pty::support::ok_child(crate::pty::support::in_child(|| {
+            crate::pty::support::ask_to_end();
+            let started = Instant::now();
+            let cut = version_within(&hanging, Duration::from_secs(30)).is_none()
+                && !control(
+                    &hanging,
+                    &hanging,
+                    "check",
+                    Duration::from_secs(30),
+                    Wait::UntilSignal,
+                );
+            // Waiting to the end goes on to the end of the call, whatever was asked.
+            let done = control(
+                &slow,
+                &slow,
+                "check",
+                Duration::from_secs(30),
+                Wait::ToTheEnd,
+            );
+            cut && done && started.elapsed() < Duration::from_secs(25)
+        }));
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
     }
