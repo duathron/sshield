@@ -18,6 +18,9 @@ user `lab` and root), at the same time on all hosts:
   exit7      `exit 7` comes back as the status of the client
   bashrc     a counting `~/.bashrc`: at most one run more than plain `ssh` (the login shell of `sshd`), one with `--ir`
   slowrc     a `~/.bashrc` that takes 2 s and a command typed after 1 s: the prompt comes and the command runs
+  timeline   (H1) three commands: the record of the session (`events.jsonl` of this run) has each with its text,
+             status, directory, in order, and the start from the mark (bash 4.4 and up) or the Enter (bash 4.2)
+  ignoreboth (H2) `HISTCONTROL=ignoreboth`, a command twice and one with a leading space: text `null` for the last two
 
 The system without bash (Alpine) gets one check, `plain`: the session is the plain one of the login shell, with one
 line of the tool, and `exit 7` comes back. Locale: each system gets a locale of its own that has UTF-8; a system that
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import json
 import os
 import re
 import shutil
@@ -65,6 +69,8 @@ CHECKS = (
     "shsu",
     "bashrc",
     "slowrc",
+    "timeline",
+    "ignoreboth",
     "ir",
     "no-history",
     "tmux",
@@ -649,6 +655,163 @@ def check_slow_bashrc(cx: Ctx, binary: Path | None = None) -> list[str]:
     return problems
 
 
+# --- the record of the session: the timeline (H1, H2) -----------------------------------------------------------------
+
+HOST_TMP = "/tmp"  # noqa: S108  # in the host: the folder that the session goes to
+
+# The one warning that a session in this lab has: the way in is `docker exec ... sshd -i`, so `SSH_CONNECTION` holds no
+# address and the tool says that it ignored the connection mark. Every other warning is a fault of the record.
+ALLOWED_WARNS = ("a connection mark with an address or port that does not fit was ignored",)
+# Seen on bash 4.2 when the host has a history file already (every login but the first of a lab host): the first mark
+# of the session does not fit the count of the history and is ignored. The timeline is whole. A fault of the tool that
+# is not fixed yet (LOW): allowed here for the start from the Enter key only, so that it does not hide anything else.
+WARN_OLD_BASH = "a mark with a number that was not expected was ignored"
+EXIT_TEXTS = ("exit 0", None)  # the shell is gone before bash 4.2 writes the line of `exit` into its history
+
+
+@dataclass(frozen=True)
+class Want:
+    """One command of the timeline as the check expects it: text (None: `null`), status, the directory it began in."""
+
+    text: str | None
+    status: int | None
+    cwd: str
+
+
+def start_source_of(major: int, minor: int) -> str:
+    """Where the start of a command comes from: the mark of `PS0` from bash 4.4, the first Enter below (bash 4.2)."""
+    return "mark" if (major, minor) >= (4, 4) else "enter"
+
+
+def timeline_problems(events: list[dict], wants: list[Want], start_source: str, exit_cwd: str) -> list[str]:
+    """What is wrong with the events of one session against `wants` (the commands that were typed, in order) and the
+    `exit` that ends the session. Text, status, directory, order and start source of each command; the end and the
+    seal; no warning but the ones of this lab."""
+    problems: list[str] = []
+    cmds = [e for e in events if e.get("type") == "cmd"]
+    if len(cmds) != len(wants) + 1:
+        return [f"{len(cmds)} commands in the record, want {len(wants) + 1}: {[c.get('text') for c in cmds]}"]
+    for i, (got, want) in enumerate(zip(cmds, [*wants, Want("exit 0", None, exit_cwd)], strict=True)):
+        name = f"command {i + 1} ({want.text!r})"
+        is_exit = i == len(wants)
+        if (got["text"] not in EXIT_TEXTS) if is_exit else (got["text"] != want.text):
+            problems.append(f"{name}: text {got['text']!r}")
+        if got["text_source"] != ("history" if got["text"] is not None else "none"):
+            problems.append(f"{name}: text_source {got['text_source']!r} for text {got['text']!r}")
+        if got["status"] != want.status:
+            problems.append(f"{name}: status {got['status']!r}, want {want.status!r}")
+        if got["cwd"] != want.cwd:
+            problems.append(f"{name}: directory {got['cwd']!r}, want {want.cwd!r}")
+        if got["start_source"] != start_source:
+            problems.append(f"{name}: start_source {got['start_source']!r}, want {start_source!r}")
+        if got["level"] != 0:
+            problems.append(f"{name}: level {got['level']}")
+        if got["end"] is not None and got["end"] < got["start"]:
+            problems.append(f"{name}: ends at {got['end']} before it starts at {got['start']}")
+    for before, after in itertools.pairwise(cmds):
+        if not before["nr"] < after["nr"]:
+            problems.append(f"the numbers of the commands do not rise: {before['nr']}, {after['nr']}")
+        if not before["off"] <= after["off"]:
+            problems.append(f"the places in stream.raw do not rise: {before['off']}, {after['off']}")
+        if before["end"] is None or before["end"] > after["start"]:
+            problems.append(f"command {before['nr']} ends at {before['end']}, the next starts at {after['start']}")
+    if [e["n"] for e in events] != list(range(len(events))):
+        problems.append(f"the numbers of the events are {[e['n'] for e in events]}")
+    types = [e["type"] for e in events]
+    if types[:1] != ["start"] or types[-2:] != ["end", "seal"] or types.count("end") != 1:
+        problems.append(f"the record does not run from start to end and seal: {types}")
+    end = next((e for e in events if e["type"] == "end"), {})
+    if end.get("timeline") != {"state": "full"} or end.get("commands") != len(cmds):
+        problems.append(
+            f"end: timeline {end.get('timeline')!r}, commands {end.get('commands')!r}, want full, {len(cmds)}"
+        )
+    allowed = (*ALLOWED_WARNS, WARN_OLD_BASH) if start_source == "enter" else ALLOWED_WARNS
+    problems += [f"warning: {e['text']!r}" for e in events if e["type"] == "warn" and e["text"] not in allowed]
+    return problems
+
+
+def read_events(directory: Path, wait: float = 20.0) -> list[dict]:
+    """The lines of `events.jsonl` of a session, once its last line is the seal (the tool ends a moment after the
+    client); whatever is there after `wait` seconds otherwise."""
+    end = time.monotonic() + wait
+    events: list[dict] = []
+    while time.monotonic() < end:
+        try:
+            events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines() if line]
+        except (OSError, ValueError):
+            events = []
+        if events and events[-1].get("type") == "seal":
+            break
+        time.sleep(0.1)
+    return events
+
+
+def typed_timeline(
+    cx: Ctx, rc: str, steps: list[tuple[str, Callable[[screens.Screen], bool]]]
+) -> tuple[list[dict], list[str]]:
+    """A session of the tool on this host with `rc` as `~/.bashrc`: each step is a line to type and what to wait for
+    before the next. Then `exit 0`. The events of the record of this session and the problems of the drive."""
+    put(cx, f"{home_of(cx.user)}/.bashrc", rc)
+    store = hostlab.store_of(cx.c.dir / "config")
+    known = {p.name for p in store.iterdir()} if store.is_dir() else set()
+    with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
+        cl.wait("prompt", at_prompt(cx.signs))
+        for line, reached in steps:
+            cl.line(line)
+            cl.wait(f"after {line!r}", reached)
+        ended(cl)
+    new = sorted(p.name for p in store.iterdir() if p.name not in known) if store.is_dir() else []
+    if len(new) != 1:
+        return [], [f"{len(new)} new sessions in the store, want 1: {new}"]
+    return read_events(store / new[0]), []
+
+
+def printed(cx: Ctx, text: str, count: int) -> Callable[[screens.Screen], bool]:
+    """The line `text` is on the screen `count` times, and the prompt is back."""
+    return lambda s: s.lines.count(text) >= count and at_prompt(cx.signs)(s)
+
+
+def bash_start_source(c: Container) -> str:
+    major, minor = (int(x) for x in c.sh("bash -c 'echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}'").split()[:2])
+    return start_source_of(major, minor)
+
+
+def check_timeline(cx: Ctx, third: str = "false") -> list[str]:
+    """H1: `echo`, `cd` and a command that fails (`third`: the control types another one, which does not fail). The
+    record has the three with their text, status (0, 0, 1), directory (the home, the home, `/tmp`) and the start of the
+    shell that this system has."""
+    home = home_of(cx.user)
+    steps = [
+        ("echo tl-one", printed(cx, "tl-one", 1)),
+        ("cd /tmp", lambda s: not prompt_problems(s, cx.prompt(HOST_TMP))),
+        (
+            third,
+            lambda s: (
+                at_prompt(cx.signs)(s) and not prompt_problems(s, cx.prompt(HOST_TMP, 1 if third == "false" else None))
+            ),
+        ),
+    ]
+    events, problems = typed_timeline(cx, "HISTCONTROL=\n", steps)
+    wants = [Want("echo tl-one", 0, home), Want("cd /tmp", 0, home), Want("false", 1, HOST_TMP)]
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), HOST_TMP)
+
+
+def check_ignoreboth(cx: Ctx, set_it: bool = True) -> list[str]:
+    """H2: with `HISTCONTROL=ignoreboth` the same command twice and one with a leading space are commands that ran, but
+    their text is not in the history of the shell: `null`, never the text of the command before (`set_it` False: the
+    control, a shell without the setting, gives the text of all three)."""
+    home = home_of(cx.user)
+    steps = [
+        ("echo rep-one", printed(cx, "rep-one", 1)),
+        ("echo rep-one", printed(cx, "rep-one", 2)),
+        (" echo sp-one", printed(cx, "sp-one", 1)),
+    ]
+    rc = "HISTCONTROL=ignoreboth\n" if set_it else "HISTCONTROL=\n"
+    events, problems = typed_timeline(cx, rc, steps)
+    wants = [Want("echo rep-one", 0, home), Want(None, 0, home), Want(None, 0, home)]
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home)
+
+
 # --- one host --------------------------------------------------------------------------------------------------------
 
 
@@ -685,6 +848,8 @@ def check_host(
                             out["shsu"] = check_shsu(cx)
                         out["bashrc"] = check_bashrc(cx)
                         out["slowrc"] = check_slow_bashrc(cx)
+                        out["timeline"] = check_timeline(cx)
+                        out["ignoreboth"] = check_ignoreboth(cx)
                     elif mode == "ir":
                         out["ir"] = check_ir(cx)
                     else:
@@ -829,6 +994,8 @@ def controls() -> dict[str, list[str]]:
         old = null_binary_without_norc()
         out["bashrc: a start of bash without --norc"] = red(check_bashrc, bare, old) if old else []
         out["slowrc: a start of bash without --norc"] = red(check_slow_bashrc, bare, old) if old else []
+        out["timeline: a third command that does not fail"] = red(check_timeline, bare, "true")
+        out["ignoreboth: a shell without the setting"] = red(check_ignoreboth, bare, False)
     return out
 
 
