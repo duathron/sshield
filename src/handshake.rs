@@ -824,6 +824,7 @@ impl Handshake {
             "base64" => "base64 is missing".to_string(),
             "fd" => "/dev/fd is missing".to_string(),
             "bash3" => "bash 3 is too old".to_string(),
+            "pipe" => "bash 3 cannot read its start from a pipe".to_string(),
             "" => "bash cannot be used".to_string(),
             other => format!("bash cannot be used ({other})"),
         };
@@ -1848,6 +1849,7 @@ mod tests {
             ("bash", "bash cannot be started"),
             ("base64", "base64 is missing"),
             ("fd", "/dev/fd is missing"),
+            ("pipe", "bash 3 cannot read its start from a pipe"),
         ] {
             let mut r = rig(Some("--ir"));
             let no = r.no(reason);

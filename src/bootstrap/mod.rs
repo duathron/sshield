@@ -24,6 +24,9 @@ const LENGTH_WIDTH: usize = 8;
 /// How long the bash part of a second shell waits for each of the two answers of the tool (the word, the payload).
 const READ_SECONDS: u32 = 6;
 
+/// How often bash 3 looks (every 10 ms) for its one-line start file in the pipe before it gives up: about two seconds.
+const PIPE_TRIES: u32 = 200;
+
 /// The variable that tells the rc of a shell that it is a second one (`shsu`). The rc takes it out of the environment.
 const SECOND_MARK: &str = "__shld_sub";
 
@@ -263,11 +266,31 @@ fn length_field(length: usize) -> Option<String> {
     (digits.len() == LENGTH_WIDTH).then_some(digits)
 }
 
+/// The part of bash 3 that runs before anything is asked of the terminal. Bash 3.2 asks `fstat` for the size of its start
+/// file and reads that many bytes, no more; for a pipe that is what is in it at that moment (on Linux always 0, so
+/// nothing is read). A start file that is the payload would be read in part, or not at all, whenever its writer is late.
+/// So the start file is one short line, one write far below `PIPE_BUF`, and bash starts only when `-s` sees that line in
+/// the pipe. The line reads the payload from a second pipe up to its end (`read -d ""`: that waits for a late writer),
+/// closes both descriptors and runs the text by `eval`. No file is made: a here-string would be one in `/tmp` on bash 3.2.
+/// The line is put into a variable first (bash 3.2 handles `\"` badly inside `<(…)`). A pipe that reports no size, or a
+/// line that does not come, ends it: `say` is the statement for that, run before anything was read from the terminal. The
+/// trial with `xy` finds a system with no size at once (the first byte is read, so one is left); only a line that is late
+/// for two seconds is waited for.
+fn bash3_setup(say: &str) -> String {
+    format!(
+        r#"if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then exec 5< <(printf xy); read -r -n 1 __shld_c <&5; [ -s /dev/fd/5 ] || {{ {say}; }}; exec 5<&-; __shld_l="IFS= read -r -d \"\" __shld_e <&4; exec 3<&- 4<&-; eval \"unset __shld_e; \$__shld_e\""; exec 3< <(printf "%s\n" "$__shld_l"); __shld_n=0; until [ -s /dev/fd/3 ]; do __shld_n=$((__shld_n+1)); [ $__shld_n -lt {PIPE_TRIES} ] || {{ {say}; }}; sleep 0.01; done; fi; "#
+    )
+}
+
+/// The start of the last shell on bash 3: the one-line start file on descriptor 3 (see `bash3_setup`), the payload on 4.
+const BASH3_EXEC: &str = r#"exec bash --rcfile /dev/fd/3 -i 4< <(printf %s "$p")"#;
+
 /// The part that runs in bash, as the text for `bash -c '…'`: it holds no single quote. Both the start command and the
 /// rc of a later shell use it, so it is made here only. The line `RDY` asks for the payload (`length` bytes of Base64), `ACK`
 /// reports what bash decoded, then the last shell starts with the payload as its rc: from bash 4 on as `ENV` of a
-/// shell in POSIX mode (the rc switches back at once), on bash 3 as `--rcfile`. With `ir`, bash 3 is refused before
-/// anything is read: `--rcfile` reads `/etc/bash.bashrc` on some systems, which `ir` must not run.
+/// shell in POSIX mode (the rc switches back at once), on bash 3 as `--rcfile` with a start file that is one line (why:
+/// `bash3_setup`). With `ir`, bash 3 is refused before anything is read: `--rcfile` reads `/etc/bash.bashrc` on some
+/// systems, which `ir` must not run.
 ///
 /// `second` is the part of the shell that `shsu` starts under `sudo`. A program on the host can fake `RDY` while the user
 /// types the password, and `sudo` takes a long payload badly there (measured: with `pwfeedback` it counts as wrong
@@ -280,6 +303,18 @@ fn length_field(length: usize) -> Option<String> {
 /// one by a variable that its rc takes out of the environment at once. The session and the connection come as `$1` and
 /// `$2`, because `sudo` does not pass the environment.
 pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool, second: bool) -> io::Result<String> {
+    bash_part_then(ready, length, ir, second, "exit 1")
+}
+
+/// `bash_part`, where `then` is what the first shell does after it said `NO:pipe`: `exit 1` when an option of the user has
+/// no fallback, else the login shell of the user (the same words as after a refusal of the command, see `start_command`).
+fn bash_part_then(
+    ready: &Id,
+    length: usize,
+    ir: bool,
+    second: bool,
+    then: &str,
+) -> io::Result<String> {
     let length = length_field(length)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the payload is too long"))?;
     let b = ready.as_str();
@@ -288,17 +323,19 @@ pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool, second: bool) -> io
         let refuse = if ir {
             format!(r#"{four} || {{ printf "\001SHD:{b}:NO:bash3\001"; exit 1; }}; "#)
         } else {
-            String::new()
+            bash3_setup(&format!(r#"printf "\001SHD:{b}:NO:pipe\001"; {then}"#))
         };
         return Ok(format!(
-            r#"{refuse}s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; p=$(head -c {length} | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; if {four}; then ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; exec bash --rcfile <(printf %s "$p") -i"#
+            r#"{refuse}s=$(stty -g); stty raw -echo; printf "\001SHD:{b}:RDY\001"; p=$(head -c {length} | base64 -d); stty "$s"; printf "\001SHD:{b}:ACK:${{#p}}\001"; if {four}; then ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; {BASH3_EXEC}"#
         ));
     }
     let lead = r#"export SSHIELD_SESSION=$1; [ -z "$2" ] || export SSH_CONNECTION=$2; "#;
     let refuse = if ir {
         format!(r#"{four} || {{ printf "shld: --ir needs bash 4 or newer\n" >&2; exit 1; }}; "#)
     } else {
-        String::new()
+        bash3_setup(
+            r#"printf "shld: this bash 3 cannot read its start from a pipe here, no shell was started\n" >&2; exit 1"#,
+        )
     };
     let give_up = r#"{ stty "$s"; exit 1; }"#;
     // The payload read also ends at a newline, which the terminal makes of an Enter that was typed ahead, so what it gave
@@ -313,7 +350,7 @@ pub(crate) fn bash_part(ready: &Id, length: usize, ir: bool, second: bool) -> io
         )
     } else {
         format!(
-            r#"if {four}; then {SECOND_MARK}=1 ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; {SECOND_MARK}=1 exec bash --rcfile <(printf %s "$p") -i"#
+            r#"if {four}; then {SECOND_MARK}=1 ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s "$p"); fi; {SECOND_MARK}=1 {BASH3_EXEC}"#
         )
     };
     Ok(format!("{lead}{refuse}{get}{start}"))
@@ -353,14 +390,14 @@ fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::
     } else {
         (String::new(), String::new())
     };
-    let part = in_double_quotes(&bash_part(ready, length, modes.ir, false)?);
-    let b = ready.as_str();
-    let s = session.as_str();
     let after = if modes.ir || modes.no_history {
         "exit 1"
     } else {
         r#"exec "${SHELL:-/bin/sh}" -l"#
     };
+    let part = in_double_quotes(&bash_part_then(ready, length, modes.ir, false, after)?);
+    let b = ready.as_str();
+    let s = session.as_str();
     Ok(format!(
         r#"exec sh -c '{path}SSHIELD_SESSION={s}; export SSHIELD_SESSION; R=bash; if {pre}bash --norc -c : >/dev/null 2>&1; then R=base64; if {pre}sh -c "command -v base64 >/dev/null 2>&1"; then R=fd; if [ -e /dev/fd/0 ]; then exec {pre}bash --norc -c "{part}"; fi; fi; fi; printf "\001SHD:{b}:NO:$R\001"; {after}'"#
     ))
@@ -839,6 +876,136 @@ mod tests {
                 let part = bash_part(&Id::placeholder(), 8, ir, second).unwrap();
                 assert!(!part.contains("bash -c"), "{part}");
             }
+        }
+    }
+
+    /// The one-line start file of bash 3, as bash reads it: the text of `__shld_l` in a part, without the quoting.
+    fn start_line(part: &str) -> String {
+        let begin =
+            part.find("__shld_l=\"").unwrap_or_else(|| panic!("{part}")) + "__shld_l=\"".len();
+        let end = part
+            .find("\"; exec 3< <(")
+            .unwrap_or_else(|| panic!("{part}"));
+        part[begin..end].replace("\\\"", "\"").replace("\\$", "$")
+    }
+
+    #[test]
+    fn bash_3_starts_from_a_one_line_start_file_and_reads_the_text_from_a_second_pipe() {
+        let first = bash_part(&id(0x44), 1234, false, false).unwrap();
+        let second = bash_part(&id(0x44), 1234, false, true).unwrap();
+        for (part, mark) in [(&first, ""), (&second, "__shld_sub=1 ")] {
+            let at = |needle: &str| {
+                part.find(needle)
+                    .unwrap_or_else(|| panic!("{needle}: {part}"))
+            };
+            // Only bash 3 takes this way; the way for bash 4 and newer is the old one.
+            assert!(
+                part.contains(r#"if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then exec 5< <(printf xy); "#)
+            );
+            // In this order: the trial, the line, the wait, and all of it before anything is asked of the terminal.
+            assert!(at("printf xy") < at("read -r -n 1 __shld_c <&5"));
+            assert!(at("read -r -n 1 __shld_c <&5") < at("[ -s /dev/fd/5 ] ||"));
+            assert!(at("[ -s /dev/fd/5 ] ||") < at("exec 5<&-;"));
+            assert!(at("exec 5<&-;") < at("__shld_l=\""));
+            assert!(at("__shld_l=\"") < at(r#"exec 3< <(printf "%s\n" "$__shld_l")"#));
+            assert!(at(r#"exec 3< <(printf "%s\n" "$__shld_l")"#) < at("until [ -s /dev/fd/3 ]"));
+            assert!(at("until [ -s /dev/fd/3 ]") < at("stty raw"));
+            assert!(at("sleep 0.01; done; fi; ") < at("stty raw"));
+            assert_eq!(part.matches("-s /dev/fd/").count(), 2);
+            // The limit: 200 looks, 10 ms apart.
+            assert!(part.contains(r#"[ $__shld_n -lt 200 ] ||"#), "{part}");
+            assert!(part.contains("__shld_n=$((__shld_n+1))"));
+            assert!(part.contains("sleep 0.01;"));
+            // The last shell: the line on 3, the text on 4, and no start file from a process substitution any more.
+            assert!(part.ends_with(&format!(
+                r#"{mark}exec bash --rcfile /dev/fd/3 -i 4< <(printf %s "$p")"#
+            )));
+            assert!(!part.contains("--rcfile <("), "{part}");
+            // No file: no here-string and no here-document (bash 3.2 writes both to a file in `/tmp`).
+            assert!(!part.contains("<<"), "{part}");
+        }
+        // Null control: the part of a shell that is bash 4 or newer has the old start and none of this.
+        assert!(first.contains("ENV=/dev/fd/3 exec bash --posix -i 3< <(printf %s \"$p\")"));
+        assert_eq!(first.matches("exec bash --rcfile").count(), 1);
+    }
+
+    #[test]
+    fn the_one_line_start_file_reads_to_the_end_closes_both_pipes_runs_the_text_and_keeps_nothing()
+    {
+        for second in [false, true] {
+            let part = bash_part(&id(0x44), 1234, false, second).unwrap();
+            let line = start_line(&part);
+            assert_eq!(
+                line,
+                r#"IFS= read -r -d "" __shld_e <&4; exec 3<&- 4<&-; eval "unset __shld_e; $__shld_e""#
+            );
+            // One write far below `PIPE_BUF` (512 on macOS), so that the size that bash 3 asks for is the whole line.
+            assert!(line.len() + 1 < 128, "{line}");
+            // The variable of the text goes first, inside the text that `eval` gets, so that `$?` is the one of the rc.
+            assert!(line.find("unset __shld_e") < line.find("$__shld_e\""));
+        }
+    }
+
+    #[test]
+    fn the_part_of_ir_has_no_way_for_bash_3_at_all_it_refuses_bash_3_first() {
+        for second in [false, true] {
+            let part = bash_part(&id(0x44), 1234, true, second).unwrap();
+            assert!(!part.contains("printf xy"), "{part}");
+            assert!(!part.contains("__shld_l"), "{part}");
+        }
+        // Null control: without `ir` both have it.
+        for second in [false, true] {
+            assert!(
+                bash_part(&id(0x44), 1234, false, second)
+                    .unwrap()
+                    .contains("printf xy")
+            );
+        }
+    }
+
+    #[test]
+    fn a_pipe_that_does_not_work_is_said_before_anything_is_asked_of_the_terminal() {
+        // First shell: the reason for the tool, then what the command was told to do after a refusal.
+        let login = r#"exec "${SHELL:-/bin/sh}" -l"#;
+        let part = bash_part_then(&id(0x44), 1234, false, false, login).unwrap();
+        let say = format!(
+            r#"printf "\001SHD:{}:NO:pipe\001"; {login}"#,
+            "44".repeat(16)
+        );
+        assert_eq!(part.matches(&format!("{{ {say}; }}")).count(), 2, "{part}");
+        assert!(part.find("NO:pipe") < part.find("RDY"));
+        assert!(part.find("NO:pipe") < part.find("stty"));
+        // The plain `bash_part` ends the shell.
+        let plain = bash_part(&id(0x44), 1234, false, false).unwrap();
+        assert!(plain.contains(r#"NO:pipe\001"; exit 1; }"#), "{plain}");
+        assert!(!plain.contains("SHELL"));
+        // A second shell says it in one line on the error output, and ends with status 1: no root shell that looks started.
+        let second = bash_part(&id(0x44), 1234, false, true).unwrap();
+        let line = r#"printf "shld: this bash 3 cannot read its start from a pipe here, no shell was started\n" >&2; exit 1"#;
+        assert_eq!(
+            second.matches(&format!("{{ {line}; }}")).count(),
+            2,
+            "{second}"
+        );
+        assert!(second.find("no shell was started") < second.find("RDY"));
+        assert!(!second.contains("NO:pipe"));
+    }
+
+    #[test]
+    fn the_command_gives_the_login_shell_after_a_refusal_of_the_pipe_only_without_a_promise() {
+        for (m, login) in [
+            (modes(false, false, None), true),
+            (modes(false, true, None), false),
+            (modes(true, false, None), false),
+        ] {
+            let command = text(&made(&m, Depth::None));
+            // Inside the double quotes of `sh`, so `"` and `$` carry a backslash.
+            let inside = r#"NO:pipe\\001\"; exec \"\${SHELL:-/bin/sh}\" -l; }"#;
+            assert_eq!(command.contains(inside), login, "{command}");
+            assert_eq!(
+                command.contains(r#"NO:pipe\\001\"; exit 1; }"#),
+                !login && !m.ir
+            );
         }
     }
 }
