@@ -109,7 +109,7 @@ __shld_main() {
     # U+202E), the word joiner and the isolates and shapes (U+2060 to U+206F), the byte order mark, the interlinear
     # annotations (U+FFF9 to U+FFFB) and the tag characters (U+E0000 to U+E007F). `__shld_bad` is the one list of exactly
     # these, the ones that reorder the line or have no width and that the README names; it is not the list of all format
-    # characters (some others stay, and the README says which). The list is patterns of the bytes of their UTF-8 form, so
+    # characters (some others stay, none of them reorders the line). The list is patterns of the bytes of their UTF-8 form, so
     # the second step sets `LC_ALL=C` (in the subshell: the locale of the user stays) and each one becomes a single `?`.
     # The brackets are quoted, or the assignment would be a pathname expansion. No program is run.
     __shld_bad=(

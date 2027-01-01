@@ -27,7 +27,8 @@ def _work(tmp_path_factory: pytest.TempPathFactory) -> None:
 
 RC = Path(__file__).resolve().parents[2] / "src" / "bootstrap" / "rc.bash"
 
-# The names that bash or the host defines and that the rc assigns on purpose.
+# The names that bash or the host defines and that the rc assigns on purpose. IFS only for the `read` of the motd,
+# before any start file of the host runs; an assignment after them is caught by the rows `readonly-IFS-...` below.
 EXCEPTIONS = {"PS1", "PROMPT_COMMAND", "HISTFILE", "HISTSIZE", "HISTFILESIZE", "IFS", "LC_ALL"}
 
 _ASSIGN = re.compile(r"(?<![\w$\-\[{/.~])([A-Za-z_]\w*)\+?=(?![=~])")
@@ -138,9 +139,6 @@ ROWS: dict[str, tuple[str, bool]] = {
     "alias-exit": ("alias exit='echo HOSTEXIT'\n", True),
     "function-test": ("test() { return 1; }\n[() { return 1; }\n", True),
 }
-
-# The lines of a host that a row prints on purpose are not errors of the rc.
-QUIET = {"HOSTPRINTF": None}
 
 
 def bytewise(name: str) -> str:
