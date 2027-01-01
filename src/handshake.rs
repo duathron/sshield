@@ -923,6 +923,11 @@ impl Handshake {
         self.timeline.commands()
     }
 
+    /// How many requests of `shsu` the session took (each is a `sudo` that the rc started).
+    pub fn shsu_requests(&self) -> usize {
+        self.requests.len()
+    }
+
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "read by the report of a later part")
@@ -3817,6 +3822,24 @@ mod tests {
         r.out(&r.m('C', "1;1;ls"), ms(3));
         r.out(&r.prompt(2, 2, 0, "/"), ms(4));
         assert_eq!(commands_of(&r.events())[0].level, 0);
+    }
+
+    #[test]
+    fn the_requests_of_shsu_are_counted_once_each_and_not_before_the_prompt_is_up() {
+        let mut r = rig_up();
+        assert_eq!(r.h.shsu_requests(), 0);
+        r.out(&shsu_session(&r, &b2(1), 1, true), ms(500));
+        assert_eq!(r.h.shsu_requests(), 1);
+        // A second real one counts; a copy of the first one (the same identifier) does not.
+        r.out(&shsu_session(&r, &b2(2), 2, true), ms(700));
+        assert_eq!(r.h.shsu_requests(), 2);
+        r.out(&shsu_session(&r, &b2(1), 3, true), ms(900));
+        assert_eq!(r.h.shsu_requests(), 2);
+        // Null control: a request before the prompt is up is not counted (no `sudo` of the user's is known then).
+        let mut r = rig(None);
+        let req = r.req(&b2(1));
+        r.out(&req, ms(1));
+        assert_eq!(r.h.shsu_requests(), 0);
     }
 
     #[test]

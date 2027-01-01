@@ -69,7 +69,7 @@ fn invalid(text: impl Into<String>) -> io::Error {
 }
 
 /// The session directory: a directory (no link) of `uid`, that no other user can write to.
-pub(super) fn open_dir(path: &Path, uid: u32) -> io::Result<File> {
+pub(crate) fn open_dir(path: &Path, uid: u32) -> io::Result<File> {
     let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -117,34 +117,68 @@ fn young(events: &File) -> io::Result<bool> {
         .is_ok_and(|age| age < YOUNG))
 }
 
-/// The state of a session. Reads only the start and the end of `events.jsonl`: a middle that was changed is `verify`'s
-/// business. `Err` for a directory that cannot be read as a session (not ours, a link, a pipe instead of a file, no
-/// readable seal line).
+/// What a glance at a session directory shows: its state, and the first line and the `end` line as far as they could be
+/// read. Reads only the start and the end of `events.jsonl`: a middle that was changed is `verify`'s business.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glance {
+    pub state: State,
+    /// The first line, when it is complete and a `start` event (a session that is just being made has none yet).
+    pub start: Option<serde_json::Map<String, Value>>,
+    /// The `end` line before the seal (a session that ended without one has none).
+    pub end: Option<serde_json::Map<String, Value>>,
+}
+
+/// The state of a session, see `Glance`.
+#[cfg(test)]
 pub fn state(dir: &Path) -> io::Result<State> {
     state_as(dir, sys::geteuid())
 }
 
+#[cfg(test)]
 pub(super) fn state_as(path: &Path, uid: u32) -> io::Result<State> {
+    glance_as(path, uid).map(|g| g.state)
+}
+
+/// A look at a session directory. `Err` for a directory that cannot be read as a session (not ours, a link, a pipe
+/// instead of a file, no readable seal line).
+pub fn glance(dir: &Path) -> io::Result<Glance> {
+    glance_as(dir, sys::geteuid())
+}
+
+pub(super) fn glance_as(path: &Path, uid: u32) -> io::Result<Glance> {
     let dir = open_dir(path, uid)?;
     let mut events = open_file(&dir, c"events.jsonl", uid)?;
+    let only = |state| Glance {
+        state,
+        start: None,
+        end: None,
+    };
     if held(&events)? {
-        return Ok(State::Running);
+        let start = first_line(&mut events)?;
+        return Ok(Glance {
+            start,
+            ..only(State::Running)
+        });
     }
     let len = events.metadata()?.len();
     if len == 0 {
-        return Ok(if young(&events)? {
+        return Ok(only(if young(&events)? {
             State::Running
         } else {
             State::Unsealed
-        });
+        }));
     }
+    let start = first_line(&mut events)?;
     let from = len.saturating_sub(TAIL);
     events.seek(SeekFrom::Start(from))?;
     let mut tail = Vec::new();
     events.take(TAIL).read_to_end(&mut tail)?;
     // A last line without its line end: the write was cut off.
     let Some(body) = tail.strip_suffix(b"\n") else {
-        return Ok(State::Unsealed);
+        return Ok(Glance {
+            start,
+            ..only(State::Unsealed)
+        });
     };
     let mut lines = body.rsplit(|b| *b == b'\n');
     let last = lines.next().unwrap_or(&[]);
@@ -154,7 +188,10 @@ pub(super) fn state_as(path: &Path, uid: u32) -> io::Result<State> {
     }
     let last = parse_object(last)?;
     if last.get("type").and_then(Value::as_str) != Some("seal") {
-        return Ok(State::Unsealed);
+        return Ok(Glance {
+            start,
+            ..only(State::Unsealed)
+        });
     }
     let number = |name: &str| {
         last.get(name)
@@ -162,20 +199,40 @@ pub(super) fn state_as(path: &Path, uid: u32) -> io::Result<State> {
             .ok_or_else(|| invalid("the seal line is malformed"))
     };
     let (dropped, errors) = (number("dropped_bytes")?, number("write_errors")?);
-    if dropped > 0 || errors > 0 {
-        return Ok(State::Incomplete);
-    }
-    let failed = before
+    let end = before
         .and_then(|line| parse_object(line).ok())
-        .is_some_and(|end| {
-            end.get("type").and_then(Value::as_str) == Some("end")
-                && end.get("reason").and_then(Value::as_str) == Some(LOGIN_FAILED)
-        });
-    Ok(if failed {
+        .filter(|end| end.get("type").and_then(Value::as_str) == Some("end"));
+    let failed = end
+        .as_ref()
+        .is_some_and(|end| end.get("reason").and_then(Value::as_str) == Some(LOGIN_FAILED));
+    let state = if dropped > 0 || errors > 0 {
+        State::Incomplete
+    } else if failed {
         State::LoginFailed
     } else {
         State::Sealed
-    })
+    };
+    Ok(Glance { state, start, end })
+}
+
+/// The first line of `events.jsonl` as an object, when it is there whole (ends in a line break, at most `MAX_LINE`
+/// bytes), parses, and is a `start` event.
+fn first_line(events: &mut File) -> io::Result<Option<serde_json::Map<String, Value>>> {
+    events.seek(SeekFrom::Start(0))?;
+    let mut line = Vec::new();
+    BufReader::new((&mut *events).take(MAX_LINE as u64 + 1)).read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') || line.len() > MAX_LINE {
+        return Ok(None);
+    }
+    line.pop();
+    Ok(parse_object(&line)
+        .ok()
+        .filter(|start| start.get("type").and_then(Value::as_str) == Some("start")))
+}
+
+/// What is missing of an incomplete record, in words: `verify` and the receipt say it the same way.
+pub fn missing(dropped: u64, errors: u64) -> String {
+    format!("{dropped} bytes of output and {errors} lines or blocks not written")
 }
 
 fn parse_object(line: &[u8]) -> io::Result<serde_json::Map<String, Value>> {
@@ -185,6 +242,7 @@ fn parse_object(line: &[u8]) -> io::Result<serde_json::Map<String, Value>> {
     }
 }
 
+#[cfg(test)]
 pub fn verify(dir: &Path) -> io::Result<Verdict> {
     Ok(report(dir)?.verdict)
 }

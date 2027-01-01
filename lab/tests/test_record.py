@@ -121,6 +121,9 @@ def test_a_session_is_recorded_and_sealed_and_its_files_are_private(tmp_path):
     assert kinds(events)[0] == "start" and kinds(events)[-2:] == ["end", "seal"], kinds(events)
     start, end = events[0], events[-2]
     assert (start["kind"], start["case"], start["host"]) == ("session", "default", "lab")
+    # how it was started: the mode, the version of the real `ssh`, the whole command line as the user gave it
+    assert start["mode"] == "comfort" and str(start["ssh_version"]).startswith("OpenSSH"), start
+    assert start["argv"][-2:] == [str(lb.config), "lab"] and start["argv"][0] == "-F", start["argv"]
     assert end["status"] == 3 and end["reason"] is None, end
     seal_of(directory)
     raw = (directory / "stream.raw").read_bytes()
@@ -267,6 +270,9 @@ def test_a_signal_seals_the_record_before_the_tool_ends_by_it(tmp_path, sig):
         assert lock_held(directory), "null control: while the tool runs the record is held"
         s.send(sig)
         assert s.end(15) == ("signaled", int(sig)), s.received
+        # no receipt after these two: the record is sealed, and nobody is waiting for a summary (the null control is
+        # in test_receipt.py: the same session that ends by `exit` has one)
+        assert b"sshield files" not in s.received and b"seal     " not in s.received, s.received[-600:]
     events = read_events(directory)
     assert kinds(events)[-2:] == ["end", "seal"], kinds(events)
     seal_of(directory)

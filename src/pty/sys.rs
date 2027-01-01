@@ -564,6 +564,20 @@ pub fn geteuid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The offset of the local time zone from UTC at `secs` seconds since 1970, in seconds, east positive; 0 when the system
+/// cannot tell. Called while this process has one thread (`localtime_r` reads the environment for `TZ`).
+pub fn local_offset(secs: i64) -> i32 {
+    // SAFETY: an all-zero `tm` is a valid value (plain integers, and a pointer that `localtime_r` overwrites or leaves).
+    let mut tm: libc::tm = unsafe { zeroed() };
+    let at: libc::time_t = secs;
+    // SAFETY: both pointers are to live values of the right type; `localtime_r` writes only into `tm`.
+    let done = unsafe { libc::localtime_r(&at, &mut tm) };
+    if done.is_null() {
+        return 0;
+    }
+    i32::try_from(tm.tm_gmtoff).unwrap_or(0)
+}
+
 /// Open the entry `name` of the open directory `dir` for reading. A symbolic link is refused, and a pipe does not hold
 /// the call up.
 pub fn open_at(dir: Fd, name: &CStr) -> io::Result<OwnedFd> {

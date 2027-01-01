@@ -415,55 +415,63 @@ fn start_command(modes: &Modes, ready: &Id, session: &Id, length: usize) -> io::
 /// The programs that the start command, the bash part of `shsu` and the rc start on the host, and when. One table, so
 /// that the receipt can say under `visible` what a host with a process log sees; a test compares it with the text of the
 /// command, the bash parts and the rc. Builtins of `sh` and bash (`printf`, `read`, `exec`, `command`) are not programs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the receipt prints the table (T3a, task 5)")
-)]
 pub struct HostProgram {
     pub name: &'static str,
-    pub when: &'static str,
+    /// What has to have happened for the program to have been started.
+    pub needs: Needs,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the receipt prints the table (T3a, task 5)")
-)]
+/// What has to have happened in a session for a program of the table to have been started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needs {
+    /// A session of the tool that was opened: the start command ran.
+    Always,
+    /// A host with bash 3: the tool cannot tell whether it is one.
+    Bash3,
+    /// `--ir`.
+    Ir,
+    /// A `shsu` in the session.
+    Shsu,
+    /// `--tmux`.
+    Tmux,
+}
+
 pub const HOST_PROGRAMS: &[HostProgram] = &[
     HostProgram {
         name: "sh",
-        when: "always: the command is one `sh -c`",
+        needs: Needs::Always,
     },
     HostProgram {
         name: "bash",
-        when: "always: a trial start, then the shell itself",
+        needs: Needs::Always,
     },
     HostProgram {
         name: "base64",
-        when: "always: decodes the payload",
+        needs: Needs::Always,
     },
     HostProgram {
         name: "stty",
-        when: "always: raw mode while the payload is read",
+        needs: Needs::Always,
     },
     HostProgram {
         name: "head",
-        when: "first login: reads the payload",
+        needs: Needs::Always,
     },
     HostProgram {
         name: "sleep",
-        when: "bash 3 only: waits for the start file",
+        needs: Needs::Bash3,
     },
     HostProgram {
         name: "env",
-        when: "--ir only: clean environment",
+        needs: Needs::Ir,
     },
     HostProgram {
         name: "sudo",
-        when: "shsu only",
+        needs: Needs::Shsu,
     },
     HostProgram {
         name: "tmux",
-        when: "--tmux only",
+        needs: Needs::Tmux,
     },
 ];
 
@@ -1176,7 +1184,6 @@ mod tests {
             "exec sh -c 'R=bash; bash --norc -c :; sh -c x; exec env -i A=1 bash --norc -c y'",
         ));
         let table: BTreeSet<&str> = HOST_PROGRAMS.iter().map(|p| p.name).collect();
-        assert!(HOST_PROGRAMS.iter().all(|p| !p.when.is_empty()));
         let programs: BTreeSet<&str> = found
             .iter()
             .map(String::as_str)
@@ -1210,5 +1217,40 @@ mod tests {
         // Null control: a program that the rc would start and the table does not know is found by the same reading.
         let bad = command_words("a=1; curl http://x | sh");
         assert!(bad.contains("curl") && !table.contains("curl"));
+    }
+
+    #[test]
+    fn the_condition_of_each_program_is_the_one_the_text_of_the_tool_has_for_it() {
+        let needs = |name: &str| {
+            HOST_PROGRAMS
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.needs)
+        };
+        for name in ["sh", "bash", "base64", "stty", "head"] {
+            assert_eq!(needs(name), Some(Needs::Always), "{name}");
+        }
+        assert_eq!(needs("sleep"), Some(Needs::Bash3));
+        assert_eq!(needs("env"), Some(Needs::Ir));
+        assert_eq!(needs("sudo"), Some(Needs::Shsu));
+        assert_eq!(needs("tmux"), Some(Needs::Tmux));
+        assert_eq!(HOST_PROGRAMS.len(), 9);
+        // `env` is only in the text of the `--ir` start, `sudo` and `tmux` only behind their own words in the rc.
+        let plain = text(&made(&modes(false, false, None), Depth::None));
+        let ir = text(&made(&modes(true, false, None), Depth::None));
+        assert!(
+            !plain.contains("env -i") && ir.contains("env -i"),
+            "{plain}\n{ir}"
+        );
+        // Null control: the five conditions all occur.
+        for n in [
+            Needs::Always,
+            Needs::Bash3,
+            Needs::Ir,
+            Needs::Shsu,
+            Needs::Tmux,
+        ] {
+            assert!(HOST_PROGRAMS.iter().any(|p| p.needs == n), "{n:?}");
+        }
     }
 }

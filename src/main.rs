@@ -1,8 +1,10 @@
 mod args;
 mod bootstrap;
+mod clock;
 mod handshake;
 mod login;
 mod pty;
+mod receipt;
 mod record;
 mod recording;
 mod runtime_dir;
@@ -24,7 +26,7 @@ use args::{Plan, Request};
 use handshake::{Handshake, Hook, Next, Passthrough};
 use login::LoginError;
 use pty::Ending;
-use recording::{Closed, Record, Tap};
+use recording::{Closed, Ran, Record, Tap};
 use runtime_dir::RuntimeDir;
 
 /// The exit status of a failure of the tool itself, the one `ssh` uses for its own errors.
@@ -58,8 +60,9 @@ fn main() -> ExitCode {
 }
 
 /// Become `ssh`, with the arguments the user gave (the own `--plain` taken out). Does not return when that works.
-/// `not_recorded` is why a session of our own was not made, when one would have been: the user is told. Both ways to here (a session of our own that was not made, `--plain`) need all three of stdin, stdout and
-/// stderr to be terminals, so nothing is ever said into a pipe.
+/// `not_recorded` is why a session of our own was not made, when one would have been: the user is told. Both ways to
+/// here (a session of our own that was not made, `--plain`) need all three of stdin, stdout and stderr to be terminals,
+/// so nothing is ever said into a pipe.
 fn pass_through(args: &[OsString], not_recorded: Option<&str>) -> ExitCode {
     if let Some(why) = not_recorded {
         say(&format!("shld: not recorded ({why})"));
@@ -100,7 +103,7 @@ fn session(args: &[OsString], request: &Request) -> ExitCode {
             Some(message) => refused(&message),
             None => pass_through(args, Some(why)),
         },
-        Ok(escape) => run_session(&ssh, request, escape, output.as_deref()),
+        Ok(escape) => run_session(args, &ssh, request, escape, output.as_deref()),
     }
 }
 
@@ -111,13 +114,14 @@ fn refused(message: &str) -> ExitCode {
 
 /// Log in on the user's terminal, then run the session over that connection, and leave nothing behind.
 fn run_session(
+    args: &[OsString],
     ssh: &Path,
     request: &Request,
     escape: Option<u8>,
     config: Option<&[u8]>,
 ) -> ExitCode {
     // The record is sealed inside `shared_session`: a signal that ended the session ends the tool only after that.
-    match shared_session(ssh, request, escape, config) {
+    match shared_session(args, ssh, request, escape, config) {
         Ok(Finished::Ending(ending)) => pty::end_like(ending),
         Ok(Finished::Refused(message)) => refused(&message),
         Err(message) => fail(&message),
@@ -133,16 +137,20 @@ fn record_of(request: &Request) -> Result<Option<Record>, String> {
     }
 }
 
+/// The host as the user typed it, without a user part.
+fn host_of(request: &Request) -> String {
+    let host = request.host.to_string_lossy();
+    host.rsplit('@').next().unwrap_or("").to_string()
+}
+
 /// The line before the session: what is shown, and whether it is kept.
 fn status_line(request: &Request) -> String {
-    let host = request.host.to_string_lossy();
-    let host = host.rsplit('@').next().unwrap_or("");
     let state = if request.record {
         "recording"
     } else {
         "not recorded (--no-record)"
     };
-    format!("shld  {host}  case {}  {state}", request.case)
+    format!("shld  {}  case {}  {state}", host_of(request), request.case)
 }
 
 /// How the session part of the run ended.
@@ -163,7 +171,17 @@ enum Reached {
     Connected,
 }
 
+/// What the run knows of itself for the end: how far it came, when the session began, and what it did.
+struct Progress {
+    reached: Reached,
+    /// When the first session began (after the login).
+    started: Option<Instant>,
+    /// Set when the output of the session was over.
+    ran: Option<Ran>,
+}
+
 fn shared_session(
+    args: &[OsString],
     ssh: &Path,
     request: &Request,
     escape: Option<u8>,
@@ -181,25 +199,61 @@ fn shared_session(
         Ok(record) => record,
         Err(message) => return Ok(Finished::Refused(message)),
     };
-    let mut reached = Reached::Nothing;
-    let result = run_recorded(ssh, request, escape, config, &mut record, &mut reached);
+    let mut progress = Progress {
+        reached: Reached::Nothing,
+        started: None,
+        ran: None,
+    };
+    let result = run_recorded(
+        args,
+        ssh,
+        request,
+        escape,
+        config,
+        &mut record,
+        &mut progress,
+    );
+    let ended = Instant::now();
     let closed = record.map(|record| {
         let status = match &result {
             Ok(Finished::Ending(Ending::Exit(code))) => Some(*code),
             _ => None,
         };
-        let reason = if reached == Reached::LoginFailed {
+        let reason = if progress.reached == Reached::LoginFailed {
             Some(record::event::LOGIN_FAILED)
         } else {
             refusal_reason(&result)
         };
         record.seal(status, reason)
     });
-    // Task 5 makes the receipt from `closed`; until then the user hears only that the record is not whole.
-    if let Some(problem) = closed.as_ref().and_then(Closed::problem) {
+    // The terminal is back to normal here. The receipt is the one place that says what the record is; where there is
+    // none (no session, or a signal that ends the tool), a record that is not whole is said in one line.
+    let shown = match (&progress.ran, progress.started) {
+        (Some(ran), Some(started)) if receipt_due(&result, pty::killed()) => {
+            receipt::show(&receipt::Facts {
+                host: &host_of(request),
+                duration: ended.saturating_duration_since(started),
+                commands: ran.commands,
+                coverage: &ran.coverage,
+                modes: &request.modes,
+                shsu: ran.shsu,
+                record: closed.as_ref(),
+            });
+            true
+        }
+        _ => false,
+    };
+    if !shown && let Some(problem) = closed.as_ref().and_then(Closed::problem) {
         say(&format!("shld: {problem}"));
     }
     result
+}
+
+/// Whether a session that ran ends with a receipt: not after an error of the tool or a refusal, and not when SIGTERM or
+/// SIGHUP ended the tool (the record is sealed, nobody is waiting for a receipt).
+fn receipt_due(result: &Result<Finished, String>, killed: Option<i32>) -> bool {
+    matches!(result, Ok(Finished::Ending(_)))
+        && !matches!(killed, Some(pty::sys::SIGTERM | pty::sys::SIGHUP))
 }
 
 /// Why no session ran, for the end of the record; `None` when one did or the login failed (that has its own reason).
@@ -213,12 +267,13 @@ fn refusal_reason(result: &Result<Finished, String>) -> Option<&'static str> {
 
 /// Everything from the directory of the runtime to the end of the session.
 fn run_recorded(
+    args: &[OsString],
     ssh: &Path,
     request: &Request,
     escape: Option<u8>,
     config: Option<&[u8]>,
     record: &mut Option<Record>,
-    reached: &mut Reached,
+    progress: &mut Progress,
 ) -> Result<Finished, String> {
     let own = |e: std::io::Error| format!("shld: {e}");
     let depth = theme::depth(
@@ -229,7 +284,8 @@ fn run_recorded(
     // The first line of the record, before anything that can fail: a record without it reads as changed, not as failed.
     if let Some(record) = record.as_mut() {
         let payload = built.as_ref().ok().map(|b| b.payload.as_slice());
-        record.start(request, &recording::config_user(config), payload);
+        let user = recording::config_user(config);
+        record.start(request, args, &user, payload, ssh::version(ssh));
     }
     let bootstrap = built.map_err(own)?;
     let dir = RuntimeDir::create()
@@ -237,12 +293,12 @@ fn run_recorded(
     if let Some(sig) = pty::killed() {
         return Ok(Finished::Ending(Ending::Signal(sig)));
     }
-    *reached = Reached::LoginFailed;
+    progress.reached = Reached::LoginFailed;
     let result = match login::open(ssh, request, &dir) {
         // Asked to end during the login: `run` starts nothing then, and returns that signal.
         Ok(Ending::Exit(0)) => {
-            *reached = Reached::Connected;
-            session_over(ssh, request, &dir, escape, &bootstrap, record).map_err(own)
+            progress.reached = Reached::Connected;
+            session_over(ssh, request, &dir, escape, &bootstrap, record, progress).map_err(own)
         }
         Ok(ending) => Ok(Finished::Ending(ending)),
         Err(LoginError::Run(e)) => Err(format!("shld: cannot run ssh: {e}")),
@@ -277,10 +333,12 @@ fn session_over(
     escape: Option<u8>,
     bootstrap: &bootstrap::Bootstrap,
     record: &mut Option<Record>,
+    progress: &mut Progress,
 ) -> std::io::Result<Finished> {
     let mut handshake = Handshake::new(bootstrap, request.modes.promise(), Instant::now())
         .with_tmux(request.modes.tmux.is_some())
         .with_events(record.is_some());
+    progress.started = Some(Instant::now());
     say(&status_line(request));
     let first = hooked(
         ssh,
@@ -292,9 +350,7 @@ fn session_over(
         record,
     );
     // The output of the first session is over, whatever its result: what the timeline holds open ends here.
-    if let Some(record) = record.as_mut() {
-        record.finish(&mut handshake);
-    }
+    progress.ran = Some(recording::finish(&mut handshake, record.as_mut()));
     let first = first?;
     // Asked to end: the signal decides, whatever the handshake wanted.
     if pty::killed().is_some() {

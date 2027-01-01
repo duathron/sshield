@@ -17,15 +17,22 @@ impl From<SystemTime> for Stamp {
     }
 }
 
+/// The last second that is written (9999-12-31T23:59:59).
+const LAST_SECOND: u64 = 253_402_300_799;
+
 impl Stamp {
-    /// The text. A time before 1970 is written as 1970; a time after the year 9999 is cut to it: a clock that wrong
-    /// must not stop a record.
-    pub fn text(self) -> String {
-        let since = self
-            .0
+    /// Seconds since 1970 as they are written: a time before 1970 counts as 1970, a time after the year 9999 is cut to it:
+    /// a clock that wrong must not stop a record.
+    fn since(self) -> Duration {
+        self.0
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
-            .min(Duration::from_secs(253_402_300_799));
+            .min(Duration::from_secs(LAST_SECOND))
+    }
+
+    /// The text: UTC, milliseconds.
+    pub fn text(self) -> String {
+        let since = self.since();
         let secs = since.as_secs();
         let (y, m, d) = civil(secs / 86_400);
         let rest = secs % 86_400;
@@ -37,6 +44,89 @@ impl Stamp {
             since.subsec_millis()
         )
     }
+
+    /// The time in the zone that is `offset` seconds east of UTC, whole seconds, with the offset:
+    /// `2027-01-01T11:15:00+01:00`. A time that the offset would move before 1970 is shown as 1970.
+    pub fn local(self, offset: i32) -> String {
+        let secs = (i64::try_from(self.since().as_secs()).unwrap_or(0) + i64::from(offset)).max(0);
+        let secs = u64::try_from(secs).unwrap_or(0);
+        let (y, m, d) = civil(secs / 86_400);
+        let rest = secs % 86_400;
+        let (sign, minutes) = if offset < 0 {
+            ('-', offset.unsigned_abs() / 60)
+        } else {
+            ('+', offset.unsigned_abs() / 60)
+        };
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+            rest / 3600,
+            rest % 3600 / 60,
+            rest % 60,
+            minutes / 60,
+            minutes % 60
+        )
+    }
+
+    /// Reads what `text` writes, and nothing else: exactly `YYYY-MM-DDTHH:MM:SS.mmmZ`, a real date, 1970 or later.
+    pub fn parse(text: &str) -> Option<Stamp> {
+        let b = text.as_bytes();
+        let shape = b.len() == 24
+            && [
+                (4, b'-'),
+                (7, b'-'),
+                (10, b'T'),
+                (13, b':'),
+                (16, b':'),
+                (19, b'.'),
+                (23, b'Z'),
+            ]
+            .iter()
+            .all(|(at, c)| b.get(*at) == Some(c));
+        if !shape {
+            return None;
+        }
+        let number = |from: usize, to: usize| -> Option<u64> {
+            let digits = b.get(from..to)?;
+            digits
+                .iter()
+                .all(u8::is_ascii_digit)
+                .then(|| digits.iter().fold(0, |n, d| n * 10 + u64::from(d - b'0')))
+        };
+        let (y, m, d) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+        let (h, min, s, ms) = (
+            number(11, 13)?,
+            number(14, 16)?,
+            number(17, 19)?,
+            number(20, 23)?,
+        );
+        if !(1970..=9999).contains(&y) || h > 23 || min > 59 || s > 59 {
+            return None;
+        }
+        let days = days_from_civil(y, m, d)?;
+        let secs = days * 86_400 + h * 3600 + min * 60 + s;
+        Some(Stamp(
+            UNIX_EPOCH + Duration::new(secs, u32::try_from(ms).ok()? * 1_000_000),
+        ))
+    }
+
+    pub fn time(self) -> SystemTime {
+        self.0
+    }
+}
+
+/// The day count since 1970-01-01 of a date, or `None` when the date does not exist (30 February).
+fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
+    if !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let year_of_era = y % 400;
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
+    (civil(days) == (year, month, day)).then_some(days)
 }
 
 /// Year, month and day of a day count since 1970-01-01 (proleptic Gregorian calendar).
@@ -391,6 +481,65 @@ mod tests {
             Stamp(UNIX_EPOCH - Duration::from_secs(5)).text(),
             "1970-01-01T00:00:00.000Z"
         );
+    }
+
+    #[test]
+    fn a_stamp_is_read_back_from_what_is_written_and_from_nothing_else() {
+        for (secs, millis) in [
+            (0, 0),
+            (951_868_799, 999),
+            (951_868_800, 0),
+            (1_798_804_800, 123),
+            (4_102_444_799, 5),
+            // the last second that is written: the clock is cut there, with no milliseconds left
+            (253_402_300_799, 0),
+        ] {
+            let stamp = at(secs, millis);
+            assert_eq!(Stamp::parse(&stamp.text()), Some(stamp), "{}", stamp.text());
+        }
+        assert_eq!(
+            Stamp::parse("2027-01-01T12:00:00.123Z").map(Stamp::time),
+            Some(UNIX_EPOCH + Duration::new(1_798_804_800, 123_000_000))
+        );
+        for bad in [
+            "",
+            "2027-01-01T12:00:00.123",
+            "2027-01-01T12:00:00.123+00:00",
+            "2027-01-01t12:00:00.123Z",
+            "2027-01-01 12:00:00.123Z",
+            "2027-01-01T12:00:00Z",
+            "2027-02-30T12:00:00.000Z",
+            "2027-02-29T12:00:00.000Z",
+            "2027-13-01T12:00:00.000Z",
+            "2027-00-01T12:00:00.000Z",
+            "2027-01-00T12:00:00.000Z",
+            "2027-01-01T24:00:00.000Z",
+            "2027-01-01T12:60:00.000Z",
+            "2027-01-01T12:00:60.000Z",
+            "1969-12-31T23:59:59.000Z",
+            "+027-01-01T12:00:00.000Z",
+            "2027-01-01T12:00:0a.000Z",
+            "2027-01-01T12:00:00.000Z\n",
+            "２０２７-01-01T12:00:00.000Z",
+        ] {
+            assert_eq!(Stamp::parse(bad), None, "{bad:?}");
+        }
+        // Null control: a leap day that exists.
+        assert!(Stamp::parse("2028-02-29T12:00:00.000Z").is_some());
+    }
+
+    #[test]
+    fn a_local_time_shows_the_offset_and_moves_the_clock_by_it() {
+        let noon = at(1_798_804_800, 999);
+        assert_eq!(noon.local(0), "2027-01-01T12:00:00+00:00");
+        assert_eq!(noon.local(3600), "2027-01-01T13:00:00+01:00");
+        assert_eq!(noon.local(-19_800), "2027-01-01T06:30:00-05:30");
+        assert_eq!(noon.local(45 * 60), "2027-01-01T12:45:00+00:45");
+        // across midnight, both ways, and across a year
+        assert_eq!(noon.local(13 * 3600), "2027-01-02T01:00:00+13:00");
+        assert_eq!(noon.local(-13 * 3600), "2026-12-31T23:00:00-13:00");
+        // before 1970 is 1970
+        assert_eq!(at(10, 0).local(-3600), "1970-01-01T00:00:00-01:00");
     }
 
     #[test]

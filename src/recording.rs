@@ -5,7 +5,8 @@
 //! timeline made of the marks; and of the keyboard only that an Enter came, and when (the timeline counts it, this
 //! module never sees a key).
 
-use std::time::{Duration, Instant, SystemTime};
+use std::ffi::OsString;
+use std::time::{Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
@@ -13,6 +14,7 @@ use crate::args::Request;
 use crate::handshake::{Handshake, Hook, Passthrough, Turn};
 use crate::pty::sys;
 use crate::record::event::{Coverage, End, Event, Start, Warn};
+use crate::record::verify::missing;
 use crate::record::{Recorder, Sealed, hex, open_store};
 use crate::text;
 
@@ -90,26 +92,47 @@ impl<H: Marked> Hook for Tap<'_, H> {
     }
 }
 
-/// What is known when the session is over. Task 5 prints the receipt from it.
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "read by the receipt, wired in the next task of this part"
-)]
-pub struct Closed {
-    pub sealed: Sealed,
+/// What the session did, known when its output is over: the receipt says it, and the `end` event holds it.
+#[derive(Debug, Clone)]
+pub struct Ran {
     pub coverage: Coverage,
     pub commands: u64,
-    pub duration: Duration,
+    /// How many times `shsu` ran.
+    pub shsu: usize,
+}
+
+/// The output of the session is over: what the timeline holds open ends, and the timeline says how far it can be
+/// trusted. Call once, after the last session. The events go into the record, if there is one; without one the timeline
+/// still counts, and the receipt says what it counted.
+pub fn finish(handshake: &mut Handshake, record: Option<&mut Record>) -> Ran {
+    let now = Instant::now();
+    let offset = record.as_deref().map_or(0, |r| r.recorder.offset());
+    let (events, coverage) = handshake.finish(offset, now);
+    let ran = Ran {
+        coverage,
+        commands: handshake.commands(),
+        shsu: handshake.shsu_requests(),
+    };
+    if let Some(record) = record {
+        for (at, event) in events {
+            record.recorder.event(event, at);
+        }
+        record.ran = Some(ran.clone());
+    }
+    ran
+}
+
+/// What is known of the record when it is sealed.
+#[derive(Debug)]
+pub struct Closed {
+    pub sealed: Sealed,
     pub dir: std::path::PathBuf,
 }
 
 /// The record of one session, from the directory to the seal.
 pub struct Record {
     pub recorder: Recorder,
-    started: Instant,
-    coverage: Option<Coverage>,
-    commands: u64,
+    ran: Option<Ran>,
 }
 
 impl Record {
@@ -126,16 +149,21 @@ impl Record {
             .map_err(|e| refuse(&e.to_string()))?;
         Ok(Record {
             recorder,
-            started: Instant::now(),
-            coverage: None,
-            commands: 0,
+            ran: None,
         })
     }
 
-    /// The first event.
-    pub fn start(&mut self, request: &Request, user: &str, payload: Option<&[u8]>) {
-        let (cols, rows) = sys::get_winsize(sys::STDIN).map_or((0, 0), |w| w.size());
-        let event = start_event(request, user, payload, cols, rows);
+    /// The first event. `args` is the command line as the user gave it.
+    pub fn start(
+        &mut self,
+        request: &Request,
+        args: &[OsString],
+        user: &str,
+        payload: Option<&[u8]>,
+        ssh_version: Option<String>,
+    ) {
+        let size = sys::get_winsize(sys::STDIN).map_or((0, 0), |w| w.size());
+        let event = start_event(request, args, user, payload, size, ssh_version);
         self.recorder.event(event, SystemTime::now());
     }
 
@@ -149,53 +177,43 @@ impl Record {
         self.recorder.event(warn, SystemTime::now());
     }
 
-    /// The output is over: what the timeline holds open ends. Call once, after the last session.
-    pub fn finish(&mut self, handshake: &mut Handshake) {
-        let now = Instant::now();
-        let (events, coverage) = handshake.finish(self.recorder.offset(), now);
-        for (at, event) in events {
-            self.recorder.event(event, at);
-        }
-        self.commands = handshake.commands();
-        self.coverage = Some(coverage);
-    }
-
     /// The end and the seal. `status` is the exit status of `ssh`, `None` when a signal ended it; `reason` says why there
     /// was no session (`LOGIN_FAILED` for a failed login), `None` for a session that ran.
     pub fn seal(self, status: Option<i32>, reason: Option<&str>) -> Closed {
-        let coverage = self.coverage.unwrap_or_else(|| Coverage::None {
-            reason: reason.map_or("no session ran".into(), |r| format!("no session: {r}")),
-        });
+        let (coverage, commands) = match self.ran {
+            Some(ran) => (ran.coverage, ran.commands),
+            None => (
+                Coverage::None {
+                    reason: reason.map_or("no session ran".into(), |r| format!("no session: {r}")),
+                },
+                0,
+            ),
+        };
         let end = End {
             status,
             reason: reason.map(str::to_string),
-            commands: self.commands,
+            commands,
             processes: "not checked".into(),
             checks: Vec::new(),
-            timeline: coverage.clone(),
+            timeline: coverage,
         };
         let dir = self.recorder.dir().to_path_buf();
         let sealed = self.recorder.seal(end);
-        Closed {
-            sealed,
-            coverage,
-            commands: self.commands,
-            duration: self.started.elapsed(),
-            dir,
-        }
+        Closed { sealed, dir }
     }
 }
 
 impl Closed {
-    /// One line for the user when the record is not whole: the seal is missing, or something could not be written.
+    /// One line for the user when the record is not whole and there is no receipt to say so: the seal is missing, or
+    /// something could not be written.
     pub fn problem(&self) -> Option<String> {
         if self.sealed.seal.is_none() {
             return Some("the record could not be sealed".into());
         }
         (self.sealed.dropped > 0 || self.sealed.errors > 0).then(|| {
             format!(
-                "the record is incomplete ({} bytes of output and {} lines or blocks could not be written)",
-                self.sealed.dropped, self.sealed.errors
+                "the record is incomplete: {}",
+                missing(self.sealed.dropped, self.sealed.errors)
             )
         })
     }
@@ -210,19 +228,20 @@ fn refuse(why: &str) -> String {
     format!("shld: cannot create the record: {why}{hint}")
 }
 
-/// The `start` event. `user` is what `ssh -G` says; the host is what the user typed, without a user part. The arguments
-/// go through the redaction first: an option may carry a secret.
+/// The `start` event. `user` is what `ssh -G` says; the host is what the user typed, without a user part. `args` is the
+/// whole command line as the user gave it (own options and host included); each word goes through the redaction first:
+/// an option may carry a secret. `size` is columns and rows; `ssh_version` is the line of `ssh -V`, if there was one.
 pub fn start_event(
     request: &Request,
+    args: &[OsString],
     user: &str,
     payload: Option<&[u8]>,
-    cols: u16,
-    rows: u16,
+    size: (u16, u16),
+    ssh_version: Option<String>,
 ) -> Event {
     let host = request.host.to_string_lossy();
     let host = host.rsplit('@').next().unwrap_or("");
-    let argv = request
-        .ssh_args
+    let argv = args
         .iter()
         .map(|a| text::redact(&a.to_string_lossy()).0)
         .collect();
@@ -232,13 +251,13 @@ pub fn start_event(
         host: host.into(),
         user: user.into(),
         hostkey: None,
-        ssh_version: None,
+        ssh_version,
         tool_version: env!("CARGO_PKG_VERSION").into(),
-        mode: "comfort".into(),
+        mode: if request.modes.ir { "ir" } else { "comfort" }.into(),
         argv,
         payload_sha256: payload.map(|p| hex(&Sha256::digest(p))),
-        cols,
-        rows,
+        cols: size.0,
+        rows: size.1,
     })
 }
 
@@ -259,6 +278,7 @@ mod tests {
     use serde_json::Value;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     const SECRET: &[u8] = b"hunter2-\"\\-\x01\x7f-xyzzy";
 
@@ -275,7 +295,7 @@ mod tests {
         let t0 = Instant::now();
         let mut recorder =
             Recorder::create(&base, &CaseName::default_case(), "web01", SystemTime::now()).unwrap();
-        let start = start_event(&request(&[], "web01"), "lab", None, 80, 24);
+        let start = start_event(&request(&[], "web01"), &[], "lab", None, (80, 24), None);
         recorder.event(start, SystemTime::now());
         let bootstrap = Bootstrap {
             command: OsString::new(),
@@ -596,13 +616,111 @@ mod tests {
         }
     }
 
+    fn words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    fn start_of(event: Event) -> Start {
+        let Event::Start(start) = event else {
+            panic!("not a start event");
+        };
+        start
+    }
+
+    #[test]
+    fn the_mode_of_the_start_event_is_ir_with_ir_and_comfort_without() {
+        let mut req = request(&[], "web01");
+        let got = |req: &Request| start_of(start_event(req, &[], "", None, (0, 0), None)).mode;
+        assert_eq!(got(&req), "comfort");
+        req.modes.ir = true;
+        assert_eq!(got(&req), "ir");
+        // Null control: the other own options do not make it `ir`.
+        req.modes.ir = false;
+        req.modes.no_history = true;
+        assert_eq!(got(&req), "comfort");
+    }
+
+    #[test]
+    fn the_argv_is_the_whole_command_line_and_redacted_word_by_word() {
+        let req = request(&["-o", "SetEnv=DB_PASSWORD=hunter2"], "analyst@web01");
+        let line = words(&[
+            "--ir",
+            "--no-history",
+            "--tmux",
+            "work",
+            "--case",
+            "acme-0142",
+            "-p",
+            "2222",
+            "-o",
+            "SetEnv=DB_PASSWORD=hunter2",
+            "analyst@web01",
+        ]);
+        let start = start_of(start_event(&req, &line, "analyst", None, (0, 0), None));
+        assert_eq!(start.argv.len(), line.len(), "{:?}", start.argv);
+        // Own options, their values, the user's options and the host stand there as given, in the order given.
+        for (got, given) in start.argv.iter().zip(&line) {
+            if !given.to_string_lossy().contains("hunter2") {
+                assert_eq!(got.as_str(), given.to_string_lossy(), "{:?}", start.argv);
+            }
+        }
+        assert_eq!(start.argv.last().map(String::as_str), Some("analyst@web01"));
+        // The secret is not there; the place of the word is, with the name of the rule.
+        assert!(
+            start.argv.iter().all(|a| !a.contains("hunter2")),
+            "{:?}",
+            start.argv
+        );
+        assert!(start.argv[9].contains("[redacted:"), "{:?}", start.argv[9]);
+        // Null control: without the own options and the host the list would be the short one of `ssh_args`.
+        let only_ssh = start_of(start_event(
+            &req,
+            &words(&["web01"]),
+            "",
+            None,
+            (0, 0),
+            None,
+        ));
+        assert_eq!(only_ssh.argv, ["web01"]);
+    }
+
+    #[test]
+    fn the_version_of_ssh_is_in_the_start_event_or_null() {
+        let req = request(&[], "web01");
+        let with = |v: Option<&str>| {
+            start_of(start_event(
+                &req,
+                &[],
+                "",
+                None,
+                (0, 0),
+                v.map(str::to_string),
+            ))
+            .ssh_version
+        };
+        assert_eq!(
+            with(Some("OpenSSH_9.9p1")).as_deref(),
+            Some("OpenSSH_9.9p1")
+        );
+        assert_eq!(with(None), None);
+    }
+
     #[test]
     fn the_start_event_names_case_host_and_user_and_redacts_the_arguments() {
         let req = request(
             &["-p", "2222", "-o", "SetEnv=DB_PASSWORD=hunter2"],
             "analyst@web01",
         );
-        let Event::Start(start) = start_event(&req, "analyst", Some(b"payload"), 100, 30) else {
+        let line = words(&[
+            "-p",
+            "2222",
+            "-o",
+            "SetEnv=DB_PASSWORD=hunter2",
+            "analyst@web01",
+        ]);
+        let Event::Start(start) =
+            start_event(&req, &line, "analyst", Some(b"payload"), (100, 30), None)
+        else {
             panic!("not a start event");
         };
         assert_eq!(
@@ -632,9 +750,14 @@ mod tests {
         );
         // Null control: an argument without a secret stays as typed.
         let plain = request(&["-p", "2222"], "web01");
-        let Event::Start(start) = start_event(&plain, "", None, 0, 0) else {
-            panic!("not a start event");
-        };
+        let start = start_of(start_event(
+            &plain,
+            &words(&["-p", "2222"]),
+            "",
+            None,
+            (0, 0),
+            None,
+        ));
         assert_eq!(start.argv, ["-p", "2222"]);
         assert_eq!(start.payload_sha256, None);
     }
@@ -647,11 +770,9 @@ mod tests {
         let dir = recorder.dir().to_path_buf();
         let mut record = Record {
             recorder,
-            started: Instant::now(),
-            coverage: None,
-            commands: 0,
+            ran: None,
         };
-        record.start(&request(&[], "web01"), "lab", None);
+        record.start(&request(&[], "web01"), &[], "lab", None, None);
         let closed = record.seal(Some(255), Some(crate::record::event::LOGIN_FAILED));
         assert!(closed.problem().is_none(), "{:?}", closed.problem());
         assert_eq!(verify::state(&dir).unwrap(), State::LoginFailed);
@@ -667,15 +788,58 @@ mod tests {
         let dir = recorder.dir().to_path_buf();
         let mut record = Record {
             recorder,
-            started: Instant::now(),
-            coverage: Some(Coverage::Full),
-            commands: 2,
+            ran: Some(Ran {
+                coverage: Coverage::Full,
+                commands: 2,
+                shsu: 0,
+            }),
         };
-        record.start(&request(&[], "web01"), "lab", None);
+        record.start(&request(&[], "web01"), &[], "lab", None, None);
         let closed = record.seal(Some(0), None);
-        assert_eq!(closed.commands, 2);
+        assert!(closed.problem().is_none());
         assert_eq!(verify::state(&dir).unwrap(), State::Sealed);
+        assert_eq!(of_type(&lines(&dir), "end")[0]["commands"], 2);
         tidy(&base);
+    }
+
+    /// One command in the output, then the end: with a record the count goes into `end`, without one it is the same.
+    fn one_command(r: &mut Rig) {
+        let first = r.prompt(1, 0);
+        r.out(&first, 10);
+        let c = r.mark('C', "1;1;ls");
+        r.out(&c, 20);
+        let second = r.prompt(2, 0);
+        r.out(&second, 30);
+    }
+
+    #[test]
+    fn the_end_of_the_output_counts_the_commands_with_a_record_and_without_one() {
+        let mut r = rig();
+        one_command(&mut r);
+        let dir = r.recorder.dir().to_path_buf();
+        let mut record = Record {
+            recorder: r.recorder,
+            ran: None,
+        };
+        let ran = finish(&mut r.hs, Some(&mut record));
+        assert_eq!((ran.commands, ran.shsu), (1, 0));
+        assert!(matches!(ran.coverage, Coverage::Full), "{:?}", ran.coverage);
+        let closed = record.seal(Some(0), None);
+        assert!(closed.problem().is_none());
+        assert_eq!(of_type(&lines(&dir), "end")[0]["commands"], 1);
+        // Without a record the same output gives the same count (`--no-record`).
+        let mut second = rig();
+        one_command(&mut second);
+        let ran = finish(&mut second.hs, None);
+        assert_eq!((ran.commands, ran.shsu), (1, 0));
+        // Null control: a session with no command counts none.
+        let mut empty = rig();
+        let first = empty.prompt(1, 0);
+        empty.out(&first, 10);
+        assert_eq!(finish(&mut empty.hs, None).commands, 0);
+        tidy(&r.base);
+        tidy(&second.base);
+        tidy(&empty.base);
     }
 
     #[test]
@@ -687,9 +851,6 @@ mod tests {
                 dropped: 0,
                 errors: 0,
             },
-            coverage: Coverage::Full,
-            commands: 0,
-            duration: Duration::ZERO,
             dir: PathBuf::new(),
         };
         assert_eq!(whole.problem(), None);
@@ -715,6 +876,9 @@ mod tests {
             },
             ..unsealed
         };
-        assert!(dropped.problem().unwrap().contains("5 bytes"));
+        assert_eq!(
+            dropped.problem().as_deref(),
+            Some("the record is incomplete: 5 bytes of output and 1 lines or blocks not written")
+        );
     }
 }

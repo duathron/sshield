@@ -273,6 +273,9 @@ def main() -> int:
     directory = Path(os.environ.get("STUB_DIR", "."))
     if "-G" in sys.argv[1:]:
         return answer_g(directory)
+    if sys.argv[1:] == ["-V"] and not os.isatty(1):  # asked for by the record (no terminal); `shld -V` has one
+        sys.stderr.write("OpenSSH_stub, for tests\n")
+        return 0
     if sys.argv[1:4] == ["-F", "/dev/null", "-S"]:  # the tool's own `-O check` and `-O exit`
         return control(directory, "check" if "check" in sys.argv else "exit")
     if sys.argv[1:3] == ["-M", "-S"]:
