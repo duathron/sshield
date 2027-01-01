@@ -1757,6 +1757,9 @@ fn the_end_of_a_file_is_read_and_never_more_than_asked_for() {
     assert_eq!((from, bytes.len()), (0, 100));
     let (from, bytes) = verify::read_tail(&mut file, 100, 99).unwrap();
     assert_eq!((from, bytes.len()), (1, 99));
+    // A file that grew after its length was read (the writer is still running): never more than `tail` bytes are taken.
+    let (from, bytes) = verify::read_tail(&mut file, 50, 10).unwrap();
+    assert_eq!((from, bytes), (40, data[40..50].to_vec()));
 }
 
 #[test]
