@@ -51,7 +51,10 @@ pub enum Verdict {
     Altered(String),
     Unsealed,
     /// Sealed, with this many bytes of the output that were not written.
-    Incomplete(u64),
+    Incomplete {
+        dropped: u64,
+        errors: u64,
+    },
 }
 
 /// The verdict and the seal (the hash of the seal line, for the user to keep or compare).
@@ -153,11 +156,13 @@ pub(super) fn state_as(path: &Path, uid: u32) -> io::Result<State> {
     if last.get("type").and_then(Value::as_str) != Some("seal") {
         return Ok(State::Unsealed);
     }
-    let dropped = last
-        .get("dropped_bytes")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid("the seal line has no dropped_bytes"))?;
-    if dropped > 0 {
+    let number = |name: &str| {
+        last.get(name)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("the seal line is malformed"))
+    };
+    let (dropped, errors) = (number("dropped_bytes")?, number("write_errors")?);
+    if dropped > 0 || errors > 0 {
         return Ok(State::Incomplete);
     }
     let failed = before
@@ -195,6 +200,7 @@ struct SealFields {
     idx_bytes: u64,
     idx_sha256: String,
     dropped_bytes: u64,
+    write_errors: u64,
 }
 
 /// What the scan of the lines found.
@@ -265,8 +271,11 @@ pub(super) fn report_as(path: &Path, uid: u32) -> io::Result<Report> {
         Some(_) => return altered("stream.idx: the hash differs from the seal".into()),
         None => return altered("stream.idx is larger than the limit".into()),
     }
-    let verdict = if fields.dropped_bytes > 0 {
-        Verdict::Incomplete(fields.dropped_bytes)
+    let verdict = if fields.dropped_bytes > 0 || fields.write_errors > 0 {
+        Verdict::Incomplete {
+            dropped: fields.dropped_bytes,
+            errors: fields.write_errors,
+        }
     } else {
         Verdict::Intact
     };

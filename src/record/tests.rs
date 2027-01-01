@@ -202,6 +202,10 @@ fn copy_dir(from: &Path, base: &Base, name: &str) -> PathBuf {
     to
 }
 
+fn inc(dropped: u64, errors: u64) -> Verdict {
+    Verdict::Incomplete { dropped, errors }
+}
+
 fn altered(report: &Report) -> bool {
     matches!(report.verdict, Verdict::Altered(_))
 }
@@ -591,7 +595,7 @@ fn the_raw_size_limit_stops_the_output_counts_the_rest_and_the_session_is_incomp
     let sealed = r.seal(end_event());
     assert_eq!(fs::read(dir.join(RAW)).unwrap(), vec![b'a'; 100]);
     assert_eq!((sealed.dropped, sealed.errors), (190, 0));
-    assert_eq!(report_of(&dir).verdict, Verdict::Incomplete(190));
+    assert_eq!(report_of(&dir).verdict, inc(190, 0));
     assert_eq!(state_of(&dir), State::Incomplete);
     let warns = kinds(&dir).iter().filter(|k| *k == "warn").count();
     assert_eq!(warns, 1, "once");
@@ -624,7 +628,7 @@ fn the_output_stops_when_little_space_is_left_on_the_disk() {
     let sealed = r.seal(end_event());
     assert_eq!(fs::read(dir.join(RAW)).unwrap(), b"");
     assert_eq!(sealed.dropped, 11);
-    assert_eq!(report_of(&dir).verdict, Verdict::Incomplete(11));
+    assert_eq!(report_of(&dir).verdict, inc(11, 0));
     // Null control: a floor of zero lets it all through.
     let base2 = Base::new();
     let mut ok = rec_with(&base2, lim());
@@ -682,7 +686,8 @@ fn the_events_stop_at_their_limit_with_room_left_for_the_last_two_lines() {
     let k = kinds(&dir);
     assert_eq!(&k[k.len() - 2..], ["end", "seal"]);
     assert_eq!(k.iter().filter(|k| *k == "warn").count(), 1);
-    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    assert_eq!(report_of(&dir).verdict, inc(0, sealed.errors));
+    assert_eq!(state_of(&dir), State::Incomplete);
     let seal = lines_of(&dir).pop().unwrap();
     assert_eq!(seal["write_errors"], sealed.errors);
 }
@@ -1015,7 +1020,7 @@ fn the_seal_counts_what_was_not_written_and_the_verdict_names_it() {
     let mut seal = seal_object(1);
     seal["dropped_bytes"] = 77.into();
     let report = report_of(&forge(&base, "inc", &[plain(0, "start"), seal]));
-    assert_eq!(report.verdict, Verdict::Incomplete(77));
+    assert_eq!(report.verdict, inc(77, 0));
     assert!(report.seal.is_some());
 }
 
@@ -1276,7 +1281,7 @@ fn enospc_in_the_raw_data_the_block_is_cut_back_counted_and_the_seal_says_incomp
     assert_eq!(sealed.dropped, 23);
     assert!(sealed.errors >= 1);
     assert!(sealed.seal.is_some());
-    assert_eq!(report_of(&dir).verdict, Verdict::Incomplete(23));
+    assert_eq!(report_of(&dir).verdict, inc(23, sealed.errors));
     let warn = lines_of(&dir)
         .into_iter()
         .find(|l| l["type"] == "warn")
@@ -1301,7 +1306,8 @@ fn enospc_in_the_index_is_cut_back_and_counted_and_the_stream_is_complete() {
         (0, 1),
         "stopped at the first failure"
     );
-    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    assert_eq!(report_of(&dir).verdict, inc(0, 1));
+    assert_eq!(state_of(&dir), State::Incomplete);
     assert_eq!(lines_of(&dir).pop().unwrap()["write_errors"], 1);
 }
 
@@ -1319,7 +1325,8 @@ fn enospc_in_an_event_mid_line_the_line_is_cut_back_and_the_chain_stays_intact()
         1,
         "one of the two commands was lost: {k:?}"
     );
-    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    assert_eq!(report_of(&dir).verdict, inc(0, 1));
+    assert_eq!(state_of(&dir), State::Incomplete);
 }
 
 #[test]
@@ -1564,7 +1571,7 @@ fn a_disk_that_runs_full_during_the_output_gives_a_sealed_incomplete_record() {
         16 << 20,
         "every byte is written or counted"
     );
-    assert_eq!(report_of(&dir).verdict, Verdict::Incomplete(sealed.dropped));
+    assert_eq!(report_of(&dir).verdict, inc(sealed.dropped, sealed.errors));
     assert_eq!(state_of(&dir), State::Incomplete);
     no_partial_line(&dir);
     // Null control: the same output on a disk that is large enough is intact.
@@ -1607,7 +1614,7 @@ fn the_floor_of_free_space_stops_the_output_before_the_disk_is_full() {
         "{} left of a floor of {floor}",
         disk.free()
     );
-    assert_eq!(report_of(&dir).verdict, Verdict::Incomplete(sealed.dropped));
+    assert_eq!(report_of(&dir).verdict, inc(sealed.dropped, sealed.errors));
 }
 
 #[test]
@@ -1699,4 +1706,22 @@ fn bytes_after_the_seal_are_found_also_without_a_line_end() {
         fs::write(copy.join(EVENTS), bytes).unwrap();
         assert!(altered(&report_of(&copy)), "{extra:?}");
     }
+}
+
+#[test]
+fn a_seal_without_a_readable_write_errors_is_malformed() {
+    let base = Base::new();
+    let mut seal = seal_object(1);
+    seal.as_object_mut().unwrap().remove("write_errors");
+    let dir = forge(&base, "no-errors", &[plain(0, "start"), seal.clone()]);
+    assert!(altered(&report_of(&dir)));
+    assert!(state_as(&dir, me()).is_err());
+    seal["write_errors"] = "x".into();
+    let dir = forge(&base, "bad-errors", &[plain(0, "start"), seal]);
+    assert!(altered(&report_of(&dir)));
+    assert!(state_as(&dir, me()).is_err());
+    // Null control: the seal as it is written is intact.
+    let dir = forge(&base, "good", &[plain(0, "start"), seal_object(1)]);
+    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    assert_eq!(state_of(&dir), State::Sealed);
 }
