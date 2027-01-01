@@ -221,22 +221,21 @@ fn run_recorded(
     reached: &mut Reached,
 ) -> Result<Finished, String> {
     let own = |e: std::io::Error| format!("shld: {e}");
-    let dir = RuntimeDir::create()
-        .map_err(|e| format!("shld: cannot create a directory in /tmp: {e}"))?;
-    if let Some(sig) = pty::killed() {
-        return Ok(Finished::Ending(Ending::Signal(sig)));
-    }
     let depth = theme::depth(
         std::env::var_os("COLORTERM").as_deref(),
         std::env::var_os("NO_COLOR").as_deref(),
     );
-    let bootstrap = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth).map_err(own)?;
+    let built = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth);
+    // The first line of the record, before anything that can fail: a record without it reads as changed, not as failed.
     if let Some(record) = record.as_mut() {
-        record.start(
-            request,
-            &recording::config_user(config),
-            Some(&bootstrap.payload),
-        );
+        let payload = built.as_ref().ok().map(|b| b.payload.as_slice());
+        record.start(request, &recording::config_user(config), payload);
+    }
+    let bootstrap = built.map_err(own)?;
+    let dir = RuntimeDir::create()
+        .map_err(|e| format!("shld: cannot create a directory in /tmp: {e}"))?;
+    if let Some(sig) = pty::killed() {
+        return Ok(Finished::Ending(Ending::Signal(sig)));
     }
     *reached = Reached::LoginFailed;
     let result = match login::open(ssh, request, &dir) {

@@ -719,3 +719,28 @@ def test_an_idle_recorded_session_does_not_spin(tmp_path):
         assert used < 0.2, f"{used:.2f} s of CPU in {time.monotonic() - began:.1f} s without anything to do"
         s.type(b"exit\r")
         assert s.end(10) == ("exited", 0)
+
+
+def refused_before_login(tmp_path: Path, env: dict[str, str]) -> bytes:
+    """A session whose record cannot be made, against a host name that cannot be reached: a login would end with 255."""
+    argv = [shld(), "-F", "/dev/null", "-o", "ConnectTimeout=5", "no-such-host.invalid"]
+    with Session(tmp_path, "", argv=argv, env_extra=env) as s:
+        assert s.end(20) == ("exited", 2), s.received
+        return s.received
+
+
+def test_a_store_in_a_synced_folder_and_an_unknown_home_end_with_2_and_name_the_ways_out(tmp_path):
+    synced = tmp_path / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "data"
+    synced.mkdir(parents=True)
+    shown = refused_before_login(tmp_path, {"XDG_DATA_HOME": str(synced)}).decode(errors="replace")
+    assert "synced folder" in shown and "XDG_DATA_HOME" in shown and "--no-record" in shown, shown
+    assert not (synced / "sshield").exists(), "nothing was made in the synced folder"
+    shown = refused_before_login(tmp_path, {"HOME": "relative/home"}).decode(errors="replace")
+    assert "home directory is not known" in shown and "--no-record" in shown, shown
+    # null control: with a good place the tool gets as far as the login, which fails here (no such host): not 2
+    with Session(
+        tmp_path,
+        "",
+        argv=[shld(), "-F", "/dev/null", "-o", "ConnectTimeout=5", "no-such-host.invalid"],
+    ) as s:
+        assert s.end(30) == ("exited", 255), s.received

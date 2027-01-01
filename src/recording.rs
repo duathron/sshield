@@ -431,8 +431,12 @@ mod tests {
         let (dir, _events, base) = r.sealed();
         for name in ["stream.raw", "stream.idx", "events.jsonl"] {
             let bytes = std::fs::read(dir.join(name)).unwrap();
-            assert!(!contains(&bytes, SECRET), "{name} holds the typed text");
-            assert!(!contains(&bytes, b"hunter2"), "{name} holds part of it");
+            for (how, form) in encodings(SECRET) {
+                assert!(
+                    !contains(&bytes, &form),
+                    "{name} holds the typed text ({how})"
+                );
+            }
         }
         // Null control: the same scan does find the text when the host echoes it (and so it is in `stream.raw`).
         let mut r = rig();
@@ -444,6 +448,56 @@ mod tests {
         ));
         tidy(&base);
         tidy(&base2);
+    }
+
+    /// The secret as it could be written: as it is, as hex, as a JSON string, as octal escapes, and as Base64 from each of
+    /// the three places it can start at in a group of three.
+    fn encodings(secret: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let json = serde_json::to_string(&String::from_utf8_lossy(secret)).unwrap();
+        let octal: String = secret.iter().map(|b| format!("\\{b:03o}")).collect();
+        let mut found = vec![
+            ("plain", secret.to_vec()),
+            ("hex", hex(secret).into_bytes()),
+            ("json", json.trim_matches('"').as_bytes().to_vec()),
+            ("octal", octal.into_bytes()),
+        ];
+        for (shift, skip) in [(0usize, 0usize), (1, 2), (2, 3)] {
+            let mut padded = vec![0u8; shift];
+            padded.extend_from_slice(secret);
+            let text = base64(&padded);
+            found.push(("base64", text[skip..text.len() - 3].to_vec()));
+        }
+        found
+    }
+
+    fn base64(bytes: &[u8]) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        for group in bytes.chunks(3) {
+            let n =
+                group.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - group.len()));
+            for i in 0..=group.len() {
+                out.push(TABLE[((n >> (18 - 6 * i)) & 63) as usize]);
+            }
+            out.resize(out.len() + (3 - group.len()), b'=');
+        }
+        out
+    }
+
+    #[test]
+    fn the_encodings_of_the_scan_are_right() {
+        // Null control for the scan above: known values of hex and Base64, and a scan that finds a planted copy.
+        assert_eq!(base64(b"Man"), b"TWFu");
+        assert_eq!(base64(b"Ma"), b"TWE=");
+        assert_eq!(base64(b"M"), b"TQ==");
+        assert_eq!(hex(b"\x01\xff"), "01ff");
+        for (how, form) in encodings(SECRET) {
+            let mut planted = b"xx".to_vec();
+            planted.extend_from_slice(&form);
+            assert!(contains(&planted, &form), "{how}");
+        }
+        assert_eq!(encodings(SECRET).len(), 7);
     }
 
     fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -503,6 +557,32 @@ mod tests {
             std::fs::read(dir.join("stream.raw")).unwrap(),
             b"firstsecond"
         );
+        tidy(&base);
+    }
+
+    /// What the end of the output adds (a mark that was cut off) reaches the record, and the cut bytes are in the stream.
+    #[test]
+    fn a_mark_that_the_end_of_the_output_cuts_off_is_a_warning_in_the_record_and_its_bytes_are_in_the_stream()
+     {
+        let mut r = rig();
+        let cut = format!("\x1b]133;A;{};;1;", r.mark).into_bytes();
+        r.out(&cut, 10);
+        {
+            let mut turn = Turn::default();
+            let mut tap = Tap {
+                recorder: &mut r.recorder,
+                inner: &mut r.hs,
+            };
+            tap.end(&mut turn);
+            assert!(
+                turn.terminal.is_empty(),
+                "a mark that was cut off is not shown"
+            );
+        }
+        let (dir, events, base) = r.sealed();
+        let warns: Vec<_> = of_type(&events, "warn");
+        assert_eq!(warns.len(), 1, "{events:?}");
+        assert_eq!(std::fs::read(dir.join("stream.raw")).unwrap(), cut);
         tidy(&base);
     }
 
