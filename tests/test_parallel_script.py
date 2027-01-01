@@ -5,7 +5,10 @@ show as green (so the row is red for the right reason). Nothing here starts a la
 """
 
 import os
+import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -65,6 +68,85 @@ def test_the_commands_run_side_by_side(tmp_path: Path) -> None:
 
 def test_no_command_is_an_error(tmp_path: Path) -> None:
     assert run(tmp_path).returncode == 2
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_an_empty_command_string_is_an_error_and_starts_nothing(tmp_path: Path, position: int) -> None:
+    marker = tmp_path / "started"
+    cmds = [f"touch {marker}", f"touch {marker}"]
+    cmds[position] = ""
+    p = run(tmp_path, *cmds)
+    assert p.returncode == 2
+    assert not marker.exists()
+
+
+def test_null_control_a_script_without_the_empty_check_runs_an_empty_command_as_green(tmp_path: Path) -> None:
+    old = '    if [ -z "$cmd" ]; then\n'
+    assert SCRIPT.count(old) == 1
+    weak = SCRIPT.replace(old, '    if [ "$cmd" = "never" ]; then\n')
+    assert run(tmp_path, "", script=weak).returncode == 0
+
+
+DASH = shutil.which("dash")
+
+
+def interrupt(tmp_path: Path, script: str) -> tuple[int, list[int]]:
+    """Start two workers under dash, send TERM to the script, give the exit code and the workers still alive."""
+    path = tmp_path / "parallel.sh"
+    path.write_text(script, encoding="utf-8")
+    work = tmp_path / "w"
+    work.mkdir()
+    env = {"PATH": os.environ["PATH"], "TMPDIR": str(tmp_path)}
+    cmds = [f"echo $$ >{work}/pid-{n}.tmp; mv {work}/pid-{n}.tmp {work}/pid-{n}; exec sleep 60" for n in (1, 2)]
+    proc = subprocess.Popen(
+        [DASH, str(path), *cmds], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    pids: list[int] = []
+    try:
+        for _ in range(200):
+            pids = [int(f.read_text()) for f in sorted(work.glob("pid-[12]"))]
+            if len(pids) == 2:
+                break
+            time.sleep(0.05)
+        assert len(pids) == 2, "the workers did not start"
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=20)
+        for _ in range(100):
+            alive = [p for p in pids if alive_pid(p)]
+            if not alive:
+                break
+            time.sleep(0.05)
+        return code, alive
+    finally:
+        for p in pids:  # only what this test started
+            if alive_pid(p):
+                os.kill(p, signal.SIGKILL)
+        proc.communicate()
+
+
+def alive_pid(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(DASH is None, reason="needs dash (the sh of Debian and Ubuntu), where `kill -- -PID` fails")
+def test_an_interrupt_ends_the_workers_under_dash(tmp_path: Path) -> None:
+    code, alive = interrupt(tmp_path, SCRIPT)
+    assert code == 130
+    assert alive == []
+
+
+@pytest.mark.skipif(DASH is None, reason="needs dash (the sh of Debian and Ubuntu), where `kill -- -PID` fails")
+def test_null_control_the_form_with_double_dash_leaves_the_workers_alive_under_dash(tmp_path: Path) -> None:
+    assert SCRIPT.count('kill -TERM "-$p"') == 1
+    assert SCRIPT.count('kill -KILL "-$p"') == 1
+    weak = SCRIPT.replace('kill -TERM "-$p"', 'kill -TERM -- "-$p"').replace('kill -KILL "-$p"', 'kill -KILL -- "-$p"')
+    code, alive = interrupt(tmp_path, weak)
+    assert code == 130
+    assert len(alive) == 2
 
 
 @pytest.mark.parametrize(

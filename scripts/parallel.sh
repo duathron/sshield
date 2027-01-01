@@ -6,8 +6,10 @@
 # Each argument is one command line for `sh -c`. Each runs as its own session and process group, with its own log file;
 # when all have ended, each log is printed with the command and its exit code, in the order given. The exit code is 0
 # only when every command exited 0, 1 when any did not (each exit code is taken from `wait` of its own process, never from
-# a pipe: a failed worker cannot be hidden by the others), 2 for no command. A command that is killed by a signal is red.
-# An interrupt (Ctrl-C, TERM) ends the process groups that still run. Nothing is retried.
+# a pipe: a failed worker cannot be hidden by the others), 2 for no command or an empty command string. A command that
+# is killed by a signal is red.
+# The logs are printed only at the end, when all commands have ended, not while they run: a long run shows nothing until
+# then. An interrupt (Ctrl-C, TERM) ends the process groups that still run. Nothing is retried.
 ulimit -f 1048576
 set -u
 
@@ -16,13 +18,21 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
+for cmd in "$@"; do
+    if [ -z "$cmd" ]; then
+        echo "parallel.sh: an empty command" >&2
+        exit 2
+    fi
+done
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/parallel.XXXXXX") || exit 2
 pids=""
 
 stop_all() {
-    for p in $pids; do kill -TERM -- "-$p" 2>/dev/null || true; done
+    # No `--` before the group: dash takes it for a signal name and fails, and the error is hidden here.
+    for p in $pids; do kill -TERM "-$p" 2>/dev/null || true; done
     sleep 1
-    for p in $pids; do kill -KILL -- "-$p" 2>/dev/null || true; done
+    for p in $pids; do kill -KILL "-$p" 2>/dev/null || true; done
 }
 on_signal() {
     echo "parallel.sh: interrupted, ending the commands" >&2
