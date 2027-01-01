@@ -22,7 +22,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BINARY = ROOT / "target" / "debug" / "shld"
+# `SHLD_BIN` as in the lab (`lab/cases.py`): the container runs the Linux binary, not the one of this Mac.
+BINARY = Path(os.environ["SHLD_BIN"]) if os.environ.get("SHLD_BIN") else ROOT / "target" / "debug" / "shld"
 
 # `-V` prints its line on stderr, like the real one; `SSH_VERSION_EXIT` makes it fail (null control).
 STAND_IN_SSH = """#!/bin/sh
