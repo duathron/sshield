@@ -18,41 +18,44 @@ import re
 import sys
 from pathlib import Path
 
-# Seconds per file, measured in the lab container with all the shards of `all.sh 8` running at the same time (the
-# sum of the pytest durations of the tests of the file). Rough on purpose: only the balance matters. Measure again with
-# `--durations=0` in a shard run when a file changes a lot.
+# Seconds per file, measured in a CI run of the Linux job (six containers at once, two jobs at a time; the sum of the
+# pytest durations of the tests of the file, `--durations=0`). Rough on purpose: only the balance matters. Measure again
+# with `PYTEST_ARGS=--durations=0` when a file changes a lot.
 WEIGHTS: dict[str, int] = {
-    "test_shsu_attack.py": 125,  # real `sudo`: the waits of the real bash for its start file (6 s) are in it
-    "test_matrix.py": 94,
-    "test_login.py": 90,
-    "test_d2.py": 69,
+    "test_shsu_attack.py": 126,  # real sudo: the waits of the real bash for its start file (6 s) are in it
+    "test_matrix.py": 90,
+    "test_shsu.py": 78,
     "test_screens.py": 69,
+    "test_d2.py": 68,
     "test_session_ignored.py": 67,
-    "test_shsu.py": 63,
-    "test_repeat.py": 55,
-    "test_shsu_modes.py": 55,
-    "test_handshake.py": 47,
-    "test_modes.py": 39,
-    "test_run.py": 37,
+    "test_shsu_modes.py": 58,
+    "test_repeat.py": 54,
+    "test_handshake.py": 49,
+    "test_modes.py": 43,
+    "test_run.py": 39,
     "test_cases.py": 33,
-    "test_session_killed.py": 32,
-    "test_handshake_lab.py": 31,
-    "test_server.py": 29,
-    "test_session_core.py": 26,
+    "test_server.py": 31,
+    "test_login.py": 30,
+    "test_handshake_lab.py": 30,
+    "test_session_killed.py": 29,
+    "test_shsu_typeahead.py": 29,
     "test_term.py": 22,
-    "test_session.py": 20,
-    "test_rc.py": 15,
-    "test_result.py": 11,
+    "test_session_core.py": 20,
+    "test_session.py": 18,
+    "test_rc.py": 17,
+    "test_shard.py": 11,
     "test_session_termgone.py": 11,
+    "test_passthrough.py": 7,
     "test_session_stty.py": 6,
-    "test_shard.py": 6,
-    "test_d1_tools.py": 2,
-    "test_bootstrap_command.py": 2,
-    "test_session_fixes.py": 2,
-    "test_passthrough.py": 1,
-    "test_session_hardkill.py": 1,
+    "test_d1_tools.py": 3,
+    "test_session_hardkill.py": 3,
+    "test_result.py": 3,
+    "test_bootstrap_command.py": 3,
+    "test_rc_host.py": 2,
+    "test_session_fixes.py": 1,
     "test_ssh_options.py": 1,
     "test_source_rules.py": 1,
+    "test_helpers.py": 1,
 }
 DEFAULT_WEIGHT = 30
 # Files that look at the process table of the whole machine (the `sshd` of every lab before and after; the attacker of

@@ -140,7 +140,11 @@ jobs:
         env:
           ONLY: ${{ matrix.part }}
           SHARDS: "4"
+          KEEP: "1"
         run: sh scripts/lab-macos.sh
+      - name: worker logs
+        if: always()
+        run: cat /tmp/shl-lab.*/shard-*.log
 
   # The lab runs one after the other: they read the process table of the whole machine, so they cannot run side by side.
   macos-lab:

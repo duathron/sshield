@@ -548,7 +548,7 @@ NULL_CONTROLS = [
         "matrix job missing from needs",
         lambda: ci(CHECK_NEEDS, "needs: [rust, linux-lab, macos-tests, macos-lab]"),
     ),
-    (rule_check_job, "not always", lambda: ci("if: always()", "if: success()")),
+    (rule_check_job, "not always", lambda: ci(CHECK_NEEDS + "\n    if: always()", CHECK_NEEDS + "\n    if: success()")),
     (
         rule_push_runs_only_rust,
         "lab job without the pull request condition",
