@@ -1,0 +1,204 @@
+#!/bin/sh
+# The lab tests on this Mac the way the macOS job of CI runs them, on a slow machine.
+#
+#   sh scripts/lab-macos.sh [TEST_FILE ...]
+#
+# Without arguments: every file of lab/tests, in parallel shards made by lab/shard.py (each file in exactly one shard;
+# checked here). With files: only those, dealt to the shards one by one. Each shard has its own pytest process, its own
+# junit file and its own temp folder, and runs under `taskpolicy -b` (background priority: the CI machine is slower than
+# this Mac, and a wait that is right only on a fast machine shows up here), with `--timeout=30` as in CI and with no
+# `tmux` in PATH (the runner of CI has none: the screen tests skip there).
+# Ends with a summary; exit code 1 when a shard is red or ran no test, 2 when the run could not start.
+#
+# Environment: SHARDS (default: the number of efficiency cores, 2 on most Apple-silicon Macs: `taskpolicy -b` puts
+# everything on them, so more shards only make every test slower than it is on the CI machine). KEEP=1 keeps the work
+# folder (logs, junit files) also when everything is green. PYTEST_ARGS adds arguments to each pytest call.
+# An interrupt (Ctrl-C, TERM) ends the process groups of the shards of this run and the processes below them, nothing
+# else. What it does not do: the host name and the prompt of the CI machine are not made here.
+ulimit -f 1048576
+set -eu
+
+cd "$(dirname "$0")/.."
+repo=$(pwd)
+
+if [ "$(uname -s)" != Darwin ] || ! command -v taskpolicy >/dev/null 2>&1; then
+    echo "lab-macos.sh: needs macOS (taskpolicy)" >&2
+    exit 2
+fi
+
+# Under `taskpolicy -b` everything runs on the efficiency cores (2 on a Mac mini / Studio / MacBook Pro M-series with 10
+# cores): one shard per such core is the slow machine; more shards only make every test slower than the CI machine.
+cores=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 2)
+shards=${SHARDS:-$cores}
+case $shards in '' | *[!0-9]* | 0)
+    echo "lab-macos.sh: SHARDS must be a positive number" >&2
+    exit 2
+    ;;
+esac
+
+# The work folder: short path (the sockets of the tests have a limit of about 100 characters), made by this run only.
+work=$(mktemp -d /tmp/shl-lab.XXXXXX)
+pids=""
+
+# The pids of every process below the shards (children, grandchildren), one per line: a test may start a program in its
+# own session (an `sshd`), which the group kill does not reach; it is looked up before anything is signalled.
+below_shards() {
+    ps -axo pid=,ppid= | awk -v roots="$pids" '
+        BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) keep[r[i]] = 1 }
+        { id[NR] = $1; parent[$1] = $2 }
+        END {
+            do { changed = 0
+                for (i = 1; i <= NR; i++)
+                    if (!(id[i] in keep) && (parent[id[i]] in keep)) { keep[id[i]] = 1; changed = 1 }
+            } while (changed)
+            for (k in keep) print k
+        }'
+}
+
+stop_shards() {
+    # Only what belongs to the shards of this run: their process groups (each shard is started as its own group), and the
+    # processes found below them before the first signal.
+    found=$(below_shards)
+    for p in $pids; do kill -TERM -- "-$p" 2>/dev/null || true; done
+    sleep 2
+    for p in $pids; do kill -KILL -- "-$p" 2>/dev/null || true; done
+    for p in $found; do kill -KILL "$p" 2>/dev/null || true; done
+}
+on_signal() {
+    echo "lab-macos.sh: interrupted, ending the shards" >&2
+    stop_shards
+    exit 130
+}
+trap on_signal INT TERM HUP
+
+# A PATH without tmux: each directory that holds a `tmux` is mirrored by links to everything else in it.
+n=0
+newpath=""
+oldifs=$IFS
+IFS=:
+for dir in $PATH; do
+    if [ -n "$dir" ] && [ -x "$dir/tmux" ]; then
+        n=$((n + 1))
+        mkdir -p "$work/bin/$n"
+        for f in "$dir"/*; do
+            [ "${f##*/}" = tmux ] || ln -s "$f" "$work/bin/$n/${f##*/}" 2>/dev/null || true
+        done
+        dir=$work/bin/$n
+    fi
+    newpath=${newpath:+$newpath:}$dir
+done
+IFS=$oldifs
+PATH=$newpath
+export PATH
+if command -v tmux >/dev/null 2>&1; then
+    echo "lab-macos.sh: tmux is still in PATH" >&2
+    exit 2
+fi
+
+echo "lab-macos.sh: uv sync, cargo build (as the job of CI does)"
+uv sync --locked >/dev/null
+cargo build --locked 2>&1 | tail -n 1
+py=$repo/.venv/bin/python
+
+# The files of each shard: all of lab/tests (lab/shard.py), or the files given, dealt one by one.
+if [ "$#" -eq 0 ]; then
+    k=1
+    while [ "$k" -le "$shards" ]; do
+        python3 -I lab/shard.py "$k/$shards" >"$work/files-$k"
+        k=$((k + 1))
+    done
+    # Each test file in exactly one shard: the lists together are the files of the folder, with no name twice.
+    ls lab/tests/test_*.py lab/tests/*_test.py 2>/dev/null | sed 's|.*/||' | sort -u >"$work/expected"
+    cat "$work"/files-* | sed 's|.*/||' | sort >"$work/dealt"
+    if ! cmp -s "$work/expected" "$work/dealt"; then
+        echo "lab-macos.sh: the shards do not cover the test files exactly once" >&2
+        diff "$work/expected" "$work/dealt" >&2 || true
+        exit 2
+    fi
+else
+    [ "$#" -lt "$shards" ] && shards=$#
+    k=1
+    while [ "$k" -le "$shards" ]; do
+        : >"$work/files-$k"
+        k=$((k + 1))
+    done
+    i=0
+    for f in "$@"; do
+        if [ ! -f "$f" ]; then
+            echo "lab-macos.sh: no such file: $f" >&2
+            exit 2
+        fi
+        echo "$f" >>"$work/files-$((i % shards + 1))"
+        i=$((i + 1))
+    done
+fi
+
+echo "lab-macos.sh: $shards shards, work folder $work"
+begin=$(date +%s)
+# Each shard is its own session and process group (setsid, then exec: the pid of the job is the group), so that an
+# interrupt ends exactly the processes of the shards of this run and nothing else. A job that the shell starts with `&`
+# has SIGINT and SIGQUIT ignored, and an ignored signal stays ignored through `exec`: the launcher sets both back, or
+# every test that sends Ctrl-C to a process of the test would see nothing happen.
+k=1
+while [ "$k" -le "$shards" ]; do
+    mkdir -p "$work/tmp-$k"
+    files=$(cat "$work/files-$k")
+    (
+        TMPDIR=$work/tmp-$k
+        export TMPDIR PYTHONDONTWRITEBYTECODE=1
+        # shellcheck disable=SC2086  # the file names hold no blank; PYTEST_ARGS is a list of words on purpose
+        exec python3 -I -c 'import os, signal, sys; os.setsid(); [signal.signal(n, signal.SIG_DFL) for n in (2, 3)]; os.execvp(sys.argv[1], sys.argv[1:])' \
+            taskpolicy -b "$py" -m pytest -p no:cacheprovider --timeout=30 -v -rfE --junitxml="$work/junit-$k.xml" \
+            ${PYTEST_ARGS:-} $files
+    ) >"$work/shard-$k.log" 2>&1 &
+    pids="$pids $!"
+    k=$((k + 1))
+done
+
+# Wait for each shard and keep its exit code.
+k=1
+for p in $pids; do
+    if wait "$p"; then echo 0 >"$work/rc-$k"; else echo $? >"$work/rc-$k"; fi
+    k=$((k + 1))
+done
+trap - INT TERM HUP
+seconds=$(($(date +%s) - begin))
+
+bad=0
+total=0
+skipped=0
+k=1
+while [ "$k" -le "$shards" ]; do
+    rc=$(cat "$work/rc-$k")
+    # junit_count exits 1 for zero tests or a failure; its first stdout line has the counts, its stderr says why.
+    line=$(python3 -I scripts/junit_count.py "$work/junit-$k.xml" 2>"$work/count-$k.err") || true
+    [ -n "$line" ] || line=$(head -n 1 "$work/count-$k.err")
+    if python3 -I scripts/junit_count.py "$work/junit-$k.xml" >/dev/null 2>&1 && [ "$rc" -eq 0 ]; then
+        state=ok
+    else
+        state=RED
+        bad=$((bad + 1))
+    fi
+    echo "shard $k/$shards: $state (pytest exit $rc) $line"
+    t=$(echo "$line" | sed -n 's/^junit: tests=\([0-9]*\) skipped=\([0-9]*\).*/\1 \2/p')
+    if [ -n "$t" ]; then
+        total=$((total + ${t% *}))
+        skipped=$((skipped + ${t#* }))
+    fi
+    k=$((k + 1))
+done
+if [ "$bad" -gt 0 ]; then
+    echo "--- red tests"
+    grep -h '^\(FAILED\|ERROR\) ' "$work"/shard-*.log || echo "(none named: see the logs)"
+fi
+echo "lab-macos.sh: $total tests, $skipped skipped, $bad of $shards shards red, $seconds s"
+if [ "$bad" -gt 0 ]; then
+    echo "lab-macos.sh: FAILED; logs and junit files in $work"
+    exit 1
+fi
+if [ -n "${KEEP:-}" ]; then
+    echo "lab-macos.sh: OK; work folder kept: $work"
+else
+    rm -rf "$work"
+    echo "lab-macos.sh: OK"
+fi

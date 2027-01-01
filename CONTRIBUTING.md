@@ -32,6 +32,16 @@ Container (Linux, `sshd -i`, no network, source mounted read-only):
 CI runs the same steps in the jobs `linux-lab` and `macos-lab`, next to `rust`, `linux-tests` and `macos-tests`; the
 single required check `check` is red unless all five jobs ended with `success`.
 
+Before a push that touches `src/` or `lab/`: run `sh scripts/check.sh` and `sh scripts/lab-macos.sh`. `scripts/check.sh`
+does not run `lab/tests`, and a fast Mac hides every wait that is right only on a fast machine. `scripts/lab-macos.sh`
+runs all files of `lab/tests` as the `macos-tests` job does (shards by `lab/shard.py`, `--timeout=30`, no `tmux` in `PATH`),
+but under `taskpolicy -b` (background priority: the slow machine), and ends with the counts; exit 1 when a shard is red
+or ran no test. `sh scripts/lab-macos.sh lab/tests/test_x.py` runs only the files you name. A new or changed lab test
+runs 20 times in a row under `taskpolicy -b` with no red: `for i in $(seq 20); do taskpolicy -b uv run pytest
+-p no:cacheprovider --timeout=30 lab/tests/test_x.py -k name || break; done`. Wait for an end mark that the typed line does
+not contain, or for a state; never for a loose prompt pattern (`$ `, `[$%] `) and never for a time, unless the time is
+what the test measures (then say why and keep a margin).
+
 ### Host lab: real systems as hosts
 
 The host lab runs `shld` against real Linux systems, each in a container without a network: Debian 12 and 13, Ubuntu
