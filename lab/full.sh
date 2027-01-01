@@ -9,9 +9,11 @@
 # same runs with --server inetd, --network none, source mounted read-only). Never both at the same time. Then the host
 # lab (lab/hostlab.py): the images (hosts-build, the only step besides the Linux build that uses the network), the real
 # systems (hosts, H1) and what a session leaves on the host (residue, R1) beside each other, each with fewer workers,
-# and at last the login time (latency, L1), which measures time and runs alone. The names of the steps and their order
-# are in lab/result.py (STEPS). The screens step on the Mac needs tmux, vim and less: the preflight refuses without them
-# and names the tool. The host lab needs docker; its data goes to `sshield-hosts` in $TMPDIR.
+# the login time (latency, L1), which measures time and runs alone, then N1 in the container (network: no socket call
+# of the tool but AF_UNIX) and at last L2 (throughput: 200 MB through a local sshd), which measures time too and runs
+# alone. The names of the steps and their order are in lab/result.py (STEPS). The screens step on the Mac needs tmux,
+# vim and less: the preflight refuses without them and names the tool. The host lab needs docker; its data goes to
+# `sshield-hosts` in $TMPDIR.
 # Refuses to start with uncommitted changes (modified, staged or untracked files; ignored files do not count)
 # and with less than 50 GiB free. It takes the tree hash before the first step; if the tree is not clean and the
 # same after the last step, it writes no result and exits 1. If the CPU wait script exists it runs first; it is looked up at
@@ -181,6 +183,8 @@ start_step hosts "$py" lab/hosts.py --parallel 3
 start_step residue "$py" lab/residue.py --parallel 2
 await_steps hosts residue
 run_step latency "$py" lab/latency.py
+run_step network docker_run python3 -m pytest -p no:cacheprovider --timeout=120 lab/tests/test_network.py
+run_step throughput "$py" lab/throughput.py
 
 # The steps ran for minutes: a commit, `git add` or edit in that time means the result would describe a tree that no
 # step tested.

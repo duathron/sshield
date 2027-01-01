@@ -47,12 +47,15 @@ STEPS = (
     "hosts",  # H1: lab/hosts.py, eight real systems and the one without bash
     "residue",  # R1: lab/residue.py, what a session leaves on the host
     "latency",  # L1: lab/latency.py, runs alone
+    "network",  # N1: lab/tests/test_network.py in the container: no socket call of the tool but AF_UNIX
+    "throughput",  # L2: lab/throughput.py, 200 MB through a local sshd; measures time, so it is the last and runs alone
 )
 # Lists of earlier runs. A result file of one of them stays valid for `check PART`; a result file that a change adds or
 # edits (`check-changed`) must hold the current list.
 LEGACY_STEPS = (
     ("mac-run", "mac-matrix", "linux-build", "linux-run", "linux-matrix"),
     STEPS[:15],  # T1: the lab without the host lab
+    STEPS[:19],  # T2: the lab before the steps of the record (N1, L2)
 )
 PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
