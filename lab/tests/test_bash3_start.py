@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 import test_rc as rc
-from pty_host import IMAGE, Host, ask, host_env, leave, start
+from pty_host import IMAGE, Host, host_env, leave, start
 from test_rc import case_for
 from test_rc import session as session_
 from test_shsu import session as shsu_session
@@ -291,8 +291,8 @@ def test_the_real_tool_ends_no_history_with_status_2_and_the_reason_on_a_pipe_wi
 
 
 # The descriptors that a shell has open, by looking at each number: no program is started, so none is in the list that
-# is not the shell's.
-FDS = 'i=0; while [ $i -le 70 ]; do [ -e /dev/fd/$i ] && printf "FD<%s>" $i; i=$((i+1)); done; echo'
+# is not the shell's. The list ends with `FD<end>`, which the typed line does not contain.
+FDS = 'i=0; while [ $i -le 70 ]; do [ -e /dev/fd/$i ] && printf "FD<%s>" $i; i=$((i+1)); done; printf "FD<%s>\\n" end'
 PLAIN_PROMPT = rb"(?:P> |[$%] )"
 # The process substitutions of bash 3.2 leave their own descriptors 63 and 62 (ends of pipes that were read to their
 # end) in the shell that `exec` makes: the start of 189acd0 had them too (measured: {0, 1, 2, 62, 63} in the second
@@ -304,11 +304,18 @@ def fds_of(answer: str) -> set[int]:
     return {int(n) for n in re.findall(r"FD<([0-9]+)>", answer)}
 
 
+def fds_seen(host: Host) -> set[int]:
+    """Type the line and read up to the end of the list. Not up to a prompt: zsh breaks the typed line at the right edge
+    with a blank, and a `$` there looks like a prompt (`$ `), so the list was empty for some lengths of the prompt."""
+    host.send(FDS.encode() + b"\r")
+    return fds_of(host.expect(b"FD<end>").decode(errors="replace"))
+
+
 def fds_of_plain(tmp: Path, argv: list[str], prompt: bytes) -> set[int]:
     """The same list for a shell that the tool has not touched: the reference of the tests below."""
     with Host(argv, host_env(tmp, argv[0], PS1="P> "), tmp) as host:
         host.expect_re(prompt, 10)
-        found = fds_of(ask(host, FDS, prompt=prompt))
+        found = fds_seen(host)
         host.send(b"exit\r")
         host.finish()
     return found
@@ -339,7 +346,7 @@ def test_the_first_shell_has_no_descriptor_open_that_a_plain_bash_has_not(
 ):
     late = Late(tmp_path, mode)
     with session_(case_for(*options), env=late.env, share=(tmp_path,)) as s:
-        found = fds_of(ask(s.host, FDS))
+        found = fds_seen(s.host)
         leave(s.host)
     assert found - BASH_OWN == plain_bash_fds(tmp_path), found
 
@@ -364,10 +371,12 @@ def test_the_plain_session_after_a_refusal_has_only_the_descriptors_that_sshd_ga
     case = case_for()
     # The login shell is zsh: an interactive `sh -l` (bash on macOS) did not show the descriptor in a trial, so it would
     # hide a leak.
-    with session_(case, env=late.env, ready=False, share=(tmp_path,), shell="zsh") as s:  # noqa: S604
+    # The prompt has a fixed length, one of those where a `$` of the typed line is at the right edge (see `fds_seen`).
+    files = {".zshrc": "PS1='" + "x" * 45 + "%# '\n"}
+    with session_(case, files=files, env=late.env, ready=False, share=(tmp_path,), shell="zsh") as s:  # noqa: S604
         s.host.expect(f"\x01SHD:{case.ready}:NO:pipe\x01".encode(), 15)
         s.host.expect_re(PLAIN_PROMPT, 10)
-        found = fds_of(ask(s.host, FDS, prompt=PLAIN_PROMPT))
+        found = fds_seen(s.host)
         s.host.send(b"exit 0\r")
         assert s.host.finish() == 0
     (tmp_path / "ref").mkdir()
