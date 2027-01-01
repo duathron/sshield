@@ -144,3 +144,38 @@ def test_a_directory_without_test_files_is_an_error(tmp_path: Path) -> None:
     p = run_shard("1/2", "--dir", str(tmp_path))
     assert p.returncode == 1
     assert p.stdout == ""
+
+
+def test_the_exclusive_files_exist() -> None:
+    """A renamed or removed file would leave a stale name in the list, and the macOS runs would not notice."""
+    assert set(shard.EXCLUSIVE) <= set(shard.test_files(TESTS))
+
+
+def dealt(count: int, only: str) -> list[str]:
+    got: list[str] = []
+    for k in range(1, count + 1):
+        p = run_shard(f"{k}/{count}", "--dir", str(TESTS), "--only", only)
+        assert p.returncode == 0, p.stderr
+        got += [Path(line).name for line in p.stdout.splitlines()]
+    return got
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
+def test_shared_shards_and_the_exclusive_files_cover_every_file_once(count: int) -> None:
+    """How the macOS jobs of CI and scripts/lab-macos.sh deal: N shared shards plus the one group of exclusive files."""
+    got = dealt(count, "shared") + dealt(1, "exclusive")
+    assert sorted(got) == shard.test_files(TESTS)
+    assert sorted(dealt(1, "exclusive")) == sorted(shard.EXCLUSIVE)
+
+
+def test_null_control_the_shared_shards_alone_miss_the_exclusive_files() -> None:
+    """Without the exclusive group the coverage check above must fail: it names every exclusive file as missing."""
+    names = shard.test_files(TESTS)
+    problems = shard.coverage_problems([dealt(3, "shared")], names)
+    assert sorted(problems) == sorted(f"missing: {n}" for n in shard.EXCLUSIVE)
+
+
+def test_null_control_shared_and_all_files_together_deal_the_exclusive_files_twice() -> None:
+    names = shard.test_files(TESTS)
+    problems = shard.coverage_problems([shard.select(names, None), dealt(2, "shared")], names)
+    assert problems and all(p.startswith("twice: ") for p in problems)

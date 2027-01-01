@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "scripts" / "check.sh").read_text(encoding="utf-8")
@@ -160,15 +159,23 @@ def test_unreadable_junit_says_so(tmp_path: Path, xml: str) -> None:
 # --- the lab test jobs run the same count: a lab/tests module that ends the process must make the step red
 
 
-def shipped_lab_step(job: str) -> str:
-    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    runs = [s["run"] for s in wf["jobs"][job]["steps"] if "pytest" in s.get("run", "")]
-    assert len(runs) == 1, runs
-    return runs[0]
+def shipped_linux_command() -> str:
+    """The command that runs inside the container for a shard: the quoted script of `shard)` in scripts/ci-linux.sh."""
+    text = (ROOT / "scripts" / "ci-linux.sh").read_text(encoding="utf-8")
+    body = text.split("\nshard)\n", 1)[1].split(";;", 1)[0]
+    tokens = shlex.split(body.replace("\\\n", " "))  # docker run ... sshield-lab sh -c '<script>'
+    return tokens[tokens.index("sshield-lab") + 3]
+
+
+def shim(path: Path, body: str) -> None:
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")  # a script, not a symlink: a venv python needs its path
+    path.chmod(0o755)
 
 
 def run_lab_step(job: str, tmp_path: Path, test_module: str) -> subprocess.CompletedProcess[str]:
-    """Run the command of the shipped step in a scratch tree; only the tool paths are swapped for local ones."""
+    """Run the shipped command of the job in a scratch tree; only the tools are swapped for local ones. The macOS job
+    runs the whole of scripts/lab-macos.sh (with shims for `uv`, `cargo` and `uname`, and with the probe as the one
+    shared file and a trivial exclusive file), the Linux job the script of its container."""
     (tmp_path / "lab" / "tests").mkdir(parents=True)
     (tmp_path / "lab" / "tests" / "test_probe.py").write_text(test_module, encoding="utf-8")
     (tmp_path / "scripts").mkdir()
@@ -176,25 +183,28 @@ def run_lab_step(job: str, tmp_path: Path, test_module: str) -> subprocess.Compl
     shutil.copy(ROOT / "lab" / "shard.py", tmp_path / "lab" / "shard.py")  # the step asks it for the files of its shard
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    shim = bin_dir / "python3"  # a script, not a symlink: a venv python must keep its own path to find its packages
-    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
-    shim.chmod(0o755)
+    shim(bin_dir / "python3", f'exec {shlex.quote(sys.executable)} "$@"')
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "RUNNER_TEMP": str(tmp_path),
         "PYTHONDONTWRITEBYTECODE": "1",
         "SHARD": "1/1",  # the shard of the real step comes from the matrix; here the one shard holds the probe
+        "PYTEST_ARGS": "",
     }
-    step = shipped_lab_step(job)
     if job == "macos-tests":
-        script = step.replace("uv run pytest", "python3 -m pytest")
+        # The one exclusive file the real list names, so that both groups of the script have a file.
+        (tmp_path / "lab" / "tests" / "test_server.py").write_text(HEALTHY, encoding="utf-8")
+        shutil.copy(ROOT / "scripts" / "lab-macos.sh", tmp_path / "scripts" / "lab-macos.sh")
+        (tmp_path / ".venv" / "bin").mkdir(parents=True)
+        shim(tmp_path / ".venv" / "bin" / "python", f'exec {shlex.quote(sys.executable)} "$@"')
+        shim(bin_dir / "uv", "exit 0")
+        shim(bin_dir / "cargo", "echo built")
+        shim(bin_dir / "uname", "echo Darwin")  # the script refuses other systems; this row runs on Linux too
+        env["SHARDS"] = "1"
+        argv = ["sh", str(tmp_path / "scripts" / "lab-macos.sh")]
     else:
-        tokens = shlex.split(step.replace("\\\n", " "))  # docker run ... sshield-lab sh -c '<script>'
-        inner = tokens[tokens.index("sshield-lab") + 3]
-        script = inner.replace("/tmp/junit.xml", str(tmp_path / "junit.xml"))  # noqa: S108  # the container path
-    return subprocess.run(
-        ["sh", "-e", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False
-    )
+        argv = ["sh", "-e", "-c", shipped_linux_command().replace("/tmp/junit.xml", str(tmp_path / "junit.xml"))]  # noqa: S108
+    return subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90, check=False)
 
 
 HOLLOW = "import os\n\nos._exit(0)\n"
@@ -205,7 +215,7 @@ HEALTHY = "def test_one():\n    assert True\n"
 def test_a_lab_test_module_that_ends_the_process_makes_the_step_red(job: str, tmp_path: Path) -> None:
     p = run_lab_step(job, tmp_path, HOLLOW)
     assert p.returncode != 0, p.stdout + p.stderr
-    assert "junit unreadable" in p.stderr, p.stdout + p.stderr
+    assert "junit unreadable" in p.stdout + p.stderr, p.stdout + p.stderr
 
 
 @pytest.mark.parametrize("job", ["linux-tests", "macos-tests"])
@@ -213,3 +223,15 @@ def test_null_control_a_healthy_lab_test_module_makes_the_step_green(job: str, t
     p = run_lab_step(job, tmp_path, HEALTHY)
     assert p.returncode == 0, p.stdout + p.stderr
     assert "junit: tests=1 skipped=0 failures+errors=0" in p.stdout
+
+
+FAILING = "def test_one():\n    assert False\n"
+
+
+@pytest.mark.parametrize("job", ["linux-tests", "macos-tests"])
+def test_a_failing_lab_test_makes_the_step_red_also_when_the_other_group_is_green(job: str, tmp_path: Path) -> None:
+    """On macOS the probe is the shared worker and the trivial exclusive file runs after it: its green result must not
+    hide the red worker. (The healthy row above is the null control: the same tree with a passing probe is green.)"""
+    p = run_lab_step(job, tmp_path, FAILING)
+    assert p.returncode != 0, p.stdout + p.stderr
+    assert "assert False" in p.stdout + p.stderr

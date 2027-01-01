@@ -14,7 +14,9 @@
 # full run that way takes more than half an hour.
 # Ends with a summary; exit code 1 when a shard is red or ran no test, 2 when the run could not start.
 #
-# Environment: SHARDS (default 3 as in CI; with --slow the number of efficiency cores, 2 on most Apple-silicon Macs).
+# Environment: SHARDS (default 3; with --slow the number of efficiency cores, 2 on most Apple-silicon Macs; the macOS
+# test job of CI sets its own). ONLY=shared runs the shards without the files that need the machine alone, ONLY=exclusive
+# only those files (the two legs of the macOS test job of CI, each on a machine of its own).
 # KEEP=1 keeps the work folder (logs, junit files) also when everything is green. PYTEST_ARGS adds arguments to each
 # pytest call. An interrupt (Ctrl-C, TERM) ends the process groups of the shards that still run and the processes below
 # them, nothing else. A process that left its shard completely (its own session, parent 1: a daemon such as an `sshd`
@@ -43,6 +45,12 @@ else
     shards=${SHARDS:-3}
     policy=""
 fi
+only=${ONLY:-all}
+case $only in all | shared | exclusive) ;; *)
+    echo "lab-macos.sh: ONLY must be shared or exclusive" >&2
+    exit 2
+    ;;
+esac
 case $shards in '' | *[!0-9]* | 0)
     echo "lab-macos.sh: SHARDS must be a positive number" >&2
     exit 2
@@ -125,16 +133,26 @@ step cargo-build cargo build --locked
 tail -n 1 "$work/cargo-build.log"
 py=$repo/.venv/bin/python
 
-# The files of each shard: all of lab/tests (lab/shard.py), or the files given, dealt one by one.
+# The files of each shard. Files that look at the process table of the whole machine (lab/shard.py, EXCLUSIVE, the one
+# list) cannot run next to the other shards: on CI every job has a machine of its own. Measured: next to the others, 10 of
+# their tests were red. They run alone, after the shards, as the shard number $last. Without arguments the shards get
+# the other files of lab/tests (lab/shard.py --only shared) and the last one the exclusive files; with files given, they
+# are dealt one by one and the exclusive ones among them move to the last.
+last=$((shards + 1))
+: >"$work/files-$last"
 if [ "$#" -eq 0 ]; then
     k=1
     while [ "$k" -le "$shards" ]; do
-        python3 -I lab/shard.py "$k/$shards" >"$work/files-$k" || {
+        python3 -I lab/shard.py "$k/$shards" --only shared >"$work/files-$k" || {
             echo "lab-macos.sh: lab/shard.py failed for shard $k/$shards" >&2
             exit 2
         }
         k=$((k + 1))
     done
+    python3 -I lab/shard.py 1/1 --only exclusive >"$work/files-$last" || {
+        echo "lab-macos.sh: lab/shard.py failed for the exclusive files" >&2
+        exit 2
+    }
     # Each test file in exactly one shard: the lists together are the files of the folder, with no name twice.
     ls lab/tests/test_*.py lab/tests/*_test.py 2>/dev/null | sed 's|.*/||' | sort -u >"$work/expected"
     cat "$work"/files-* | sed 's|.*/||' | sort >"$work/dealt"
@@ -145,6 +163,8 @@ if [ "$#" -eq 0 ]; then
     fi
 else
     [ "$#" -lt "$shards" ] && shards=$#
+    last=$((shards + 1))
+    : >"$work/files-$last"
     k=1
     while [ "$k" -le "$shards" ]; do
         : >"$work/files-$k"
@@ -159,25 +179,31 @@ else
         echo "$f" >>"$work/files-$((i % shards + 1))"
         i=$((i + 1))
     done
-fi
-
-# Files that look at the process table of the whole machine (the `sshd` of every lab before and after; the attacker of
-# test_shsu_attack reads the identifier from any `sudo` on the machine) cannot run next to the other shards: on CI every
-# shard has a machine of its own. Measured: next to the others, 10 of their tests were red. They run alone, after the shards.
-exclusive="test_run.py test_server.py test_session_killed.py test_shsu_attack.py"
-last=$((shards + 1))
-: >"$work/files-$last"
-k=1
-while [ "$k" -le "$shards" ]; do
-    for f in $(cat "$work/files-$k"); do
-        case " $exclusive " in
-        *" ${f##*/} "*) echo "$f" >>"$work/files-$last" ;;
-        *) echo "$f" >>"$work/files-$k.new" ;;
-        esac
+    exclusive=$(python3 -I lab/shard.py 1/1 --only exclusive | sed 's|.*/||' | tr '\n' ' ')
+    k=1
+    while [ "$k" -le "$shards" ]; do
+        : >"$work/files-$k.new"
+        for f in $(cat "$work/files-$k"); do
+            case " $exclusive " in
+            *" ${f##*/} "*) echo "$f" >>"$work/files-$last" ;;
+            *) echo "$f" >>"$work/files-$k.new" ;;
+            esac
+        done
+        mv "$work/files-$k.new" "$work/files-$k"
+        k=$((k + 1))
     done
-    mv "$work/files-$k.new" "$work/files-$k" 2>/dev/null || : >"$work/files-$k"
-    k=$((k + 1))
-done
+fi
+# ONLY=shared or ONLY=exclusive (the two macOS test jobs of CI): the other group is dealt, checked and then not run.
+case $only in
+shared) : >"$work/files-$last" ;;
+exclusive)
+    k=1
+    while [ "$k" -le "$shards" ]; do
+        : >"$work/files-$k"
+        k=$((k + 1))
+    done
+    ;;
+esac
 
 echo "lab-macos.sh: $shards shards, then the files that need the machine alone, work folder $work"
 begin=$(date +%s)
@@ -248,6 +274,8 @@ while [ "$k" -le "$last" ]; do
         bad=$((bad + 1))
     fi
     echo "shard $k: $state (pytest exit $rc) $line"
+    # The end of the log of a red shard: the job of CI has no other way to show why.
+    [ "$state" = ok ] || tail -n 60 "$work/shard-$k.log"
     t=$(echo "$line" | sed -n 's/^junit: tests=\([0-9]*\) skipped=\([0-9]*\).*/\1 \2/p')
     if [ -n "$t" ]; then
         total=$((total + ${t% *}))

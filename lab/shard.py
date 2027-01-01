@@ -1,6 +1,7 @@
 """Split the lab tests into shards that run in parallel jobs.
 
-    python3 -I lab/shard.py K/N [--dir lab/tests]    print the test files of shard K of N, one per line
+    python3 -I lab/shard.py K/N [--dir lab/tests] [--only shared|exclusive]
+                                                     print the test files of shard K of N, one per line
 
 The split is by test file: every test file of the directory (`test_*.py`, `*_test.py`) goes into exactly one shard.
 The files are dealt out by weight, heaviest first, each to the shard with the least weight so far (ties: the lowest
@@ -54,12 +55,25 @@ WEIGHTS: dict[str, int] = {
     "test_source_rules.py": 1,
 }
 DEFAULT_WEIGHT = 30
+# Files that look at the process table of the whole machine (the `sshd` of every lab before and after; the attacker of
+# test_shsu_attack reads the identifier from any `sudo` on the machine). On a Mac they cannot run next to other test
+# files, so `--only exclusive` gives them and `--only shared` the rest; the macOS runs (scripts/lab-macos.sh, the macOS
+# jobs of CI) take both lists from here. In a container every run has its own process table, so the Linux runs deal
+# all files without `--only`. This is the one list.
+EXCLUSIVE = ("test_run.py", "test_server.py", "test_session_killed.py", "test_shsu_attack.py")
 SPEC = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 
 
 def test_files(directory: Path) -> list[str]:
     """The names of the test files of `directory`, sorted: what pytest collects by default."""
     return sorted({p.name for pattern in ("test_*.py", "*_test.py") for p in directory.glob(pattern) if p.is_file()})
+
+
+def select(names: list[str], only: str | None) -> list[str]:
+    """`names` without filter, or only the exclusive files, or only the others."""
+    if only is None:
+        return names
+    return [n for n in names if (n in EXCLUSIVE) == (only == "exclusive")]
 
 
 def split(names: list[str], count: int, weights: dict[str, int] | None = None) -> list[list[str]]:
@@ -87,6 +101,11 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="shard.py")
     ap.add_argument("spec", help="K/N: shard K of N (K from 1)")
     ap.add_argument("--dir", default=str(Path(__file__).resolve().parent / "tests"))
+    ap.add_argument(
+        "--only",
+        choices=("shared", "exclusive"),
+        help="deal only the files that may run next to others (shared) or only those that need the machine alone",
+    )
     args = ap.parse_args(argv)
     m = SPEC.match(args.spec)
     if not m or int(m.group(1)) > int(m.group(2)):
@@ -94,7 +113,7 @@ def main(argv: list[str]) -> int:
         return 2
     k, n = int(m.group(1)), int(m.group(2))
     directory = Path(args.dir)
-    names = test_files(directory)
+    names = select(test_files(directory), args.only)
     if not names:
         print(f"shard.py: no test files in {directory}", file=sys.stderr)
         return 1
