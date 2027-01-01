@@ -251,3 +251,39 @@ def test_a_second_shell_whose_pipe_is_not_filled_in_time_says_so_gives_status_1_
         # No second shell: the prompt is the one of the first shell.
         assert r.value("$BASHPID") == first
         late.set("off")
+
+
+def end_to_end(base: Path, *options: str, no_size: bool):
+    """The real tool against the real `sshd` of the lab; with `no_size` the host answers `-s` of the trial
+    with false."""
+    from test_handshake_lab import line_of, run_shld
+
+    base.mkdir(parents=True, exist_ok=True)
+    late = Late(base, None, NO_SIZE if no_size else "")
+    return line_of, run_shld(
+        base / "run",
+        *options,
+        host_env={"BASH_ENV": str(late.script)},
+        line=line_of("bash 3 cannot read its start from a pipe") if no_size and not options else None,
+        drive=not options,
+    )
+
+
+@needs_bash3
+def test_the_real_tool_gives_a_plain_session_with_the_reason_on_a_pipe_with_no_size(tmp_path: Path):
+    line_of, run = end_to_end(tmp_path, no_size=True)
+    assert run.result == ("exited", 7), run.screen
+    assert line_of("bash 3 cannot read its start from a pipe").decode().strip() in run.screen
+    # Null control: the same host with a pipe that has a size gets the prompt of the tool and no such line.
+    _, good = end_to_end(tmp_path / "good", no_size=False)
+    assert good.prompt and good.result == ("exited", 7), good.screen
+    assert "cannot read its start from a pipe" not in good.screen
+
+
+@needs_bash3
+def test_the_real_tool_ends_no_history_with_status_2_and_the_reason_on_a_pipe_with_no_size(tmp_path: Path):
+    _, run = end_to_end(tmp_path, "--no-history", no_size=True)
+    assert run.result == ("exited", 2), run.screen
+    msg = "shld: --no-history cannot be kept on this host: bash 3 cannot read its start from a pipe"
+    msg += "; no session was opened"
+    assert msg in run.screen
