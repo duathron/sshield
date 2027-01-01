@@ -210,26 +210,28 @@ fn a_key_that_another_case_has_binds_but_default_and_an_unknown_key_never_do() {
     let elsewhere = |others: &[OtherCase], offered: Option<Offered>| {
         decide(&this, others, "web01", offered.as_ref()).elsewhere
     };
+    let held = |case: &str, host: &str| Elsewhere {
+        case: case.to_string(),
+        host: host.to_string(),
+    };
     let a = Some(key("ssh-ed25519", 'A'));
     // Null control: a case that is not `default` binds, all of them are named, in order.
     assert_eq!(
         elsewhere(&[beta.clone(), acme.clone()], a.clone()),
-        vec!["acme".to_string(), "beta".to_string()]
+        vec![held("acme", "web01"), held("beta", "web01")]
     );
     // The case `default` never binds.
     let default = other("default", &[("web01", "ssh-ed25519", 'A')]);
     assert!(elsewhere(std::slice::from_ref(&default), a.clone()).is_empty());
     assert_eq!(
         elsewhere(&[default, acme.clone()], a.clone()),
-        vec!["acme".to_string()]
+        vec![held("acme", "web01")]
     );
     // An unknown key never binds.
     assert!(elsewhere(std::slice::from_ref(&acme), None).is_empty());
-    // Another fingerprint, another type or another host does not belong to the case.
+    // Another fingerprint or another type does not belong to the case.
     assert!(elsewhere(std::slice::from_ref(&acme), Some(key("ssh-ed25519", 'B'))).is_empty());
     assert!(elsewhere(std::slice::from_ref(&acme), Some(key("ssh-rsa", 'A'))).is_empty());
-    let web02 = other("acme", &[("web02", "ssh-ed25519", 'A')]);
-    assert!(elsewhere(std::slice::from_ref(&web02), a.clone()).is_empty());
     // A key that this case knows belongs to it: no question.
     let mine = case_file(&[("web01", "ssh-ed25519", 'A')]);
     let d = decide(&mine, std::slice::from_ref(&acme), "web01", a.as_ref());
@@ -238,14 +240,82 @@ fn a_key_that_another_case_has_binds_but_default_and_an_unknown_key_never_do() {
     let changed = case_file(&[("web01", "ssh-ed25519", 'Z')]);
     let d = decide(&changed, std::slice::from_ref(&acme), "web01", a.as_ref());
     assert!(matches!(d.state, State::Changed { .. }));
-    assert_eq!(d.elsewhere, vec!["acme".to_string()]);
+    assert_eq!(d.elsewhere, vec![held("acme", "web01")]);
     let rsa = case_file(&[("web01", "ssh-rsa", 'Z')]);
     let d = decide(&rsa, std::slice::from_ref(&acme), "web01", a.as_ref());
     assert!(matches!(d.state, State::OtherType { .. }));
-    assert_eq!(d.elsewhere, vec!["acme".to_string()]);
+    assert_eq!(d.elsewhere, vec![held("acme", "web01")]);
     // The name of the host has no case here either.
     let d = decide(&this, std::slice::from_ref(&acme), "WEB01", a.as_ref());
-    assert_eq!(d.elsewhere, vec!["acme".to_string()]);
+    assert_eq!(d.elsewhere, vec![held("acme", "web01")]);
+}
+
+#[test]
+fn a_key_binds_to_a_case_under_whatever_name_the_host_has_there() {
+    let this = CaseFile::empty();
+    let held = |case: &str, host: &str| Elsewhere {
+        case: case.to_string(),
+        host: host.to_string(),
+    };
+    let a = key("ssh-ed25519", 'A');
+    let elsewhere =
+        |others: &[OtherCase], host: &str| decide(&this, others, host, Some(&a)).elsewhere;
+    // The customer host is known as web01 in acme and is reached by its address in beta.
+    let acme = other("acme", &[("web01", "ssh-ed25519", 'A')]);
+    let d = decide(&this, std::slice::from_ref(&acme), "10.0.0.5", Some(&a));
+    assert_eq!(d.state, State::New);
+    assert_eq!(d.elsewhere, vec![held("acme", "web01")]);
+    // Null control: the same host under the same name in the case gives the same answer about the case.
+    assert_eq!(
+        elsewhere(std::slice::from_ref(&acme), "web01"),
+        vec![held("acme", "web01")]
+    );
+    // Another key under the same name there does not bind.
+    let other_key = other("acme", &[("10.0.0.5", "ssh-ed25519", 'B')]);
+    assert!(elsewhere(std::slice::from_ref(&other_key), "10.0.0.5").is_empty());
+    // The same key only in `default` does not bind, under any name.
+    let default = other("default", &[("web01", "ssh-ed25519", 'A')]);
+    assert!(elsewhere(std::slice::from_ref(&default), "10.0.0.5").is_empty());
+    // The same key of another type does not bind.
+    let rsa = other("acme", &[("web01", "ssh-rsa", 'A')]);
+    assert!(elsewhere(std::slice::from_ref(&rsa), "10.0.0.5").is_empty());
+    // Several hosts with the key in one case: the name of the target if it is there, else the first in order.
+    let many = other(
+        "acme",
+        &[
+            ("web01", "ssh-ed25519", 'A'),
+            ("web02", "ssh-ed25519", 'A'),
+            ("zzz", "ssh-ed25519", 'A'),
+            ("aaa", "ssh-ed25519", 'B'),
+        ],
+    );
+    assert_eq!(
+        elsewhere(std::slice::from_ref(&many), "web02"),
+        vec![held("acme", "web02")]
+    );
+    assert_eq!(
+        elsewhere(std::slice::from_ref(&many), "zzz"),
+        vec![held("acme", "zzz")]
+    );
+    assert_eq!(
+        elsewhere(std::slice::from_ref(&many), "10.0.0.5"),
+        vec![held("acme", "web01")]
+    );
+    // Several cases: each with its own name, in order of the cases.
+    let beta = other("beta", &[("db7", "ssh-ed25519", 'A')]);
+    assert_eq!(
+        elsewhere(&[beta, acme.clone()], "10.0.0.5"),
+        vec![held("acme", "web01"), held("beta", "db7")]
+    );
+    // The own case does not ask about a case: it is not among the others, and what it knows under another name
+    // is no reason for a question.
+    let mine = case_file(&[("web02", "ssh-ed25519", 'A')]);
+    let d = decide(&mine, &[], "10.0.0.5", Some(&a));
+    assert_eq!((d.state, d.elsewhere), (State::New, Vec::new()));
+    // A key that the own case knows under the name of the target asks nothing even if another case has it too.
+    let mine = case_file(&[("10.0.0.5", "ssh-ed25519", 'A')]);
+    let d = decide(&mine, std::slice::from_ref(&acme), "10.0.0.5", Some(&a));
+    assert_eq!((d.state, d.elsewhere), (State::Known, Vec::new()));
 }
 
 #[test]
@@ -272,21 +342,57 @@ fn the_states_have_the_names_of_the_record() {
 #[test]
 fn the_question_names_both_cases_and_nothing_of_the_host_raw() {
     let this = name("beta");
-    let d = |elsewhere: &[&str]| Decision {
+    let d = |elsewhere: &[(&str, &str)]| Decision {
         state: State::New,
-        elsewhere: elsewhere.iter().map(|c| (*c).to_string()).collect(),
+        elsewhere: elsewhere
+            .iter()
+            .map(|(case, host)| Elsewhere {
+                case: (*case).to_string(),
+                host: (*host).to_string(),
+            })
+            .collect(),
     };
     assert_eq!(
-        binding_question("web01", &d(&["acme-0142"]), &this).as_deref(),
+        binding_question("web01", &d(&[("acme-0142", "web01")]), &this).as_deref(),
         Some("web01 belongs to case acme-0142. Continue in case beta? [y/N]")
     );
     // Several cases: the first is named (they are in order).
     assert_eq!(
-        binding_question("web01", &d(&["acme-0142", "zeta"]), &this).as_deref(),
+        binding_question(
+            "web01",
+            &d(&[("acme-0142", "web01"), ("zeta", "web01")]),
+            &this
+        )
+        .as_deref(),
         Some("web01 belongs to case acme-0142. Continue in case beta? [y/N]")
     );
+    // Another name in the other case: both names are said.
+    assert_eq!(
+        binding_question("10.0.0.5", &d(&[("acme-0142", "web01")]), &this).as_deref(),
+        Some("10.0.0.5 has the host key of web01 in case acme-0142. Continue in case beta? [y/N]")
+    );
+    // The name of a host has no case.
+    assert_eq!(
+        binding_question("WEB01", &d(&[("acme-0142", "web01")]), &this).as_deref(),
+        Some("WEB01 belongs to case acme-0142. Continue in case beta? [y/N]")
+    );
     assert_eq!(binding_question("web01", &d(&[]), &this), None);
-    let odd = binding_question("web\u{1b}[31m\u{202e}01", &d(&["acme"]), &this).unwrap();
+    let odd = binding_question("web\u{1b}[31m\u{202e}01", &d(&[("acme", "web01")]), &this).unwrap();
+    assert!(
+        !odd.contains('\u{1b}') && !odd.contains('\u{202e}'),
+        "{odd:?}"
+    );
+    assert!(
+        odd.contains("\\x1b") && odd.contains("\\u{202e}"),
+        "{odd:?}"
+    );
+    // The name in the other case is made safe too.
+    let odd = binding_question(
+        "10.0.0.5",
+        &d(&[("acme", "web\u{1b}[31m\u{202e}01")]),
+        &this,
+    )
+    .unwrap();
     assert!(
         !odd.contains('\u{1b}') && !odd.contains('\u{202e}'),
         "{odd:?}"

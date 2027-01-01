@@ -135,12 +135,19 @@ impl State {
     }
 }
 
+/// Another case that holds the key that is offered, and the name of the host under which it holds it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub case: String,
+    pub host: String,
+}
+
 /// The decision about a key: what the case knows, and which other cases (not `default`) hold this very key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub state: State,
-    /// In order of their names. Empty for a key that the case knows and for an unknown key.
-    pub elsewhere: Vec<String>,
+    /// In order of the names of the cases. Empty for a key that the case knows and for an unknown key.
+    pub elsewhere: Vec<Elsewhere>,
 }
 
 fn entry<'a>(file: &'a CaseFile, host: &str, key_type: &str) -> Option<&'a Seen> {
@@ -175,21 +182,37 @@ pub fn decide(
             None => State::New,
         },
     };
-    let mut elsewhere: Vec<String> = if state == State::Known {
+    let mut elsewhere: Vec<Elsewhere> = if state == State::Known {
         Vec::new()
     } else {
         others
             .iter()
             .filter(|case| case.name != CaseName::DEFAULT)
-            .filter(|case| {
-                entry(&case.file, &host, &offered.key_type)
-                    .is_some_and(|seen| seen.fingerprint == offered.fingerprint)
+            .filter_map(|case| {
+                holder(&case.file, &host, offered).map(|held| Elsewhere {
+                    case: case.name.clone(),
+                    host: held.to_string(),
+                })
             })
-            .map(|case| case.name.clone())
             .collect()
     };
-    elsewhere.sort();
+    elsewhere.sort_by(|a, b| a.case.cmp(&b.case));
     Decision { state, elsewhere }
+}
+
+/// The name under which the case holds this key (same type, same fingerprint): `host` if the case holds it under that
+/// name, else the first name in order. The key belongs to the case whatever the host is called.
+fn holder<'a>(file: &'a CaseFile, host: &str, offered: &Offered) -> Option<&'a str> {
+    let holds = |types: &BTreeMap<String, Seen>| {
+        types
+            .get(&offered.key_type)
+            .is_some_and(|seen| seen.fingerprint == offered.fingerprint)
+    };
+    file.hosts
+        .get_key_value(host)
+        .filter(|(_, types)| holds(types))
+        .or_else(|| file.hosts.iter().find(|(_, types)| holds(types)))
+        .map(|(name, _)| name.as_str())
 }
 
 /// Why a case could not be read or written.
@@ -653,12 +676,18 @@ pub fn explanation(host: &str, decision: &Decision, offered: &Offered) -> Option
 }
 
 /// The question when the key belongs to another case: `web01 belongs to case acme-0142. Continue in case beta? [y/N]`.
-/// `None` when it belongs to no other case. With several cases the first (in order) is named.
+/// When the other case knows the key under another name it says both: `10.0.0.5 has the host key of web01 in case
+/// acme-0142. Continue in case beta? [y/N]`. `None` when it belongs to no other case. With several cases the first (in
+/// order) is named.
 pub fn binding_question(host: &str, decision: &Decision, case: &CaseName) -> Option<String> {
     let other = decision.elsewhere.first()?;
-    Some(one(&format!(
-        "{host} belongs to case {other}. Continue in case {case}? [y/N]"
-    )))
+    let (name, held) = (&other.case, &other.host);
+    let text = if held.eq_ignore_ascii_case(host) {
+        format!("{host} belongs to case {name}. Continue in case {case}? [y/N]")
+    } else {
+        format!("{host} has the host key of {held} in case {name}. Continue in case {case}? [y/N]")
+    };
+    Some(one(&text))
 }
 
 #[cfg(test)]
