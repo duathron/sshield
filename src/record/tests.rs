@@ -2335,8 +2335,11 @@ fn the_free_space_is_looked_at_after_a_megabyte_and_a_stop_leaves_the_index_empt
     }
     let dir = r.dir().to_path_buf();
     let sealed = r.seal(end_event());
-    assert_eq!(fs::metadata(dir.join(RAW)).unwrap().len(), 16 * 64 << 10);
-    assert_eq!(sealed.dropped, (total - (16 * 64 << 10)) as u64);
+    assert_eq!(
+        fs::metadata(dir.join(RAW)).unwrap().len(),
+        (16 * FLUSH_BYTES) as u64
+    );
+    assert_eq!(sealed.dropped, (total - 16 * FLUSH_BYTES) as u64);
     assert_eq!(
         fs::read_to_string(dir.join(IDX)).unwrap().lines().count(),
         16
