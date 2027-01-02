@@ -1062,4 +1062,45 @@ mod tests {
             assert_eq!(closed.problem().is_some(), said, "{bytes} {errors}");
         }
     }
+    #[test]
+    fn the_user_of_a_session_is_the_user_of_the_output_of_ssh_dash_g() {
+        let sample =
+            b"host web01\nport 22\nuser alice\nhostname 10.0.0.5\nidentityfile ~/.ssh/id_ed25519\n";
+        assert_eq!(config_user(Some(sample)), "alice");
+        // Null controls: no output of `ssh -G`, and an output that has no user line.
+        assert_eq!(config_user(None), "");
+        assert_eq!(config_user(Some(b"host web01\nport 22\n")), "");
+        // A user that is no UTF-8 is written with the replacement character.
+        assert_eq!(config_user(Some(b"user al\xffce\n")), "al\u{fffd}ce");
+    }
+
+    #[test]
+    fn a_command_is_placed_where_the_output_ended_when_the_user_pressed_enter() {
+        let mut rig = rig();
+        let first = rig.prompt(1, 0);
+        let second = rig.prompt(2, 0);
+        // Ten bytes reached the record before the reader of the marks saw any: the places are those of the record.
+        rig.recorder.output(&[b'x'; 10], rig.t0);
+        rig.out(&first, 0);
+        rig.typed(b"\r", 1);
+        rig.out(&second, 2);
+        // The first command is in the file as soon as its prompt came, not when the session ends.
+        assert_eq!(of_type(&lines(rig.recorder.dir()), "cmd").len(), 1);
+        rig.typed(b"\r", 3);
+        let third = rig.prompt(3, 0);
+        rig.out(&third, 4);
+        assert_eq!(of_type(&lines(rig.recorder.dir()), "cmd").len(), 2);
+        let (dir, events, base) = rig.sealed();
+        let cmds = of_type(&events, "cmd");
+        assert_eq!(cmds.len(), 2, "{events:?}");
+        // The place is in `stream.raw`: after the first prompt, and after the second.
+        let (l1, l2) = (first.len() as u64, second.len() as u64);
+        assert_eq!(cmds[0]["off"], 10 + l1);
+        assert_eq!(cmds[1]["off"], 10 + l1 + l2);
+        assert_eq!(
+            std::fs::metadata(dir.join("stream.raw")).unwrap().len(),
+            10 + l1 + l2 + third.len() as u64
+        );
+        tidy(&base);
+    }
 }
