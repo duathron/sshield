@@ -210,6 +210,13 @@ pub fn tcsetattr(fd: Fd, t: &Termios) -> io::Result<()> {
     restarting(|| check(unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &t.0) })).map(|_| ())
 }
 
+/// Throw away what was typed on the terminal and not yet read (`TCIFLUSH`): an answer to a question must be typed after the
+/// question.
+pub fn flush_input(fd: Fd) -> io::Result<()> {
+    // SAFETY: tcflush takes a descriptor and an int and no pointer.
+    check(unsafe { libc::tcflush(fd, libc::TCIFLUSH) }).map(|_| ())
+}
+
 #[derive(Clone, Copy)]
 pub struct Winsize(libc::winsize);
 

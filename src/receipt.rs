@@ -28,6 +28,8 @@ pub struct Facts<'a> {
     /// The shell of the tool came up on the host (the handshake saw `UP`). Only then is it known that the programs of the
     /// start command ran; before that they were asked for.
     pub up: bool,
+    /// Why no host key was read (a line of the tool), when it was not.
+    pub hostkey: Option<&'a str>,
     /// The record as it was closed; `None` with `--no-record`.
     pub record: Option<&'a Closed>,
 }
@@ -123,6 +125,7 @@ fn lines(f: &Facts) -> Vec<Line> {
     out.push(line("host", "sshield files: none written by design"));
     out.push(line("", "sshield processes: not checked"));
     out.extend(visible(f));
+    out.extend(f.hostkey.map(|text| warning("hostkey", one(text))));
     out.extend(record(f));
     out
 }
@@ -324,6 +327,7 @@ mod tests {
                 modes,
                 shsu,
                 up: true,
+                hostkey: None,
                 record,
             },
             color,
@@ -347,6 +351,7 @@ mod tests {
                 modes,
                 shsu,
                 up: false,
+                hostkey: None,
                 record: Some(&closed(Some([0xab; 32]), 0, 0)),
             },
             color,
@@ -538,6 +543,7 @@ mod tests {
                 modes: &Modes::default(),
                 shsu: 0,
                 up: true,
+                hostkey: None,
                 record: None,
             },
             false,
@@ -748,6 +754,7 @@ mod tests {
                 modes: &modes,
                 shsu: 0,
                 up: true,
+                hostkey: None,
                 record: None,
             },
             false,
@@ -934,6 +941,7 @@ mod tests {
                 modes: &modes,
                 shsu: 0,
                 up: true,
+                hostkey: None,
                 record: None,
             },
             false,
@@ -982,6 +990,7 @@ mod tests {
                     modes: &modes,
                     shsu: 0,
                     up: true,
+                    hostkey: None,
                     record: Some(&closed(Some([0xab; 32]), 0, 0)),
                 });
                 0
@@ -993,5 +1002,29 @@ mod tests {
             plain(&Modes::default())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_host_key_that_was_not_read_is_a_warning_line_and_otherwise_there_is_no_line() {
+        let modes = Modes::default();
+        let with = |hostkey| {
+            text(
+                &Facts {
+                    host: "web01",
+                    duration: Duration::from_secs(1),
+                    commands: 1,
+                    coverage: &Coverage::Full,
+                    modes: &modes,
+                    shsu: 0,
+                    up: true,
+                    hostkey,
+                    record: None,
+                },
+                false,
+            )
+        };
+        assert!(!with(None).contains("hostkey"));
+        let said = with(Some("host key not read: x\u{1b}[31m"));
+        assert!(said.contains("hostkey  host key not read: x"), "{said}");
+        assert!(!said.contains('\u{1b}'), "a text is made safe");
     }
 }
