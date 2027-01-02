@@ -600,6 +600,27 @@ fn an_input_that_ends_or_runs_on_is_no_answer() {
 }
 
 #[test]
+fn a_line_that_is_too_long_is_read_to_its_end_and_the_next_line_stays() {
+    for end in [b'\n', b'\r'] {
+        let mut input = std::iter::repeat_n(b'a', ANSWER_MAX + 50)
+            .chain([end])
+            .chain(*b"ls\n");
+        let mut taken = 0;
+        let line = read_line(|| {
+            taken += 1;
+            input.next()
+        });
+        assert_eq!(line, None);
+        assert_eq!(
+            taken,
+            ANSWER_MAX + 51,
+            "up to and with the line end, not a byte further"
+        );
+        assert_eq!(input.collect::<Vec<_>>(), b"ls\n", "the next line stays");
+    }
+}
+
+#[test]
 fn the_texts_of_the_end_say_what_was_declined() {
     assert_eq!(KEY_DECLINED, "host key not confirmed");
     assert_eq!(CASE_DECLINED, "case not confirmed");

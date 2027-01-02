@@ -125,6 +125,26 @@ def test_every_answer_but_a_clear_yes_ends_the_connection_and_remembers_nothing(
         assert end_of(tmp_path)["reason"] == KEY_DECLINED and end_of(tmp_path)["status"] == 255
 
 
+def test_an_answer_that_is_too_long_is_no_and_its_rest_does_not_reach_the_shell(tmp_path):
+    with real_run(tmp_path, STAY) as lb:
+        old, _ = other_fingerprint(tmp_path)
+        seeded = seed_case(tmp_path, "default", "lab", old)
+        before = seeded.read_bytes()
+        cfg = good_config(lb, tmp_path)
+        script = '"$0" -F "$1" "$2"; echo "@RC$?@"; read -r line; echo "@LINE:$line@"'
+        argv = ["sh", "-c", script, shld(), str(cfg), lb.host]
+        with Session(tmp_path, "", argv=argv) as s:
+            assert s.expect(QUESTION, WAIT), screen(s)
+            s.type(b"y" * 300 + b"LEAKMARK\r")
+            assert s.expect(b"@RC255@", WAIT), screen(s)
+            s.type(b"next\r")
+            assert s.expect(b"@LINE:next@", WAIT), screen(s)
+            assert "@UP@" not in screen(s)
+        assert seeded.read_bytes() == before
+        assert sessions(lb) == 0
+        assert end_of(tmp_path)["reason"] == KEY_DECLINED
+
+
 @pytest.mark.parametrize("how", ["sigterm", "sighup", "ctrl-c"])
 def test_a_signal_during_the_question_is_no_answer_and_the_record_does_not_say_no(tmp_path, how):
     with real_run(tmp_path, STAY) as lb:

@@ -296,28 +296,32 @@ fn next_byte() -> Option<u8> {
         if pty::killed().is_some() {
             return None;
         }
-        match sys::read_once(sys::STDIN, &mut byte) {
-            Ok(Some(1)) => return Some(byte[0]),
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) => {
-                let mut wait = [sys::interest(sys::STDIN, libc::POLLIN)];
-                if sys::poll(&mut wait, LOOK_EVERY_MS).is_err() {
-                    return None;
-                }
-            }
+        // Wait first, and read only when there is something to read: a read that blocks would not see a signal that
+        // came after the look above.
+        let mut wait = [sys::interest(sys::STDIN, libc::POLLIN)];
+        match sys::poll(&mut wait, LOOK_EVERY_MS) {
+            Ok(0) => {}
+            Ok(_) => match sys::read_once(sys::STDIN, &mut byte) {
+                Ok(Some(1)) => return Some(byte[0]),
+                Ok(Some(_)) | Err(_) => return None,
+                Ok(None) => {}
+            },
+            Err(_) => return None,
         }
     }
 }
 
 /// The line up to the line end (Enter is `\n`, or `\r` on a terminal that is not in line mode). `None` when the input
-/// ends before that, or the line is longer than `ANSWER_MAX`.
+/// ends before that, or the line is longer than `ANSWER_MAX`: then the rest of that line is read and thrown away, so
+/// that it does not reach the shell. Lines after it stay, as with `ssh`.
 fn read_line(mut next: impl FnMut() -> Option<u8>) -> Option<Vec<u8>> {
     let mut line = Vec::new();
+    let mut too_long = false;
     loop {
         match next()? {
-            b'\n' | b'\r' => return Some(line),
+            b'\n' | b'\r' => return (!too_long).then_some(line),
             byte if line.len() < ANSWER_MAX => line.push(byte),
-            _ => return None,
+            _ => too_long = true,
         }
     }
 }
