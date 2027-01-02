@@ -2582,3 +2582,44 @@ fn a_store_below_a_file_is_refused_with_the_reason_and_a_folder_that_is_there_is
     assert!(private_dir_as(&folder, me()).is_ok());
     assert!(private_dir_as(&folder, me()).is_ok());
 }
+
+#[test]
+fn a_floor_of_one_byte_on_a_disk_with_room_stops_nothing() {
+    let base = Base::new();
+    let mut r = rec_with(
+        &base,
+        Limits {
+            min_free: 1,
+            ..lim()
+        },
+    );
+    let t0 = r.started;
+    r.event(start_event(), SystemTime::now());
+    let block = vec![9u8; FLUSH_BYTES];
+    for i in 0..40 {
+        r.output(&block, t0 + Duration::from_millis(i));
+    }
+    let dir = r.dir().to_path_buf();
+    let sealed = r.seal(end_event());
+    assert_eq!((sealed.dropped, sealed.errors), (0, 0));
+    assert_eq!(
+        fs::metadata(dir.join(RAW)).unwrap().len(),
+        (40 * FLUSH_BYTES) as u64
+    );
+    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    // Null control: a floor that no disk can meet stops the same output at the first look at the disk.
+    let base = Base::new();
+    let mut r = rec_with(
+        &base,
+        Limits {
+            min_free: u64::MAX,
+            ..lim()
+        },
+    );
+    let t0 = r.started;
+    r.event(start_event(), SystemTime::now());
+    for i in 0..40 {
+        r.output(&block, t0 + Duration::from_millis(i));
+    }
+    assert!(r.seal(end_event()).dropped > 0);
+}
