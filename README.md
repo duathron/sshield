@@ -344,11 +344,13 @@ it: keep it separately).
   reads them from its input and nothing announces them. The record then has `timeline: gap` with a `cause`, and the receipt
   says `timeline: may be incomplete`. A line that was typed ahead and whose prompt comes is a command with its text and
   `start_source: ahead`: its start is the end of the prompt before it, so it is not exact. An Enter that came while a command
-  ran is counted as typed ahead in such a shell even when it answered a program (a password); a line that you then type at a
-  clean prompt settles it. What is not seen: a line that you type while a command runs that was itself typed ahead (on the
-  wire it looks like a line at a clean prompt); in a shell with `C` marks, lines typed during a command whose marks then stop
-  for good (`PS1` changed in the same paste); a mark that is lost on the way (the reader does not lose marks, a broken or
-  forged stream does).
+  ran is counted as typed ahead in such a shell even when it answered a program (a password). The first key that you press
+  after the next prompt tells the two apart: when the shell had found a line in its input it writes it to the screen again
+  with a line feed right after the prompt, so the line is taken as a command and your key counts as one more line typed
+  ahead; when no line feed came, nothing was waiting and the Enters settle (Ctrl-D and every other key do the same). What
+  is not seen: a key of yours that arrives between the prompt and that line feed; in a shell with `C` marks, lines typed
+  during a command whose marks then stop for good (`PS1` changed in the same paste); a mark that is lost on the way (the
+  reader does not lose marks, a broken or forged stream does).
 - Control sequences of the host are not filtered yet: they act on your terminal as they do with plain `ssh`. The filter
   comes with T3b.
 - If the disk under the store hangs (a network drive), the session hangs with it. Keep the store on a local disk.

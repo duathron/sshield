@@ -57,6 +57,9 @@ def test_the_last_command_typed_before_its_prompt_is_in_the_record_or_the_timeli
     end = end_of(events)
     assert end["commands"] == len(cmds(events))
     assert end["timeline"]["state"] != "full" or len(cmds(events)) == 2, (brief(cmds(events)), end["timeline"])
+    # Where `full` is expected: the second line is read at the prompt, its line feed says so (bash before 4.4) or its
+    # `C` does (bash 4.4 or later). An implementation that always says gap does not pass.
+    assert end["timeline"]["state"] == "full" and len(cmds(events)) == 2, (brief(cmds(events)), end["timeline"])
 
 
 def test_a_command_in_the_middle_typed_before_its_prompt_has_its_text_and_a_range_with_its_output(tmp_path: Path):
@@ -73,3 +76,53 @@ def test_a_command_in_the_middle_typed_before_its_prompt_has_its_text_and_a_rang
     assert b"B-48" in raw[second["off"] : second["off"] + second["len"]], second
     assert second["start_source"] in ("mark", "ahead"), second
     assert len(found) == 3, found
+    assert end["timeline"]["state"] == "full", end["timeline"]
+
+
+def run_steps(tmp_path: Path, steps: list[tuple[bytes, bytes | None]], status: int) -> tuple[list[dict], dict]:
+    """Each step types its bytes in one write and then waits for a text (None: for the next prompt, empty: for nothing).
+    The last step is the one that ends the shell."""
+    with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
+        assert expect_prompt(s, WAIT_REAL), s.received
+        for data, wait in steps:
+            s.type(data)
+            if wait == b"":
+                continue
+            ok = expect_prompt(s, WAIT_REAL) if wait is None else s.expect(wait, 20)
+            assert ok, s.received
+        assert s.end(20) == ("exited", status), s.received
+    events = read_events(the_session(tmp_path))
+    return events, end_of(events)
+
+
+def test_exit_typed_while_a_line_typed_ahead_runs_is_the_third_command_and_the_timeline_is_full(tmp_path: Path):
+    """Truth: 3 commands. `A` and `B` in one write, `exit 4` typed while `B` runs (bash 3.2 and 4.2 said `full`, 2)."""
+    steps = [
+        (b"sleep 1; echo A-$((6*7))\rsleep 2; echo B-$((6*8))\r", b"A-42"),
+        (b"exit 4\r", b""),
+    ]
+    events, end = run_steps(tmp_path, steps, 4)
+    assert len(cmds(events)) == 3 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
+
+
+def test_an_answer_to_a_program_and_then_ctrl_d_is_full(tmp_path: Path):
+    for name, first, wait in (
+        # The prompt of `read` is built from two parts, so that the echo of the command line does not hold it.
+        ("read", b"read -p 'go'\">\" x\r", b"go>"),
+        ("silent", b"read -s -p 'pw'\">\" x\r", b"pw>"),
+    ):
+        sub = tmp_path / name
+        sub.mkdir()
+        events, end = run_steps(sub, [(first, wait), (b"abc\r", None), (b"\x04", b"")], 0)
+        assert len(cmds(events)) == 1 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
+
+
+def test_cat_with_three_lines_and_ctrl_d_and_then_ctrl_d_is_full(tmp_path: Path):
+    steps = [
+        (b"echo ready-$((6*7)); cat\r", b"ready-42"),
+        (b"a\rb\rc\r", b"a\r\nb\r\nc\r\na\r\nb\r\nc\r\n"),
+        (b"\x04", None),
+        (b"\x04", b""),
+    ]
+    events, end = run_steps(tmp_path, steps, 0)
+    assert len(cmds(events)) == 1 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])

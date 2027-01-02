@@ -201,3 +201,21 @@ def test_the_marks_of_a_bash_of_an_image_and_the_reader_agree_also_for_a_long_se
     assert not [e["text"] for e in events if e["type"] == "warn"], "a normal session has no warning"
     assert b"133;" not in STATUS.sub(b"", seen) and b"7711;" not in seen
     assert next(e for e in events if e["type"] == "end")["timeline"] == {"state": "full"}
+
+
+def test_shsu_with_a_password_and_the_shell_ended_by_ctrl_d_is_full_and_the_password_is_no_line(tmp_path: Path):
+    """The Enter of the password is typed while `shsu` runs, and the new shell starts with a clean prompt: it must not
+    count as a line typed ahead there. Ctrl-D ends the new shell, the next prompt is the old one."""
+    with session(tmp_path) as r:
+        r.say("echo one")
+        r.into("shsu")
+        r.say("echo two")
+        r.type(b"\x04")
+        assert r.prompt(15), r.s.received[r.s.mark :]
+        r.say("echo three")
+    events = read_events(the_session(tmp_path / "run"))
+    found = cmds(events)
+    said = [c["text"] for c in found if c["text"] and c["text"].startswith("echo")]
+    assert said == ["echo one", "echo two", "echo three"], said
+    end = next(e for e in events if e["type"] == "end")
+    assert end["timeline"] == {"state": "full"}, (end, [(c["text"], c["level"]) for c in found])

@@ -3,9 +3,12 @@
 //! way) and the number of commands that really ran is known. It must hold: `Full` means that the number in the record
 //! is the real one.
 //!
-//! What the simulation does not make, and the timeline does not see either (a residual named in `README.md`): a line
-//! that the user types while a command runs that was itself typed ahead. Nothing on the wire tells that line from one
-//! at a clean prompt.
+//! The wire of a shell before bash 4.4 is simulated with its echo: when the shell reads a line at its prompt it writes a
+//! line feed (`tl.line_feed()`), for a line typed ahead right after `B`, for a line of the user after the key. After an
+//! answer to a program nothing comes after `B` until the user types (a key, Ctrl-D too).
+//!
+//! What the simulation does not make, and the timeline does not see either (a residual named in `README.md`): a key of
+//! the user that arrives between `B` and the echo of a line that waits.
 
 use std::collections::VecDeque;
 use std::time::{Duration, UNIX_EPOCH};
@@ -51,6 +54,8 @@ pub struct World {
     pub answers: bool,
     /// The session may end at any moment (killed), not only after `exit` or at a prompt.
     pub kill: bool,
+    /// The shell writes a line feed when it reads a line from its input (readline does). Off: a null control.
+    pub echo: bool,
 }
 
 #[derive(Debug)]
@@ -146,9 +151,6 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
     let mut buffer: VecDeque<(Line, bool)> = VecDeque::new();
     let mut p = 1_u64;
     let mut real = 0_u64;
-    // The residual: from the moment the shell reads a line that was typed ahead until the next `D`, an Enter of the user
-    // looks like one at a clean prompt. The simulation does not make it.
-    let mut window = false;
     let mut silenced = false;
     // An empty line was read and its prompt is not drawn yet: the record has the line open, and ends in it, for a moment.
     let mut empty_read = false;
@@ -160,6 +162,11 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
         let idle = matches!(sh, Sh::Waiting) && buffer.is_empty();
         // Natural end: every line is typed and read, the shell waits at its prompt.
         if !w.kill && next_user >= lines.len() && idle {
+            // The user ends the session at the prompt with Ctrl-D, or just stops.
+            if rng.percent(50) {
+                clock += 1;
+                tl.key(false, off, t(clock));
+            }
             break;
         }
         // The session ends at any moment but one: between the Enter and the read of the line, which takes no time.
@@ -177,7 +184,8 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
             silenced = true;
         }
         let pick = rng.below(100);
-        let burst_allowed = !window && !(matches!(sh, Sh::Waiting) && !buffer.is_empty());
+        // The residual: a key between `B` and the echo of a line that waits.
+        let burst_allowed = !(matches!(sh, Sh::Waiting) && !buffer.is_empty());
         if pick < 40 && next_user < lines.len() && burst_allowed {
             for _ in 0..1 + rng.below(3) {
                 if next_user >= lines.len() {
@@ -191,27 +199,29 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
             }
             continue;
         }
-        if pick < 48 && w.answers && !window && matches!(sh, Sh::Running(_)) {
+        if pick < 48 && w.answers && matches!(sh, Sh::Running(_)) {
             clock += 1;
             tl.enter(off, t(clock));
             continue;
         }
-        let mut emit =
-            |m: Mark, rng: &mut Rng, tl: &mut Timeline, window: &mut bool, sure: bool| {
-                if silenced || (!sure && rng.percent(w.lose)) {
-                    return;
-                }
-                off += 10;
-                clock += 1;
-                if matches!(m.kind, Kind::Done { .. }) {
-                    *window = false;
-                }
-                let _ = tl.mark(m, off, t(clock));
-            };
+        if pick < 56 && burst_allowed {
+            // A key that is no Enter (a letter, Tab, an arrow): no line.
+            clock += 1;
+            tl.key(false, off, t(clock));
+            continue;
+        }
+        let mut emit = |m: Mark, rng: &mut Rng, tl: &mut Timeline, sure: bool| {
+            if silenced || (!sure && rng.percent(w.lose)) {
+                return;
+            }
+            off += 10;
+            clock += 1;
+            let _ = tl.mark(m, off, t(clock));
+        };
         sh = match sh {
             Sh::Prompting(mut queue) => {
                 if let Some(m) = queue.pop_front() {
-                    emit(m, &mut rng, &mut tl, &mut window, false);
+                    emit(m, &mut rng, &mut tl, false);
                 }
                 if queue.is_empty() {
                     empty_read = false;
@@ -222,13 +232,17 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
             }
             Sh::Waiting => match buffer.pop_front() {
                 None => Sh::Waiting,
-                Some((Line::Empty, ahead)) => {
-                    window = ahead;
+                Some((Line::Empty, _)) => {
+                    if w.echo {
+                        tl.line_feed();
+                    }
                     empty_read = true;
                     Sh::Prompting(prompt(w, p, false))
                 }
                 Some((line, ahead)) => {
-                    window = ahead;
+                    if w.echo {
+                        tl.line_feed();
+                    }
                     real += 1;
                     if w.with_c {
                         let start = plain(
@@ -240,7 +254,7 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
                         );
                         // The `C` of a line typed ahead in a shell with `C` is the one mark whose loss leaves nothing behind when the
                         // session ends in that command: the wire does not lose marks, a broken or forged stream does.
-                        emit(start, &mut rng, &mut tl, &mut window, ahead);
+                        emit(start, &mut rng, &mut tl, ahead);
                     }
                     if line == Line::Exit {
                         Sh::Gone
@@ -272,6 +286,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: false,
         kill: false,
+        echo: true,
     },
     World {
         with_c: false,
@@ -279,6 +294,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: false,
         kill: false,
+        echo: true,
     },
     World {
         with_c: true,
@@ -286,6 +302,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: false,
         kill: true,
+        echo: true,
     },
     World {
         with_c: false,
@@ -293,6 +310,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: false,
         kill: true,
+        echo: true,
     },
     World {
         with_c: true,
@@ -300,6 +318,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: true,
         kill: true,
+        echo: true,
     },
     World {
         with_c: false,
@@ -307,6 +326,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: true,
         kill: true,
+        echo: true,
     },
     World {
         with_c: true,
@@ -314,6 +334,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: false,
         kill: true,
+        echo: true,
     },
     World {
         with_c: false,
@@ -321,6 +342,7 @@ const WORLDS: [World; 12] = [
         silence: false,
         answers: false,
         kill: true,
+        echo: true,
     },
     World {
         with_c: true,
@@ -328,6 +350,7 @@ const WORLDS: [World; 12] = [
         silence: true,
         answers: false,
         kill: true,
+        echo: true,
     },
     World {
         with_c: false,
@@ -335,6 +358,7 @@ const WORLDS: [World; 12] = [
         silence: true,
         answers: false,
         kill: true,
+        echo: true,
     },
     World {
         with_c: true,
@@ -342,6 +366,7 @@ const WORLDS: [World; 12] = [
         silence: true,
         answers: true,
         kill: true,
+        echo: true,
     },
     World {
         with_c: false,
@@ -349,6 +374,7 @@ const WORLDS: [World; 12] = [
         silence: true,
         answers: true,
         kill: true,
+        echo: true,
     },
 ];
 
@@ -401,6 +427,7 @@ fn in_a_shell_with_c_marks_lines_of_the_user_alone_never_make_a_gap_and_every_co
         silence: false,
         answers: false,
         kill: false,
+        echo: true,
     };
     for seed in 0..SEEDS {
         let o = simulate(seed, w);
@@ -410,24 +437,32 @@ fn in_a_shell_with_c_marks_lines_of_the_user_alone_never_make_a_gap_and_every_co
 }
 
 #[test]
-fn in_a_shell_without_c_marks_every_line_is_in_the_record_or_the_timeline_says_that_it_may_not_be()
-{
-    let w = World {
+fn in_a_shell_without_c_marks_every_line_is_in_the_record_and_without_the_echo_the_test_sees_the_difference()
+ {
+    let mut w = World {
         with_c: false,
         lose: 0,
         silence: false,
         answers: false,
-        kill: false,
+        kill: true,
+        echo: true,
     };
-    let mut ahead = 0_u32;
+    let (mut typed_ahead_runs, mut wrong_without_echo) = (0_u32, 0_u32);
     for seed in 0..SEEDS {
         let o = simulate(seed, w);
         if o.coverage == Coverage::Full {
             assert_eq!(o.recorded, o.real, "seed {seed}");
-        } else {
-            ahead += 1;
+        }
+        typed_ahead_runs += u32::from(matches!(o.coverage, Coverage::Gap { .. }));
+    }
+    // Null control: without the echo the same sessions are a gap or a wrong `full`.
+    w.echo = false;
+    for seed in 0..SEEDS {
+        let o = simulate(seed, w);
+        if o.coverage == Coverage::Full && o.recorded != o.real {
+            wrong_without_echo += 1;
         }
     }
-    // Null control: typed-ahead lines do occur in these runs, and they are said.
-    assert!(ahead > 200, "{ahead}");
+    assert!(typed_ahead_runs > 100, "gaps {typed_ahead_runs}");
+    assert!(wrong_without_echo > 100, "wrong {wrong_without_echo}");
 }

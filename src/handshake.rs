@@ -968,6 +968,13 @@ impl Handshake {
         }
     }
 
+    /// Text of the output (not a mark): a line feed in it, while the timeline waits for the first key after a prompt.
+    fn line_feed_in(&mut self, text: &[u8]) {
+        if self.timeline.wants_line_feed() && text.contains(&b'\n') {
+            self.timeline.line_feed();
+        }
+    }
+
     fn warn(&mut self, text: &str, now: Instant) {
         let wall = self.wall(now);
         let events = self.timeline.warn(text);
@@ -1397,12 +1404,16 @@ impl Hook for Handshake {
             return;
         }
         if self.marks.passes(data) {
+            self.line_feed_in(data);
             turn.terminal.extend_from_slice(data);
             return;
         }
         for piece in self.marks.scan(data, now, at) {
             match piece {
-                Piece::Text(text) => turn.terminal.extend_from_slice(&text),
+                Piece::Text(text) => {
+                    self.line_feed_in(&text);
+                    turn.terminal.extend_from_slice(&text);
+                }
                 Piece::Mark(source, event, off) => {
                     self.mark_off = off;
                     self.on_event(source, event, now, turn);
@@ -1429,9 +1440,8 @@ impl Hook for Handshake {
                     _ => false,
                 };
                 self.after_cr = *byte == b'\r';
-                if enter {
-                    self.timeline.enter(self.raw_pos, wall);
-                }
+                // Every key, not only Enter: the first key after a prompt says whether lines typed ahead are waiting.
+                self.timeline.key(enter, self.raw_pos, wall);
             }
         }
         if self.holding {

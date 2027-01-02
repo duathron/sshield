@@ -23,6 +23,7 @@ user `lab` and root), at the same time on all hosts:
   ignoreboth (H2) `HISTCONTROL=ignoreboth`, a command twice and one with a leading space: text `null` for the last two
   ahead      (H3) two lines in one write, the second typed before its prompt: both in the record, the timeline full,
              the second with `start_source` `ahead` on bash before 4.4
+  ahead-exit (H4) the same, and `exit 0` typed while the second runs: three commands in the record, the timeline full
 
 The system without bash (Alpine) gets one check, `plain`: the session is the plain one of the login shell, with one
 line of the tool, and `exit 7` comes back. Locale: each system gets a locale of its own that has UTF-8; a system that
@@ -74,6 +75,7 @@ CHECKS = (
     "timeline",
     "ignoreboth",
     "ahead",
+    "ahead-exit",
     "ir",
     "no-history",
     "tmux",
@@ -828,6 +830,18 @@ def check_ahead(cx: Ctx, second: str = "echo ah-two") -> list[str]:
     return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=(1,))
 
 
+def check_ahead_exit(cx: Ctx, second: str = "echo ah-two; sleep 2") -> list[str]:
+    """H4: two lines in ONE write, and `exit 0` typed while the second runs. Three commands ran, and the record has
+    three with the timeline full (on bash 4.2 it said `full` with two: the Enter of `exit` looked like one at a clean
+    prompt). `second`: what the control types (another text than the check wants)."""
+    home = home_of(cx.user)
+    steps = [("echo ah-one; sleep 1\r" + second, lambda s: "ah-two" in s.lines)]
+    events, problems = typed_timeline(cx, "HISTCONTROL=\n", steps)
+    wants = [Want("echo ah-one; sleep 1", 0, home), Want("echo ah-two; sleep 2", 0, home)]
+    # Before bash 4.4 the `exit` was in the input of the shell as well when its prompt came: it starts as `ahead`.
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=(1, 2))
+
+
 # --- one host --------------------------------------------------------------------------------------------------------
 
 
@@ -867,6 +881,7 @@ def check_host(
                         out["timeline"] = check_timeline(cx)
                         out["ignoreboth"] = check_ignoreboth(cx)
                         out["ahead"] = check_ahead(cx)
+                        out["ahead-exit"] = check_ahead_exit(cx)
                     elif mode == "ir":
                         out["ir"] = check_ir(cx)
                     else:
@@ -1014,6 +1029,7 @@ def controls() -> dict[str, list[str]]:
         out["timeline: a third command that does not fail"] = red(check_timeline, bare, "true")
         out["ignoreboth: a shell without the setting"] = red(check_ignoreboth, bare, False)
         out["ahead: another text of the second line"] = red(check_ahead, bare, "echo ah-two; :")
+        out["ahead-exit: another text of the second line"] = red(check_ahead_exit, bare, "echo ah-two; sleep 2; :")
     return out
 
 
