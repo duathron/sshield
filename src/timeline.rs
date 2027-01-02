@@ -1052,6 +1052,31 @@ mod tests {
     }
 
     #[test]
+    fn a_second_enter_after_a_paste_is_still_a_line_that_may_wait_until_the_prompt_answers_it() {
+        // The paste and Enter, then one Enter more: a line typed ahead or an empty one. A pasted `C` is not its answer.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(2, 2, "echo b"));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        // The prompt that is drawn again (an empty line) answers it: full.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(2, 2, "echo b"));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+    }
+
+    #[test]
     fn a_pasted_line_that_the_history_did_not_keep_has_no_text_and_the_next_one_has_its_own() {
         // HISTCONTROL=ignoredups: the second line is the first again, `history 1` still says entry 1.
         let mut s = Shell::new();
