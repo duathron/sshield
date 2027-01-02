@@ -249,7 +249,39 @@ def accepted_row(step: str, target: str, ref: list[Cell]) -> list[Cell] | None:
     return ([(char, ref[0][1]) for char in "Shared c"] + ref[1:])[: len(ref)]
 
 
+SESSION_LINE = re.compile(r"shld  \S+  case \S+  (recording|not recorded \(--no-record\))")
+RECEIPT_START = re.compile(r"shld {5}\S+  \d\d:\d\d:\d\d  .*")
+CLIENT_STATUS = re.compile(r"client status \d+")
+
+
+def without_lines_of_shld(step: str, target: str, got: Screen) -> Screen:
+    """The second accepted difference (product decision): `shld` prints its own lines, which plain `ssh` does not. At
+    the step `login` it is one line before the session (host, case, whether it is recorded); at the step `exit` it is
+    the receipt, from its first line (`shld`, user, duration) up to the line of the client status that the lab prints
+    after the client ends. Everything after those lines stands lower by their number. The screen without them, with
+    their rows given back at the bottom and the cursor higher by their number, is what the reference is compared with.
+    A first row or a receipt that does not look like that stays as it is, and so stays a difference."""
+    lines = got.lines
+    if target != "shld" or not lines:
+        return got
+    if step == "login" and SESSION_LINE.fullmatch(lines[0]):
+        first, end = 0, 1
+    elif step == "exit":
+        starts = [n for n, line in enumerate(lines) if RECEIPT_START.fullmatch(line)]
+        ends = [n for n, line in enumerate(lines) if CLIENT_STATUS.fullmatch(line)]
+        if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0]:
+            return got
+        first, end = starts[0], ends[0]
+    else:
+        return got
+    x, y, *rest = got.cursor.split(" ")
+    blank = [(" ", ())] * len(got.cells[0])
+    cells = got.cells[:first] + got.cells[end:] + [blank] * (end - first)
+    return Screen(cells, " ".join([x, str(int(y) - (end - first)), *rest]))
+
+
 def differences(step: str, ref: Screen, got: Screen, target: str = "") -> list[str]:
+    got = without_lines_of_shld(step, target, got)
     out = []
     if len(ref.cells) != len(got.cells):
         out.append(f"step {step}: {len(ref.cells)} rows in the reference, {len(got.cells)} in the target")
