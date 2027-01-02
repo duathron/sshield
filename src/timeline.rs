@@ -1740,6 +1740,42 @@ mod tests {
     }
 
     #[test]
+    fn keys_before_the_enter_or_before_the_c_of_a_command_do_not_hold_back_the_answer_of_an_empty_line()
+     {
+        // A key, then the Enter that starts `one`, then one more Enter: an empty line typed ahead. The prompt drawn
+        // again for it answers it (the keys belong to the command that started), and the echo after it is no line taken.
+        let mut s = old_shell();
+        s.tl.key(false, s.off, t(290));
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "one");
+        s.send(t_mark(2, Some(1), "one"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(cmd_list(&events).is_empty(), "{events:?}");
+        assert_eq!((s.tl.commands(), coverage), (1, Coverage::Full));
+        // The same with `C`: the key comes between the Enter and the `C`.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.key(false, s.off, t(301));
+        s.tl.enter(s.off, t(302));
+        s.send(c(1, 1, "one"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(cmd_list(&events).is_empty(), "{events:?}");
+        assert_eq!((s.tl.commands(), coverage), (1, Coverage::Full));
+    }
+
+    #[test]
     fn a_line_typed_while_a_command_that_was_typed_ahead_runs_is_recorded_right() {
         // Three lines ran: `one`, `two` (typed ahead, it runs from its line feed) and `exit` (typed while `two` runs).
         // The Enter of `exit` comes after the line feed: it is one more line typed ahead, not one at a clean prompt.
