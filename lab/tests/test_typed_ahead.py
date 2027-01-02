@@ -96,9 +96,11 @@ def run_steps(tmp_path: Path, steps: list[tuple[bytes, bytes | None]], status: i
 
 
 def test_exit_typed_while_a_line_typed_ahead_runs_is_the_third_command_and_the_timeline_is_full(tmp_path: Path):
-    """Truth: 3 commands. `A` and `B` in one write, `exit 4` typed while `B` runs (bash 3.2 and 4.2 said `full`, 2)."""
+    """Truth: 3 commands. `A` and `B` in one write, `exit 4` typed while `B` runs (bash 3.2 and 4.2 said `full`, 2).
+    The test waits for the first output of `B` before it types: a key that comes between the prompt and the line feed of
+    the line taken from the input is the residual that README.md names."""
     steps = [
-        (b"sleep 1; echo A-$((6*7))\rsleep 2; echo B-$((6*8))\r", b"A-42"),
+        (b"sleep 1; echo A-$((6*7))\recho B0-$((6*7)); sleep 2; echo B-$((6*8))\r", b"B0-42"),
         (b"exit 4\r", b""),
     ]
     events, end = run_steps(tmp_path, steps, 4)
@@ -132,7 +134,7 @@ def test_a_completion_list_at_a_prompt_after_a_line_typed_ahead_never_makes_a_wr
     """`ec` and Tab Tab are typed while `B` runs: the list is written at the prompt with line feeds, and no line is
     waiting in the input. The timeline may say gap; `full` must have the three commands that ran."""
     steps = [
-        (b"sleep 1; echo A-$((6*7))\rsleep 2; echo B-$((6*8))\r", b"A-42"),
+        (b"sleep 1; echo A-$((6*7))\recho B0-$((6*7)); sleep 2; echo B-$((6*8))\r", b"B0-42"),
         (b"ec\t\t", b"B-48"),
         (b"\x15exit 3\r", b""),
     ]

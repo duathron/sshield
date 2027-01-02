@@ -108,6 +108,9 @@ struct Level {
     decided: bool,
     /// That decision: the shell took a line from its input and runs it (no `C` announces it in a shell before bash 4.4).
     taken: bool,
+    /// A key that is no Enter came since the last command started: text is on the line, or a completion list may be
+    /// drawn, and the prompt that is drawn again for it answers no Enter.
+    typed: bool,
 }
 
 impl Level {
@@ -129,6 +132,7 @@ impl Level {
             echoed: false,
             decided: false,
             taken: false,
+            typed: false,
         }
     }
 
@@ -356,10 +360,12 @@ impl Timeline {
             }
         }
         if !enter {
+            level.typed = true;
             return;
         }
         if level.phase == Phase::Editing && level.first_enter.is_none() && !level.taken {
             level.first_enter = Some((off, now));
+            level.typed = false;
             return;
         }
         self.enters = self.enters.saturating_add(1);
@@ -465,7 +471,8 @@ impl Timeline {
                 } else {
                     // A prompt drawn again answers one Enter: the line of the user, else one that was typed ahead (an
                     // empty line). The first prompt of the shell answers none.
-                    if level.booted && level.first_enter.is_none() {
+                    // Not after a key that is no Enter: a completion list draws the prompt again as well.
+                    if level.booted && level.first_enter.is_none() && !level.typed {
                         level.settle_one_ahead();
                     }
                     None
@@ -549,6 +556,7 @@ impl Timeline {
                 });
                 level.phase = Phase::Running;
                 level.first_enter = None;
+                level.typed = false;
                 level.more = false;
                 // A higher number and nothing that ran before it: the number moved for a command that nothing saw.
                 if higher && closed.is_none() {
@@ -1692,6 +1700,43 @@ mod tests {
             matches!(coverage, Coverage::Gap { enters: 1, .. }),
             "{coverage:?}"
         );
+    }
+
+    #[test]
+    fn a_completion_list_draws_the_prompt_again_and_answers_no_enter() {
+        // `one` and `two` in one write; `ec` and Tab Tab typed while `two` runs, then `exit` typed ahead. The lists draw the
+        // prompt again (the same number); that is no empty line. The line typed ahead is not lost: `exit` is recorded.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        echo(&mut s);
+        s.tl.key(false, s.off, t(310));
+        s.tl.key(false, s.off, t(311));
+        s.tl.enter(s.off, t(320));
+        old_prompt(&mut s, 2, "two");
+        for _ in 0..2 {
+            echo(&mut s);
+            s.send(t_mark(3, Some(2), "two"));
+            s.send(d(3, 0, "/"));
+            s.send(a(3, 3));
+            s.send(b(3));
+        }
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert_eq!(cmd_list(&s.events).len() + cmd_list(&events).len(), 3);
+        assert_eq!(coverage, Coverage::Full);
+        // Null control: the same redraws after an empty Enter (no key) answer the Enters that were counted.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        s.send(t_mark(2, Some(1), "one"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        assert_eq!(s.tl.commands(), 1);
     }
 
     #[test]

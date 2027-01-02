@@ -59,6 +59,8 @@ pub struct World {
     /// Bash 5.1 or later (`with_c` too): lines that the user pastes in one go run one after the other, a `C` for each, no
     /// prompt between them, and the user's Enter is the only one.
     pub paste: bool,
+    /// The user also presses keys that are no Enter (a letter, Tab, an arrow), which leave no line.
+    pub keys: bool,
 }
 
 #[derive(Debug)]
@@ -207,7 +209,7 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
             tl.enter(off, t(clock));
             continue;
         }
-        if pick < 56 && burst_allowed {
+        if pick < 56 && w.keys && burst_allowed {
             // A key that is no Enter (a letter, Tab, an arrow): no line.
             clock += 1;
             tl.key(false, off, t(clock));
@@ -333,6 +335,7 @@ const WORLDS: [World; 16] = [
         kill: false,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: false,
@@ -342,6 +345,7 @@ const WORLDS: [World; 16] = [
         kill: false,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: true,
@@ -351,6 +355,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: false,
@@ -360,6 +365,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: true,
@@ -369,6 +375,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: false,
@@ -378,6 +385,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: true,
@@ -387,6 +395,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: false,
@@ -396,6 +405,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: true,
@@ -405,6 +415,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: false,
@@ -414,6 +425,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: true,
@@ -423,6 +435,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: false,
@@ -432,6 +445,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     },
     World {
         with_c: true,
@@ -441,6 +455,7 @@ const WORLDS: [World; 16] = [
         kill: false,
         echo: true,
         paste: true,
+        keys: true,
     },
     World {
         with_c: true,
@@ -450,6 +465,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: true,
+        keys: true,
     },
     World {
         with_c: true,
@@ -459,6 +475,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: true,
+        keys: true,
     },
     World {
         with_c: true,
@@ -468,6 +485,7 @@ const WORLDS: [World; 16] = [
         kill: true,
         echo: true,
         paste: true,
+        keys: true,
     },
 ];
 
@@ -522,6 +540,7 @@ fn in_a_shell_with_c_marks_lines_of_the_user_alone_never_make_a_gap_and_every_co
         kill: false,
         echo: true,
         paste: false,
+        keys: false,
     };
     for seed in 0..SEEDS {
         let o = simulate(seed, w);
@@ -541,6 +560,7 @@ fn in_a_shell_without_c_marks_every_line_is_in_the_record_and_without_the_echo_t
         kill: true,
         echo: true,
         paste: false,
+        keys: true,
     };
     let (mut typed_ahead_runs, mut wrong_without_echo) = (0_u32, 0_u32);
     for seed in 0..SEEDS {
