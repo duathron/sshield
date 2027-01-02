@@ -12,7 +12,7 @@ import time
 import pytest
 from cases import REMOTE_COMMAND
 from real_lab import SLEEP, alive_pids, below, kill_living, real_session
-from test_session import Session, session_up
+from test_session import STUB_SHELL, Session, session_up
 
 SIGNALS = [signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGTSTP]
 
@@ -29,18 +29,21 @@ def test_a_signal_that_was_ignored_at_the_start_is_ignored_by_ssh_inside(tmp_pat
 
 
 def sh_keeps_an_ignored_sigchld() -> bool:
-    """The stand-in for `ssh` starts through `/bin/sh`; dash resets an ignored SIGCHLD, so a test that looks at the
-    stand-in proves nothing there (the record test in test_record.py and the unit tests do)."""
+    """The stand-in for `ssh` starts through `STUB_SHELL` (bash where there is one, which keeps an ignored SIGCHLD); a
+    shell that resets it (dash) would make a test that looks at the stand-in prove nothing (the record test in
+    test_record.py and the unit tests do)."""
     code = "import signal,sys; sys.exit(signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN)"
     done = subprocess.run(  # noqa: S603
-        ["/bin/sh", "-c", f'exec "$0" -c "{code}"', sys.executable],
+        [STUB_SHELL, "-c", f'exec "$0" -c "{code}"', sys.executable],
         preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN),  # noqa: PLW1509
         check=False,
     )
     return done.returncode == 1
 
 
-@pytest.mark.skipif(not sh_keeps_an_ignored_sigchld(), reason="/bin/sh resets an ignored SIGCHLD (dash)")
+@pytest.mark.skipif(
+    not sh_keeps_an_ignored_sigchld(), reason="the shell of the stand-in resets an ignored SIGCHLD (dash)"
+)
 def test_sigchld_that_was_ignored_at_the_start_is_ignored_by_ssh_inside(tmp_path):
     # The tool takes the default for itself (the kernel would reap `ssh -G` and the monitor), and `ssh` gets the
     # disposition of the caller back, as with plain `ssh`.

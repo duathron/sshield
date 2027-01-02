@@ -38,6 +38,9 @@ from stub_ssh import burst_data
 
 HERE = Path(__file__).resolve().parent
 STUB = HERE / "stub_ssh.py"
+# The stand-in for `ssh` starts through a shell. Bash keeps a signal that was ignored at its start (dash, the `/bin/sh`
+# of Debian, resets an ignored SIGCHLD), so the test of it runs on Linux too.
+STUB_SHELL = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
 JOBSHELL = HERE / "jobshell.py"
 PENDIN = getattr(termios, "PENDIN", 0)
 WAIT = 10.0
@@ -57,7 +60,7 @@ def _path_with_stub(directory: Path) -> str:
     bin_dir = directory / "bin"
     bin_dir.mkdir(exist_ok=True)
     ssh = bin_dir / "ssh"
-    ssh.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n')
+    ssh.write_text(f'#!{STUB_SHELL}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n')
     ssh.chmod(0o755)
     return f"{bin_dir}{os.pathsep}/usr/bin:/bin"
 
