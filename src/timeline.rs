@@ -165,13 +165,18 @@ impl Level {
             };
         };
         let next = cur.checked_add(1) == Some(mark.seq);
-        // A command that runs (its `C` came) is closed by the next number only: a prompt with the current number cannot
-        // come before it, so a copy of old output cannot reset what runs.
+        // Numbers never go back: a mark with a lower number (a copy of old output printed again) changes nothing. A number
+        // that is higher than expected is taken, the level goes on from there (`Timeline::mark` says that a command may be
+        // missing when it skipped one). A command that runs (its `C` came) is closed by a higher number only: a prompt
+        // with the current number cannot come before it, so a copy of old output cannot reset what runs.
+        let higher = mark.seq > cur;
         let running = self.started.is_some();
         match mark.kind {
-            Kind::Done { .. } | Kind::Prompt { .. } => next || (mark.seq == cur && !running),
+            Kind::Done { .. } | Kind::Prompt { .. } | Kind::Start { .. } => {
+                higher || (mark.seq == cur && !running)
+            }
             Kind::Text { .. } => mark.seq == cur || next,
-            Kind::More | Kind::Input | Kind::Start { .. } => mark.seq == cur && !running,
+            Kind::More | Kind::Input => mark.seq == cur && !running,
         }
     }
 
@@ -203,6 +208,9 @@ pub struct Timeline {
     /// The time of the first mark that the levels could not place (a number that did not follow, a shell that is not
     /// open): a command may have been lost with it.
     unplaced: Option<SystemTime>,
+    /// The time of the first mark with a number that skipped one or more (fewer `C` than the number moved): a command may
+    /// have been lost with it. The mark was taken, the timeline went on.
+    skipped: Option<SystemTime>,
     /// Lines typed ahead in the shells that are closed now, and not answered.
     closed_ahead: u64,
     conn_seen: bool,
@@ -245,6 +253,7 @@ impl Timeline {
             last_mark: None,
             enters: 0,
             unplaced: None,
+            skipped: None,
             closed_ahead: 0,
             conn_seen: false,
             warns: 0,
@@ -417,11 +426,15 @@ impl Timeline {
             }
             return self.warn("a mark with a number that was not expected was ignored");
         }
-        let next = level.cur.and_then(|c| c.checked_add(1)) == Some(mark.seq);
+        let higher = level.cur.is_some_and(|c| mark.seq > c);
+        let jumped = level.cur.is_some_and(|c| mark.seq > c.saturating_add(1));
         let prompt = matches!(mark.kind, Kind::Done { .. } | Kind::Prompt { .. });
         let silent = level.cur == Some(mark.seq) && matches!(mark.kind, Kind::Text { .. });
         let mut events = Vec::new();
-        if next && prompt {
+        if jumped {
+            self.skipped.get_or_insert(now);
+        }
+        if higher && prompt {
             // The next prompt of an outer shell: the shells above it are gone (their `END` was lost).
             while self.levels.len() > k + 1 {
                 events.extend(self.close_top(off, now));
@@ -441,9 +454,7 @@ impl Timeline {
         let Some(level) = self.levels.get_mut(k) else {
             return events;
         };
-        let next = level
-            .cur
-            .is_some_and(|c| c.checked_add(1) == Some(mark.seq));
+        let next = level.cur.is_some_and(|c| mark.seq > c);
         if level.cur.is_none() {
             level.cur = Some(mark.seq);
         }
@@ -510,12 +521,25 @@ impl Timeline {
                 level.phase = Phase::Editing;
             }
             Kind::Start { hist, text } => {
-                if level.started.is_some() {
-                    return self.warn("a second start of the same command was ignored");
+                // A command that still runs when the next `C` comes (bash 5.1 and later: lines pasted in one go run one
+                // after the other with no prompt between them) ended without a `D`: its status is not known. The text
+                // of the next is the history entry after that of the one before.
+                let mut closed = None;
+                let higher = level.cur.is_some_and(|c| mark.seq > c);
+                // (The same when the `C` of the line before was lost: only its Enter started it.)
+                if higher && (level.started.is_some() || level.first_enter.is_some()) {
+                    let after = level
+                        .started
+                        .as_ref()
+                        .and_then(|s| s.text.as_ref())
+                        .and_then(|(h, _)| h.map(|h| h.saturating_add(1)));
+                    closed = take_pending(level).map(|p| (p, after));
                 }
+                let before = level.dir.clone();
+                level.cur = Some(mark.seq);
                 // A line that was typed ahead announces itself with its own `C`: this one answers one Enter of those,
-                // unless it is the line that the first Enter started.
-                if level.first_enter.is_none() {
+                // unless it is the line that the first Enter started, or one of a paste (no Enter of its own).
+                if level.first_enter.is_none() && closed.is_none() {
                     level.settle_one_ahead();
                 }
                 level.started = Some(Started {
@@ -526,6 +550,16 @@ impl Timeline {
                 level.phase = Phase::Running;
                 level.first_enter = None;
                 level.more = false;
+                // A higher number and nothing that ran before it: the number moved for a command that nothing saw.
+                if higher && closed.is_none() {
+                    self.skipped.get_or_insert(now);
+                }
+                if let Some((pending, after)) = closed {
+                    events.extend(self.command(k, pending, None, Some(now), off, before));
+                    if let Some(level) = self.levels.get_mut(k) {
+                        level.prompt_hist = after;
+                    }
+                }
             }
             Kind::Text { hist, text } => {
                 level.text = Some((hist, text));
@@ -666,6 +700,12 @@ impl Timeline {
             )
         } else if let Some(at) = self.unplaced {
             gap(at, 0, Some("marks that did not fit were ignored"))
+        } else if let Some(at) = self.skipped {
+            gap(
+                at,
+                0,
+                Some("a command may be missing: the number of the marks skipped one"),
+            )
         } else if self.no_marks.is_some() {
             gap(since, 0, Some("a shell of the session cannot set marks"))
         } else {
@@ -902,28 +942,169 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_with_an_old_or_a_far_number_changes_nothing_and_warns() {
+    fn a_mark_with_an_old_or_an_equal_number_changes_nothing_and_warns() {
         let mut s = Shell::new();
         s.run(1, 1, "one", 0, "/");
         s.run(2, 2, "two", 0, "/");
         let before = cmd_list(&s.events).len();
         assert_eq!(before, 2);
-        // A copy of an earlier part of the session: C 1, D 2 (old numbers).
+        // A copy of an earlier part of the session: C 1, D 2 (old numbers), D with no number that moved on.
         s.tl.enter(s.off, t(500));
         let mut added = Vec::new();
         added.extend(s.tl.mark(c(1, 1, "echo forged"), 900, t(501)));
         added.extend(s.tl.mark(d(2, 0, "/x"), 910, t(502)));
-        added.extend(s.tl.mark(c(9, 9, "far"), 920, t(503)));
-        added.extend(s.tl.mark(d(9, 0, "/y"), 930, t(504)));
+        added.extend(s.tl.mark(d(0, 0, "/y"), 920, t(503)));
         assert_eq!(cmd_list(&added).len(), 0);
-        assert_eq!(warns(&added), 4);
+        assert_eq!(warns(&added), 3);
+        // A command that runs is closed by a higher number only: the same number cannot reset it.
+        s.send(c(3, 3, "run"));
+        let again = s.tl.mark(d(3, 0, "/z"), 930, t(504));
+        assert_eq!((cmd_list(&again).len(), warns(&again)), (0, 1));
         // The real next command is still the next one, with its own text and directory.
-        s.run(3, 3, "three", 0, "/");
+        s.send(d(4, 0, "/"));
+        s.send(a(4, 4));
+        s.send(b(4));
+        s.run(4, 4, "four", 0, "/");
         let all = s.events.clone();
         let cmds = cmd_list(&all);
-        assert_eq!(cmds.len(), 3);
-        assert_eq!(cmds[2].text.as_deref(), Some("three"));
-        assert_eq!(cmds[2].cwd.as_deref(), Some("/"));
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[2].text.as_deref(), Some("run"));
+        assert_eq!(cmds[3].text.as_deref(), Some("four"));
+        assert_eq!(cmds[3].cwd.as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn a_number_that_is_higher_than_expected_is_taken_the_level_goes_on_and_a_command_may_be_missing()
+     {
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        // The marks of commands 2 to 8 did not come: C 9, D 10.
+        s.run(9, 9, "far", 0, "/");
+        // The next command is the next one.
+        s.run(10, 10, "after", 0, "/");
+        let all = s.events.clone();
+        let texts: Vec<_> = cmd_list(&all).iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                Some("one".to_string()),
+                None,
+                None,
+                Some("after".to_string())
+            ]
+        );
+        let (_, coverage) = s.tl.finish(s.off, t(1000));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 0, .. }),
+            "{coverage:?}"
+        );
+        assert!(cause_of(&coverage).is_some_and(|c| c.contains("skipped")));
+        // Null control: numbers that follow one another are full.
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        s.run(2, 2, "two", 0, "/");
+        assert_eq!(s.tl.finish(s.off, t(1000)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn lines_pasted_in_one_go_are_a_command_each_the_one_before_ends_without_a_status_and_the_texts_are_theirs()
+     {
+        // Bash 5.1 and later: the pasted lines run one after the other, a `C` for each, no prompt between them. The
+        // Enter of the user is the only one. The numbers are 1 to 5, the `D` after the last one says 6.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        for i in 1..=5 {
+            s.send(c(i, i, &format!("echo p{i}")));
+        }
+        s.send(d(6, 0, "/"));
+        s.send(a(6, 6));
+        s.send(b(6));
+        s.run(6, 6, "typed", 0, "/");
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 6);
+        let shown: Vec<_> = cmds
+            .iter()
+            .map(|c| (c.text.clone().unwrap_or_default(), c.status))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("echo p1".to_string(), None),
+                ("echo p2".to_string(), None),
+                ("echo p3".to_string(), None),
+                ("echo p4".to_string(), None),
+                ("echo p5".to_string(), Some(0)),
+                ("typed".to_string(), Some(0)),
+            ]
+        );
+        assert!(
+            cmds.iter()
+                .all(|c| c.start_source == StartSource::Mark && c.end.is_some())
+        );
+        assert!(
+            cmds[..5]
+                .windows(2)
+                .all(|w| w[0].end.as_ref() == Some(&w[1].start))
+        );
+        assert_eq!(warns(&all), 0);
+        assert_eq!(s.tl.finish(s.off, t(1000)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_pasted_line_that_the_history_did_not_keep_has_no_text_and_the_next_one_has_its_own() {
+        // HISTCONTROL=ignoredups: the second line is the first again, `history 1` still says entry 1.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(2, 1, "echo a"));
+        s.send(c(3, 2, "echo b"));
+        s.send(d(4, 0, "/"));
+        s.send(a(4, 3));
+        s.send(b(4));
+        let all = s.events.clone();
+        let texts: Vec<_> = cmd_list(&all).iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            texts,
+            vec![Some("echo a".to_string()), None, Some("echo b".to_string())]
+        );
+        assert_eq!(s.tl.finish(s.off, t(1000)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_pasted_line_that_is_missing_is_a_gap_and_the_timeline_goes_on() {
+        // C 1, C 3 (the `C` of 2 is lost), D 4: three numbers moved for two commands.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(3, 3, "echo c"));
+        s.send(d(4, 0, "/"));
+        s.send(a(4, 4));
+        s.send(b(4));
+        s.run(4, 4, "typed", 0, "/");
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all).len(), 3);
+        let (_, coverage) = s.tl.finish(s.off, t(1000));
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        assert!(cause_of(&coverage).is_some());
+        // A `C` twice with the same number, and a copy of the last screen printed again: refused, no command more.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "echo a"));
+        let twice = s.tl.mark(c(1, 1, "echo a"), 500, t(500));
+        assert_eq!((cmd_list(&twice).len(), warns(&twice)), (0, 1));
+        s.send(c(2, 2, "echo b"));
+        let back = s.tl.mark(c(1, 1, "echo a"), 600, t(600));
+        assert_eq!((cmd_list(&back).len(), warns(&back)), (0, 1));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all).len(), 2);
+        assert!(matches!(
+            s.tl.finish(s.off, t(1000)).1,
+            Coverage::Gap { .. }
+        ));
     }
 
     #[test]
@@ -931,7 +1112,7 @@ mod tests {
         let mut s = Shell::new();
         let mut warnings = 0;
         for i in 0..1000 {
-            warnings += warns(&s.tl.mark(d(50 + i, 0, "/"), 1, t(1)));
+            warnings += warns(&s.tl.mark(d(0, 0, "/"), 1 + i, t(1)));
         }
         assert_eq!(warnings, MAX_WARNS as usize + 1);
     }

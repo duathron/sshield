@@ -56,6 +56,9 @@ pub struct World {
     pub kill: bool,
     /// The shell writes a line feed when it reads a line from its input (readline does). Off: a null control.
     pub echo: bool,
+    /// Bash 5.1 or later (`with_c` too): lines that the user pastes in one go run one after the other, a `C` for each, no
+    /// prompt between them, and the user's Enter is the only one.
+    pub paste: bool,
 }
 
 #[derive(Debug)]
@@ -210,6 +213,48 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
             tl.key(false, off, t(clock));
             continue;
         }
+        if pick >= 70
+            && w.paste
+            && w.with_c
+            && matches!(sh, Sh::Waiting)
+            && buffer.is_empty()
+            && next_user < lines.len()
+        {
+            let mut block = 0;
+            while block < 4 && lines.get(next_user + block) == Some(&Line::Cmd) {
+                block += 1;
+            }
+            let exit_last = lines.get(next_user + block) == Some(&Line::Exit);
+            if block >= 2 {
+                clock += 1;
+                tl.enter(off, t(clock));
+                let count = block + usize::from(exit_last);
+                for i in 0..count {
+                    let start = plain(
+                        p + i as u64,
+                        Kind::Start {
+                            hist: Some(p + i as u64),
+                            text: format!("c{}", p + i as u64).into_bytes(),
+                        },
+                    );
+                    // The last `C` is the one mark whose loss leaves nothing behind when the session ends in it.
+                    if !(silenced || (i + 1 < count && rng.percent(w.lose))) {
+                        off += 10;
+                        clock += 1;
+                        let _ = tl.mark(start, off, t(clock));
+                    }
+                }
+                real += count as u64;
+                next_user += count;
+                p += count as u64 - 1;
+                sh = if exit_last {
+                    Sh::Gone
+                } else {
+                    Sh::Running(rng.below(3) as u8)
+                };
+                continue;
+            }
+        }
         let mut emit = |m: Mark, rng: &mut Rng, tl: &mut Timeline, sure: bool| {
             if silenced || (!sure && rng.percent(w.lose)) {
                 return;
@@ -279,7 +324,7 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
     }
 }
 
-const WORLDS: [World; 12] = [
+const WORLDS: [World; 16] = [
     World {
         with_c: true,
         lose: 0,
@@ -287,6 +332,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: false,
         echo: true,
+        paste: false,
     },
     World {
         with_c: false,
@@ -295,6 +341,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: false,
         echo: true,
+        paste: false,
     },
     World {
         with_c: true,
@@ -303,6 +350,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: false,
@@ -311,6 +359,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: true,
@@ -319,6 +368,7 @@ const WORLDS: [World; 12] = [
         answers: true,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: false,
@@ -327,6 +377,7 @@ const WORLDS: [World; 12] = [
         answers: true,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: true,
@@ -335,6 +386,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: false,
@@ -343,6 +395,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: true,
@@ -351,6 +404,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: false,
@@ -359,6 +413,7 @@ const WORLDS: [World; 12] = [
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: true,
@@ -367,6 +422,7 @@ const WORLDS: [World; 12] = [
         answers: true,
         kill: true,
         echo: true,
+        paste: false,
     },
     World {
         with_c: false,
@@ -375,6 +431,43 @@ const WORLDS: [World; 12] = [
         answers: true,
         kill: true,
         echo: true,
+        paste: false,
+    },
+    World {
+        with_c: true,
+        lose: 0,
+        silence: false,
+        answers: false,
+        kill: false,
+        echo: true,
+        paste: true,
+    },
+    World {
+        with_c: true,
+        lose: 0,
+        silence: false,
+        answers: false,
+        kill: true,
+        echo: true,
+        paste: true,
+    },
+    World {
+        with_c: true,
+        lose: 6,
+        silence: false,
+        answers: false,
+        kill: true,
+        echo: true,
+        paste: true,
+    },
+    World {
+        with_c: true,
+        lose: 6,
+        silence: true,
+        answers: true,
+        kill: true,
+        echo: true,
+        paste: true,
     },
 ];
 
@@ -428,6 +521,7 @@ fn in_a_shell_with_c_marks_lines_of_the_user_alone_never_make_a_gap_and_every_co
         answers: false,
         kill: false,
         echo: true,
+        paste: false,
     };
     for seed in 0..SEEDS {
         let o = simulate(seed, w);
@@ -446,6 +540,7 @@ fn in_a_shell_without_c_marks_every_line_is_in_the_record_and_without_the_echo_t
         answers: false,
         kill: true,
         echo: true,
+        paste: false,
     };
     let (mut typed_ahead_runs, mut wrong_without_echo) = (0_u32, 0_u32);
     for seed in 0..SEEDS {
