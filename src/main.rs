@@ -248,7 +248,11 @@ fn shared_session(
         let reason = if progress.reached == Reached::LoginFailed {
             Some(record::event::LOGIN_FAILED)
         } else {
-            progress.declined.or_else(|| refusal_reason(&result))
+            // A signal that ended the question is not an answer: the end has the reason of any end by a signal.
+            progress
+                .declined
+                .filter(|_| pty::killed().is_none())
+                .or_else(|| refusal_reason(&result))
         };
         record.seal(status, reason)
     });

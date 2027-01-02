@@ -13,6 +13,7 @@ import glob
 import hashlib
 import json
 import os
+import signal
 import subprocess
 from pathlib import Path
 
@@ -107,7 +108,7 @@ def test_null_control_a_key_that_did_not_change_is_no_question_and_the_session_o
         assert [e["state"] for e in hostkey_events(tmp_path)] == ["known"]
 
 
-@pytest.mark.parametrize("answer", [b"n\r", b"N\r", b"\r", b"\x04", b"\x03", b"no\r", b"yes please\r", b" \r"])
+@pytest.mark.parametrize("answer", [b"n\r", b"N\r", b"\r", b"\x04", b"no\r", b"yes please\r", b" \r"])
 def test_every_answer_but_a_clear_yes_ends_the_connection_and_remembers_nothing(tmp_path, answer):
     with real_run(tmp_path, STAY) as lb:
         old, _ = other_fingerprint(tmp_path)
@@ -121,6 +122,25 @@ def test_every_answer_but_a_clear_yes_ends_the_connection_and_remembers_nothing(
         assert seeded.read_bytes() == before
         assert sessions(lb) == 0
         assert end_of(tmp_path)["reason"] == KEY_DECLINED and end_of(tmp_path)["status"] == 255
+
+
+@pytest.mark.parametrize("how", ["sigterm", "sighup", "ctrl-c"])
+def test_a_signal_during_the_question_is_no_answer_and_the_record_does_not_say_no(tmp_path, how):
+    with real_run(tmp_path, STAY) as lb:
+        old, _ = other_fingerprint(tmp_path)
+        seeded = seed_case(tmp_path, "default", "lab", old)
+        before = seeded.read_bytes()
+        with client(tmp_path, lb, good_config(lb, tmp_path)) as s:
+            assert s.expect(QUESTION, WAIT), screen(s)
+            if how == "ctrl-c":
+                s.type(b"\x03")
+            else:
+                s.send(signal.SIGTERM if how == "sigterm" else signal.SIGHUP)
+            assert s.end(WAIT) is not None, screen(s)
+            assert "UP" not in screen(s)
+        assert seeded.read_bytes() == before
+        assert sessions(lb) == 0
+        assert end_of(tmp_path)["reason"] not in (KEY_DECLINED, CASE_DECLINED), end_of(tmp_path)
 
 
 @pytest.mark.parametrize("answer", [b"y\r", b"Y\r", b"yes\r", b"YES\r", b" y \r"])
@@ -350,6 +370,35 @@ def test_a_host_that_offers_two_key_types_in_turn_is_asked_about_only_the_first_
             ("ssh-ed25519", "known"),
             ("ssh-rsa", "known"),
         ]
+
+
+def test_a_key_of_another_type_asks_and_a_no_ends_the_connection_and_learns_nothing(tmp_path):
+    def rsa_key(directory: Path) -> None:
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", str(directory / "host_rsa")],
+            check=True,
+            timeout=60,
+        )
+
+    with lab(KIND, force_command=QUICK, sshd_options=("HostKey {dir}/host_rsa",), prepare=rsa_key) as lb:
+        rsa = (lb.dir / "host_rsa.pub").read_text().strip()
+        cfg = config_for(
+            lb, tmp_path, "c", known=known_hosts_line(lb, lb.config) + known_hosts_line(lb, lb.config, key_line=rsa)
+        )
+        with client(tmp_path, lb, cfg, "-o", "HostKeyAlgorithms=ssh-ed25519") as s:
+            assert s.end(WAIT) == ("exited", 3), screen(s)
+        rsa_only = ["-o", "HostKeyAlgorithms=rsa-sha2-512"]
+        with client(tmp_path, lb, cfg, *rsa_only) as s:
+            assert s.expect(QUESTION, WAIT), screen(s)
+            s.type(b"n\r")
+            assert s.end(WAIT) == ("exited", 255), screen(s)
+        assert end_of(tmp_path)["reason"] == KEY_DECLINED
+        # nothing was learned: the same key asks again, and this time a yes lets it in
+        with client(tmp_path, lb, cfg, *rsa_only) as s:
+            assert s.expect(QUESTION, WAIT), screen(s)
+            s.type(b"y\r")
+            assert s.end(WAIT) == ("exited", 3), screen(s)
+        assert [e["state"] for e in hostkey_events(tmp_path)] == ["other_type"]
 
 
 def test_two_sessions_at_the_same_time_in_one_case_lose_no_entry(tmp_path):

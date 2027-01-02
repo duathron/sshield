@@ -11,9 +11,9 @@ record of what you did, and no files of ours on the host.
 Work in progress. There is no release. Names, options and behaviour may still change.
 
 Built: the session, the prompt and the start of the shell on the host, `--ir`, `--no-history`, `--tmux`, `shsu`, the
-record of each session with its receipt at the end, and `shld ls` and `shld verify`. Planned and not built: the filter
-for control sequences of the host, notes, reports, the clock check and file transfer. The host key notice and the
-binding of a case to host keys are built, see "The host key and the case".
+record of each session with its receipt at the end, and `shld ls` and `shld verify`. The host key notice and the
+binding of a case to host keys are built too, see "The host key and the case". Planned and not built: the filter for
+control sequences of the host, notes, reports, the clock check and file transfer.
 
 ## Install from source
 
@@ -390,13 +390,15 @@ After a successful login the tool compares the key with the keys that the case h
 - **new**: the case has not seen this host. The key is remembered in the case.
 - **changed**: the host is in the case with another key of the same type. The tool shows the old and the new
   fingerprint, the date of the old one and a short note, then asks `Continue? [y/N]`.
-- **other type**: the host is in the case with a key of another type. It is remembered without a question.
+- **other type**: the host is in the case with a key of another type (a host has one key per type). The tool says so
+  and asks `Continue? [y/N]`; after a yes the key is remembered next to the other one.
 - **unknown**: no key was read, or the case file is broken. Nothing is asked and nothing is learned.
 
 A case binds by the key, whatever the host is called: a key that the case already knows for another name asks
 `Continue in case NAME? [y/N]` before it is bound to the new name. Only `y` or `yes` is yes; Enter, end of input, Ctrl-C
 and an over-long line are no. A no ends the connection with status 255 and the record says `host key not confirmed` or
-`case not confirmed`; nothing is learned. The question reads from the terminal, and Ctrl-Z stops the tool there as in
+`case not confirmed`; nothing is learned. Ctrl-C, SIGTERM or SIGHUP during the question is not an answer: the tool
+ends as for any signal, and the record does not say that you refused. The question reads from the terminal, and Ctrl-Z stops the tool there as in
 any program. With `--no-record` nothing is learned and nothing is written, and a failed login never asks.
 
 Each session with a key has a `hostkey` event in its timeline with the key type, the fingerprint and the state.
