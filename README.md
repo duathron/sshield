@@ -297,13 +297,18 @@ Every session is recorded, unless you start it with `--no-record`. The record is
 CASE is `default` or the name from `--case`. SESSION is the time of the start, the host and four hex digits. The folder
 holds `stream.raw` (the exact bytes that the host sent to your terminal), `stream.idx` (when each block arrived) and
 `events.jsonl` (the timeline: the start, each command with its text, status, directory, start and end, warnings, the
-end and the seal). Folders are 0700 and files 0600. A store inside iCloud Drive, `~/Library/CloudStorage`, `~/Dropbox*` or `~/OneDrive*` is refused; that list is
-checked by name and is not complete, so keep the store on a local disk yourself.
+end and the seal). Folders are 0700 and files 0600. A store inside iCloud Drive, `~/Library/CloudStorage`, `~/Dropbox*`
+or `~/OneDrive*` is refused; that list is checked by name and is not complete, so keep the store on a local disk
+yourself.
 
 **What may be in it.** Everything that the screen showed, secrets too: a password that the host echoed, a key that you
-printed, the output of `env`. The text of each command comes from the shell history of the host, so what you put on a
-command line is in the timeline as you typed it (`mysql -psecret`). A password that you type at a prompt without echo
-is not in it, unless the host prints it back. Treat a record as you treat the customer data it came from.
+printed, the output of `env`. `stream.raw` keeps everything as the host sent it, including the echo of each command
+line. The text of each command in the timeline comes from the shell history of the host and is kept as the history has
+it, except for these shapes, which are replaced by `[redacted:RULE]`: private keys, AWS, GitHub, Slack and Google keys,
+JWT, the line after `Authorization:`, the password in a URL, the value after a name that ends in `password=`,
+`passwd=`, `token=` or `secret=` (any case), and `-p<value>` after `mysql` (so `mysql -psecret` is in the timeline as
+`mysql -p[redacted:mysql-password]`). The list can miss secrets. A password that you type at a prompt without echo is
+not in the record, unless the host prints it back. Treat a record as you treat the customer data it came from.
 
 **Deleting is your job.** The tool never deletes a record. A case is a folder. Remove it with your own tools when the
 work is over and the customer's rules say so.
@@ -314,10 +319,11 @@ work is over and the customer's rules say so.
     shld verify SESSION        checks the record; SESSION is the ID, a unique beginning of it (4 characters or more), or `last`
 
 `STATE` is `running` (the session is open), `sealed`, `login failed`, `unsealed` (the tool ended without sealing, for
-example after a kill) or `incomplete` (sealed, but bytes were dropped or a write failed). `verify` prints the verdict on the first
-line, then `session ID` (the record that it checked: `last` and a beginning of a name are written out) and, when it has one,
-`seal HASH`. It ends with status 0 for `sealed, intact`, 1 for `altered: PLACE`, 3 for `unsealed (ended abruptly), chain intact`, 4 for
-`sealed, incomplete: ...` and 2 when it cannot check (a session that is still running, or a name that does not fit).
+example after a kill) or `incomplete` (sealed, but bytes were dropped or a write failed). `verify` prints the verdict
+on the first line, then `session ID` (the record that it checked: `last` and a beginning of a name are written out)
+and, when it has one, `seal HASH`. It ends with status 0 for `sealed, intact`, 1 for `altered: PLACE`, 3 for
+`unsealed (ended abruptly), chain intact`, 4 for `sealed, incomplete: ...` and 2 when it cannot check (a session that
+is still running, or a name that does not fit).
 
 **What the seal proves and what it does not.** Each line of `events.jsonl` holds the hash of the line before it, and the
 last line (`seal`) holds the hashes of `stream.raw` and `stream.idx`. `verify` finds a changed, removed or added byte

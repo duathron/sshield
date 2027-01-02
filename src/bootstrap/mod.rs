@@ -352,7 +352,7 @@ fn bash_part_then(
     // Before it leaves, the part reads what of the tool's word (32 characters and the `%`) is still to come, because the
     // word is the tool's answer to `RDY` and reaches the terminal at any time until then. A word that arrives in the
     // instant that `sudo` sees its command exit leaves `sudo` waiting for input for ever (sudo 1.9.16, `use_pty`; the
-    // user sees no prompt, and Ctrl-C does not end it): what helps is this read, by the builder's measurement, not the
+    // user sees no prompt, and Ctrl-C does not end it): what helps is this read, as measured in the lab, not the
     // `stty` and `printf` after it (they only come between the read and the exit). The chunk of 32 or more is the word,
     // a `%` that was typed ahead gives a shorter one. The loop ends at `READ_SECONDS` by the clock and each read has the
     // same limit, so the whole cut takes about twice `READ_SECONDS` (about 12 s) in the worst case, not 6 s.
