@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from real_lab import argv_for
 from test_handshake_lab import WAIT_REAL, expect_prompt, real_run
 from test_record import read_events, the_session
@@ -107,16 +108,15 @@ def test_exit_typed_while_a_line_typed_ahead_runs_is_the_third_command_and_the_t
     assert len(cmds(events)) == 3 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
 
 
-def test_an_answer_to_a_program_and_then_ctrl_d_is_full(tmp_path: Path):
-    for name, first, wait in (
-        # The prompt of `read` is built from two parts, so that the echo of the command line does not hold it.
-        ("read", b"read -p 'go'\">\" x\r", b"go>"),
-        ("silent", b"read -s -p 'pw'\">\" x\r", b"pw>"),
-    ):
-        sub = tmp_path / name
-        sub.mkdir()
-        events, end = run_steps(sub, [(first, wait), (b"abc\r", None), (b"\x04", b"")], 0)
-        assert len(cmds(events)) == 1 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
+# The prompt of `read` is built from two parts, so that the echo of the command line does not hold it.
+@pytest.mark.parametrize(
+    ("first", "wait"),
+    [(b"read -p 'go'\">\" x\r", b"go>"), (b"read -s -p 'pw'\">\" x\r", b"pw>")],
+    ids=["read", "read-silent"],
+)
+def test_an_answer_to_a_program_and_then_ctrl_d_is_full(tmp_path: Path, first: bytes, wait: bytes):
+    events, end = run_steps(tmp_path, [(first, wait), (b"abc\r", None), (b"\x04", b"")], 0)
+    assert len(cmds(events)) == 1 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
 
 
 def test_cat_with_three_lines_and_ctrl_d_and_then_ctrl_d_is_full(tmp_path: Path):
