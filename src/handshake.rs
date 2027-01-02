@@ -3578,8 +3578,9 @@ mod tests {
         // The events and the terminal output of a mark of `size` bytes that comes in reads of `read` bytes, and how the
         // cost of one read changes from the start of the mark to its end: the median of the first quarter of the
         // batches of 256 reads, and of the last quarter. A run that looks at the whole mark again on each read costs
-        // more per read the longer the mark is. The medians are not moved by a stop of the process (a container with a
-        // quarter of a CPU stops it for whole periods), which a total time is.
+        // more per read the longer the mark is. The time is the processor time of the thread, so that neither a stop
+        // of the process (a container with a quarter of a CPU stops it for whole periods) nor other load on the
+        // machine moves it.
         let feed = |size: usize, read: usize| {
             let mut r = rig(None);
             let mut data = r.prompt(1, 1, 0, "/");
@@ -3587,12 +3588,15 @@ mod tests {
             data.extend(r.prompt(2, 2, 0, "/"));
             let mut shown = Vec::new();
             let mut batches = Vec::new();
-            let mut started = Instant::now();
+            // The processor time of this thread, not the wall clock: other processes on the machine do not count (as in
+            // `text::growth`).
+            let mut started = crate::pty::sys::thread_cpu_micros();
             for (i, chunk) in data.chunks(read).enumerate() {
                 shown.extend(r.out(chunk, ms(i as u64 % 1000)).terminal);
                 if i % 256 == 255 {
-                    batches.push(started.elapsed().as_secs_f64());
-                    started = Instant::now();
+                    let now = crate::pty::sys::thread_cpu_micros();
+                    batches.push((now - started) as f64 * 1e-6);
+                    started = now;
                 }
             }
             let median = |part: &[f64]| {
@@ -3646,6 +3650,279 @@ mod tests {
         assert!(data.len() < MAX_MARK);
         assert!(r.out(&data, ms(1)).terminal.is_empty());
         assert_eq!(warnings_of(&r.events()), 0);
+    }
+
+    /// What a scan made of the data, one word for each piece.
+    fn shape(pieces: &[Piece]) -> Vec<String> {
+        pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => format!("text {:?}", String::from_utf8_lossy(text)),
+                Piece::Mark(source, event, at) => format!("mark {source:?} {event:?} at {at}"),
+                Piece::Warn(text) => format!("warn {text}"),
+            })
+            .collect()
+    }
+
+    /// A call that must end: a scan that loops on its data stops the test and does not hold the run up.
+    fn within<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        // A scan that loops also fills the memory (about 350 MB a second): the time is short on purpose, the call itself
+        // takes microseconds.
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("no result within 2 s"))
+    }
+
+    #[test]
+    fn two_marks_in_one_read_come_out_in_order_with_their_places() {
+        let r = rig(None);
+        let (ready, mark) = (r.ready.clone(), r.mark.clone());
+        let (rdy, ack) = (r.rdy(), r.ack(7));
+        let mut data = b"ab".to_vec();
+        data.extend(&rdy);
+        data.extend_from_slice(b"cde");
+        data.extend(&ack);
+        data.extend_from_slice(b"f");
+        let now = r.t0;
+        let new_marks = move || {
+            Marks::new(
+                &Id::parse(ready.as_bytes()).unwrap(),
+                &Id::parse(mark.as_bytes()).unwrap(),
+            )
+        };
+        let (whole, bytes) = (data.clone(), new_marks.clone());
+        let pieces = within(move || shape(&bytes().scan(&whole, now, 100)));
+        assert_eq!(
+            pieces,
+            [
+                "text \"ab\"".to_string(),
+                "mark Login Ready at 102".to_string(),
+                "text \"cde\"".to_string(),
+                format!("mark Login Ack(7) at {}", 102 + rdy.len() + 3),
+                "text \"f\"".to_string(),
+            ]
+        );
+        // The same in reads of one byte: the same marks at the same places, the text in whatever pieces.
+        let (marks, text) = within(move || {
+            let mut scanner = new_marks();
+            let (mut marks, mut text) = (Vec::new(), Vec::new());
+            for (i, byte) in data.iter().enumerate() {
+                for piece in scanner.scan(&[*byte], now, 100 + i as u64) {
+                    match piece {
+                        Piece::Text(t) => text.extend(t),
+                        Piece::Mark(_, _, at) => marks.push(at),
+                        Piece::Warn(_) => panic!("no warning"),
+                    }
+                }
+            }
+            (marks, text)
+        });
+        assert_eq!(marks, [102, 102 + rdy.len() as u64 + 3]);
+        assert_eq!(text, b"abcdef");
+    }
+
+    #[test]
+    fn an_escape_inside_an_open_mark_gives_the_bytes_before_it_back_and_goes_on_at_the_escape() {
+        let r = rig(None);
+        let head = b"\x1b]7711;m;";
+        // The escape came with the read before: it is the text that the mark gives back, and the scan goes on after it.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"x"), Fed::More));
+        assert!(matches!(open.feed(b"\x1b"), Fed::More));
+        assert!(matches!(open.feed(b"q"), Fed::Abort(0)));
+        assert_eq!(open.raw, [&head[..], b"x\x1b"].concat());
+        // The escape and the next byte in one read: the scan goes on at the escape.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"\x1bq"), Fed::Abort(0)));
+        assert_eq!(open.raw, head);
+        // The escape is inside the read: the bytes before it are text, and the scan goes on at the escape.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"xy\x1bq"), Fed::Abort(2)));
+        assert_eq!(open.raw, [&head[..], b"xy"].concat());
+        // Null control: an escape and a backslash end the mark.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"xy\x1b\\z"), Fed::Done(4)));
+    }
+
+    #[test]
+    fn a_number_of_a_mark_has_one_to_18_digits_and_a_partial_mark_is_compared_to_its_last_byte() {
+        for (field, want) in [
+            (&b""[..], None),
+            (b"0", Some(0)),
+            (b"7", Some(7)),
+            (b"123456789012345678", Some(123_456_789_012_345_678)),
+            (b"1234567890123456789", None),
+            (b"12a", None),
+            (b"+1", None),
+            (b"-1", None),
+        ] {
+            assert_eq!(number(field), want, "{field:?}");
+        }
+        // `P` is a line of a command that goes on; it has a number and nothing else.
+        let p = mark_of(b'P', b";5").unwrap();
+        assert_eq!((p.seq, p.kind), (5, Kind::More));
+        assert!(mark_of(b'P', b";5;1").is_none());
+        assert_eq!(mark_of(b'B', b";5").unwrap().kind, Kind::Input);
+        // A start of a frame that is cut off is a partial one while it is a start of the frame, and not a mark once one
+        // byte is wrong, also the last one.
+        let want = b"\x1b]7711;abc;";
+        for cut in 1..want.len() {
+            assert!(matches!(compare(want, &want[..cut]), Compared::Partial));
+            let mut wrong = want[..cut].to_vec();
+            wrong[cut - 1] ^= 1;
+            assert!(matches!(compare(want, &wrong), Compared::Bad), "{cut}");
+        }
+        assert!(matches!(compare(want, want), Compared::Full));
+        let longer = [&want[..], b"body"].concat();
+        assert!(matches!(compare(want, &longer), Compared::Full));
+        let r = rig(None);
+        let mut start = r.up();
+        start.truncate(9);
+        assert!(matches!(r.h.marks.find(&start), Match::Incomplete));
+        start[8] ^= 1;
+        assert!(matches!(r.h.marks.find(&start), Match::No));
+    }
+
+    #[test]
+    fn a_body_is_64_bytes_except_for_conn_and_nomarks_and_the_shell_marks() {
+        let r = rig(None);
+        let short = OpenMark::new(Frame::Short, b"\x1b]7711;m;", 0, r.t0);
+        assert_eq!(short.limit(b"UP"), MAX_OSC_BODY);
+        assert_eq!(short.limit(b"CONN"), MAX_OSC_BODY);
+        assert_eq!(short.limit(b"NOMARKS"), MAX_OSC_BODY);
+        assert_eq!(short.limit(b"CONN;10.0.0.1"), MAX_MARK);
+        assert_eq!(short.limit(b"NOMARKS;x"), MAX_MARK);
+        // The word may be cut between the reads: what was taken counts with what is new.
+        let mut taken = OpenMark::new(Frame::Short, b"\x1b]7711;m;CONN", 0, r.t0);
+        taken.prefix = b"\x1b]7711;m;".len();
+        assert_eq!(taken.limit(b";1.2"), MAX_MARK);
+        assert_eq!(taken.limit(b"x;1.2"), MAX_OSC_BODY);
+        let letter = OpenMark::new(Frame::Letter(b'C'), b"\x1b]133;C;m;", 0, r.t0);
+        assert_eq!(letter.limit(b"1;1;ls"), MAX_MARK);
+        // The same through a scan: a body of 65 bytes in the short frame is text, one of 200 of `CONN;` is a mark.
+        let mut r = rig(None);
+        let long = format!("\x1b]7711;{};{}\x07", r.mark, "x".repeat(65)).into_bytes();
+        assert_eq!(r.out(&long, ms(1)).terminal, long);
+        let conn = format!("\x1b]7711;{};CONN;{}\x07", r.mark, "1".repeat(200)).into_bytes();
+        assert!(r.out(&conn, ms(2)).terminal.is_empty());
+    }
+
+    /// Bytes that a mark of the shell holds, as its body (a command of this text).
+    fn long_mark_run(size: usize, read: usize) -> (Vec<u8>, Vec<Cmd>, usize) {
+        let mut r = rig(None);
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;ls"));
+        data.extend_from_slice(b"before ");
+        data.extend(r.prompt(2, 2, 0, "/"));
+        data.extend(r.m('C', &format!("2;2;{}", "a".repeat(size))));
+        data.extend_from_slice(b"after ");
+        data.extend(r.prompt(3, 3, 0, "/"));
+        // A normal mark after the long one: a command whose text is short.
+        data.extend(r.m('C', "3;3;id"));
+        data.extend_from_slice(b"out\r\n");
+        data.extend(r.prompt(4, 4, 0, "/"));
+        let mut shown = Vec::new();
+        for chunk in data.chunks(read) {
+            shown.extend(r.out(chunk, ms(1)).terminal);
+        }
+        let events = r.events();
+        let cmds: Vec<Cmd> = commands_of(&events).into_iter().cloned().collect();
+        (shown, cmds, warnings_of(&events))
+    }
+
+    #[test]
+    fn a_mark_of_600_kb_in_reads_of_4_kb_and_of_one_byte_is_swallowed_to_its_limit_and_the_next_one_is_taken()
+     {
+        // The bytes of a mark that is too long: the first 272 KB are read, what comes after them is thrown away for
+        // another 272 KB, and what is left is ordinary output again (the end of the mark among it).
+        let size = 600_000;
+        let swallowed = 2 * MAX_MARK;
+        for read in [1, 4096] {
+            let (shown, cmds, warnings) = long_mark_run(size, read);
+            let text = String::from_utf8_lossy(&shown).into_owned();
+            let tail = text.strip_prefix("$ before $ ").unwrap();
+            // `a` is what is left of the body, then the end of the mark, the text after it and the prompts.
+            let kept = tail.find(|c| c != 'a').unwrap();
+            assert_eq!(&tail[kept..], "\x07after $ out\r\n$ ", "reads of {read}");
+            let lost = size - kept;
+            // The body starts with the shell, the number and the history number (`;1;1;`), which count for the limit
+            // as well. Whole reads are taken or dropped, so the amount that is lost is exact for one byte at a time
+            // and within two reads of it for the others.
+            let before_the_text = ";1;1;".len();
+            assert!(
+                lost + before_the_text + 2 * read >= swallowed && lost <= swallowed + 2 * read,
+                "reads of {read}: {lost} of {size} bytes lost, {swallowed} swallowed"
+            );
+            if read == 1 {
+                assert_eq!(
+                    lost,
+                    swallowed + 1 - before_the_text,
+                    "the byte that went over the limit is lost with the swallowed ones"
+                );
+            }
+            // The mark of the command after the long one is taken, shown as nothing, and the warning is one.
+            assert_eq!(warnings, 1, "reads of {read}");
+            let texts: Vec<Option<&str>> = cmds.iter().map(|c| c.text.as_deref()).collect();
+            // The command of the long mark is there and has no text; the one before and the one after it are whole.
+            assert_eq!(texts, [Some("ls"), None, Some("id")], "reads of {read}");
+        }
+    }
+
+    #[test]
+    fn what_a_swallowed_mark_still_owes_is_counted_down_by_each_read_and_ends_at_the_place_it_runs_out()
+     {
+        let r = rig(None);
+        let mut open = OpenMark::new(Frame::Letter(b'C'), b"\x1b]133;C;m;", 0, r.t0);
+        open.discard = Some(10);
+        // Exactly what is owed: thrown away, nothing left, the mark goes on.
+        assert!(open.take(&[b'x'; 4], 7).is_none());
+        assert_eq!(open.discard, Some(6));
+        assert!(open.take(&[b'x'; 6], 7).is_none());
+        assert_eq!(open.discard, Some(0));
+        // One byte more than is owed ends it, at the place in the read where what is owed ran out.
+        open.discard = Some(3);
+        assert!(matches!(open.take(&[b'x'; 4], 5), Some(Fed::Abort(8))));
+        open.discard = Some(0);
+        assert!(matches!(open.take(b"x", 5), Some(Fed::Abort(5))));
+    }
+
+    #[test]
+    fn the_time_of_an_open_mark_is_counted_on_from_the_time_it_was_found_late() {
+        let mut r = rig(None);
+        let mark = r.m('C', "1;1;ls");
+        r.out(&mark[..mark.len() - 3], ms(10));
+        let late = r.at(ms(10) + MARK_TIME);
+        // Not yet: nothing happens.
+        assert_eq!(r.h.marks.expire(late - ms(1)), None);
+        assert!(r.h.marks.open.as_ref().unwrap().discard.is_none());
+        // Late: dropped and swallowed for a while; the time of the swallowing runs from now.
+        assert!(r.h.marks.expire(late).is_some());
+        let open = r.h.marks.open.as_ref().unwrap();
+        assert_eq!(open.discard, Some(MAX_MARK));
+        assert_eq!(open.limit_at, late + MARK_TIME);
+        assert_eq!(r.h.marks.expire(late + MARK_TIME - ms(1)), None);
+        assert!(r.h.marks.open.is_some(), "still swallowed before the time");
+        assert_eq!(r.h.marks.expire(late + MARK_TIME), None);
+        assert!(r.h.marks.open.is_none(), "given up at the time");
+    }
+
+    #[test]
+    fn the_handshake_counts_the_secrets_it_cut_from_the_commands() {
+        let mut r = rig(None);
+        assert_eq!(r.h.redactions(), 0);
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;echo\\ token=abc"));
+        data.extend_from_slice(b"out\r\n");
+        data.extend(r.prompt(2, 2, 0, "/"));
+        data.extend(r.m('C', "2;2;echo\\ password=x\\ token=y"));
+        data.extend(r.prompt(3, 3, 0, "/"));
+        r.out(&data, ms(10));
+        let events = r.events();
+        assert_eq!(commands_of(&events).len(), 2);
+        assert_eq!(r.h.redactions(), 3);
     }
 
     #[test]

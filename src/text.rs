@@ -1057,8 +1057,8 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(body());
         });
-        rx.recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("no result within 20 s"))
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("no result within 5 s"))
     }
 
     /// The bounds of each rule, one character below and above, with the secret at the end of the text and with text
