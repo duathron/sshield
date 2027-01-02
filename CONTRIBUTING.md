@@ -106,7 +106,7 @@ and every one has a test file in `lab/tests/` that checks the script with short 
 | Row | What | Command (macOS) |
 |---|---|---|
 | L1 | login time against plain `ssh` at 40 ms round trip, median of 20, at most 300 ms more | `python3 lab/latency.py` |
-| L2 | 200 MB through a local `sshd`, `shld` at most 1.25 times `ssh` (median of 5), peak memory of `shld` below 200 MB | `python3 lab/throughput.py` |
+| L2 | 200 MB through a local `sshd`, `shld` at most 1.4 times `ssh` (median of 5), peak memory of `shld` below 200 MB | `python3 lab/throughput.py` |
 | - | what the record adds to the login: `shld` with the record against `shld` of `main`, median of 20, at most 300 ms more | `python3 lab/logincost.py --base BASE_SHLD` |
 
 L2 and the login cost also run in the container (the lab `sshd` is `inetd` there; `--cpus` keeps the result

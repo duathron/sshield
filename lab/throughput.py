@@ -1,7 +1,7 @@
 """L2: how much later 200 MB of output arrive through `shld` than through plain `ssh`, and how much memory `shld` needs.
 Python 3.12+, standard library only.
 
-    python3 lab/throughput.py [--server loopback|inetd] [--mb 200] [--runs 5] [--limit 1.25] [--memory-limit 200]
+    python3 lab/throughput.py [--server loopback|inetd] [--mb 200] [--runs 5] [--limit 1.4] [--memory-limit 200]
                               [--trial] [--no-null]
 
 One lab `sshd` (`loopback` on macOS, `inetd` in the container; lab/server.py). The driver starts the client in a PTY,
@@ -48,7 +48,9 @@ from pathlib import Path
 import cases
 from server import HOST, lab
 
-LIMIT = 1.25
+# 1.4 and not 1.25: a minimal relay with a second terminal and nothing of `shld` in it already takes 1.19 to 1.29 times
+# as long as `ssh` on macOS, so 1.25 cannot be held there.
+LIMIT = 1.4
 MEMORY_LIMIT_MB = 200
 MB = 1_000_000
 LINE = "0123456789abcdefghijklmnopqrstuvwxyz" * 2 + "0123456789"  # 82 characters: a line of ordinary output

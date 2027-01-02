@@ -98,8 +98,9 @@ def test_the_order_alternates_and_each_client_goes_first_as_often_as_the_other()
 def test_the_ratio_is_the_ratio_of_the_medians_and_one_slow_run_does_not_move_it():
     times = {"ssh": [1.0, 1.1, 1.0, 1.2, 1.0], "shld": [1.2, 1.2, 9.0, 1.3, 1.2]}
     assert ratio_of(times) == pytest.approx(1.2 / 1.0)
-    assert ratio_of({"ssh": [1.0] * 5, "shld": [1.26] * 5}) > throughput.LIMIT
-    assert ratio_of({"ssh": [1.0] * 5, "shld": [1.25] * 5}) <= throughput.LIMIT
+    assert throughput.LIMIT == 1.4
+    assert ratio_of({"ssh": [1.0] * 5, "shld": [1.41] * 5}) > throughput.LIMIT
+    assert ratio_of({"ssh": [1.0] * 5, "shld": [1.4] * 5}) <= throughput.LIMIT
 
 
 def test_a_machine_that_stays_busy_gives_no_run(monkeypatch, capsys):
@@ -136,8 +137,9 @@ def test_null_control_a_brake_that_does_not_brake_fails_the_script(monkeypatch, 
         return real(argv, env, ready, nbytes, 0.0)
 
     monkeypatch.setattr(throughput, "drive", no_brake)
-    # a limit of 1.6, not 1.25: two runs of 3 MB differ by more than 25 % by themselves, and the brake that is taken
-    # away must not look like a brake because of that (the real brake gives 4 times and more against the unbraked run)
+    # a limit of 1.6, not the 1.4 of the real check (it must stay above it): two runs of 3 MB differ by more than
+    # 25 % by themselves, and the brake that is taken away must not look like a brake because of that (the real
+    # brake gives 4 times and more against the unbraked run)
     code = throughput.main(["--server", KIND, "--mb", "3", "--runs", "2", "--trial", "--limit", "1.6"])
     out = capsys.readouterr().out
     assert code == 1, out
