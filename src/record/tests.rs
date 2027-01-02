@@ -2208,3 +2208,377 @@ fn a_part_of_a_block_that_a_full_disk_left_behind_is_incomplete_not_altered() {
         Verdict::Altered(ref place) if place.contains("stream.raw has")
     ));
 }
+
+// ---------------------------------------------------------------- the numbers of the limits, and the edges of each
+
+#[test]
+fn the_limits_of_a_session_are_the_numbers_of_the_spec() {
+    let standard = Limits::STANDARD;
+    assert_eq!(standard.raw_max, 2 << 30);
+    assert_eq!(standard.idx_max, 64 << 20);
+    assert_eq!(standard.events_max, 256 << 20);
+    assert_eq!(standard.min_free, 1 << 30);
+    assert_eq!(standard.reserve, 64 << 10);
+    assert_eq!(FLUSH_BYTES, 64 << 10);
+    assert_eq!(FREE_EVERY_BYTES, 1 << 20);
+    assert_eq!(STREAM_EVERY_BYTES, 1 << 20);
+    assert_eq!(FLUSH_AFTER, Duration::from_millis(250));
+    assert_eq!(STREAM_EVERY, Duration::from_secs(60));
+    assert_eq!(FREE_EVERY, Duration::from_secs(5));
+    assert_eq!(MAX_WARNS, 100);
+}
+
+#[test]
+fn a_block_of_exactly_the_flush_size_is_written_at_once_and_one_byte_less_waits() {
+    let base = Base::new();
+    let mut r = rec_with(&base, lim());
+    let t0 = r.started;
+    let raw = r.dir().join(RAW);
+    r.output(&vec![7u8; FLUSH_BYTES - 1], t0);
+    assert_eq!(fs::metadata(&raw).unwrap().len(), 0);
+    let mut r2 = rec_with(&base, lim());
+    r2.output(&vec![7u8; FLUSH_BYTES], t0);
+    let raw2 = r2.dir().join(RAW);
+    assert_eq!(fs::metadata(&raw2).unwrap().len(), FLUSH_BYTES as u64);
+    assert_eq!(
+        fs::read_to_string(r2.dir().join(IDX))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "one block, one line of the index"
+    );
+}
+
+#[test]
+fn the_size_limit_is_reached_at_its_last_byte_and_not_before() {
+    let base = Base::new();
+    let mut r = rec_with(
+        &base,
+        Limits {
+            raw_max: 100,
+            ..lim()
+        },
+    );
+    let t0 = r.started;
+    r.event(start_event(), SystemTime::now());
+    r.output(&[b'a'; 100], t0);
+    r.tick(t0 + Duration::from_secs(1));
+    assert_eq!(
+        kinds(r.dir()),
+        ["start"],
+        "100 of 100 bytes is no limit yet"
+    );
+    assert_eq!(fs::metadata(r.dir().join(RAW)).unwrap().len(), 100);
+    r.output(b"b", t0 + Duration::from_secs(2));
+    r.tick(t0 + Duration::from_secs(3));
+    let dir = r.dir().to_path_buf();
+    let sealed = r.seal(end_event());
+    assert_eq!((sealed.dropped, sealed.errors), (1, 0));
+    assert_eq!(
+        kinds(&dir).iter().filter(|k| *k == "warn").count(),
+        1,
+        "the limit says so once"
+    );
+    assert_eq!(report_of(&dir).verdict, inc(1, 0));
+}
+
+#[test]
+fn a_floor_of_free_space_that_is_met_exactly_stops_nothing_and_one_byte_more_stops_the_output() {
+    let _one = DISK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(disk) = small_disk(8) else { return };
+    let base = disk.root.join("store");
+    for (extra, stops) in [(0, false), (1, true)] {
+        let mut r = Recorder::create_with(
+            &base,
+            &CaseName::default_case(),
+            "web01",
+            SystemTime::now(),
+            Limits {
+                reserve: 1 << 10,
+                min_free: 0,
+                ..Limits::STANDARD
+            },
+        )
+        .unwrap();
+        let t0 = r.started;
+        r.event(start_event(), SystemTime::now());
+        r.output(b"x", t0);
+        // Nothing is written between this look and the look of the writer: the numbers are the same.
+        r.limits.min_free = disk.free() + extra;
+        r.tick(t0 + Duration::from_secs(5));
+        let written = fs::metadata(r.dir().join(RAW)).unwrap().len();
+        assert_eq!(written, u64::from(!stops), "extra {extra}");
+        assert_eq!(r.raw_stopped, stops, "extra {extra}");
+        r.seal(end_event());
+    }
+}
+
+#[test]
+fn the_free_space_is_looked_at_after_a_megabyte_and_a_stop_leaves_the_index_empty() {
+    let base = Base::new();
+    let mut r = rec_with(
+        &base,
+        Limits {
+            min_free: u64::MAX,
+            ..lim()
+        },
+    );
+    let t0 = r.started;
+    r.event(start_event(), SystemTime::now());
+    // The time does not pass: after 16 blocks of 64 KB the next one is the first that looks at the disk.
+    let total = 20 * FLUSH_BYTES;
+    for _ in 0..20 {
+        r.output(&vec![3u8; FLUSH_BYTES], t0);
+    }
+    let dir = r.dir().to_path_buf();
+    let sealed = r.seal(end_event());
+    assert_eq!(fs::metadata(dir.join(RAW)).unwrap().len(), 16 * 64 << 10);
+    assert_eq!(sealed.dropped, (total - (16 * 64 << 10)) as u64);
+    assert_eq!(
+        fs::read_to_string(dir.join(IDX)).unwrap().lines().count(),
+        16
+    );
+    // A stop writes no line of the index, also for a block of nothing.
+    let base = Base::new();
+    let mut r = rec_with(
+        &base,
+        Limits {
+            min_free: u64::MAX,
+            ..lim()
+        },
+    );
+    let t0 = r.started;
+    r.output(b"first", t0);
+    r.tick(t0 + Duration::from_secs(5));
+    r.output(b"second", t0 + Duration::from_secs(6));
+    let dir = r.dir().to_path_buf();
+    assert_eq!(r.seal(end_event()).dropped, 11);
+    assert_eq!(fs::read(dir.join(IDX)).unwrap(), b"");
+}
+
+#[test]
+fn a_stream_event_comes_after_each_megabyte_and_not_after_every_block_from_then_on() {
+    let base = Base::new();
+    let mut r = rec_with(&base, lim());
+    let t0 = r.started;
+    r.event(start_event(), SystemTime::now());
+    for _ in 0..40 {
+        r.output(&vec![1u8; FLUSH_BYTES], t0 + Duration::from_secs(1));
+    }
+    let dir = r.dir().to_path_buf();
+    r.seal(end_event());
+    let offsets: Vec<u64> = lines_of(&dir)
+        .iter()
+        .filter(|l| l["type"] == "stream")
+        .map(|l| l["off"].as_u64().unwrap())
+        .collect();
+    assert_eq!(offsets, [1 << 20, 2 << 20]);
+}
+
+#[test]
+fn a_write_that_fails_half_way_and_cannot_be_cut_back_leaves_exactly_half_of_the_block() {
+    let base = Base::new();
+    CUT_FAILS.with(|cell| cell.set(true));
+    let (dir, sealed, sizes) = session_with(&base, disk_full(Kind::Raw, 0, 1), lim());
+    CUT_FAILS.with(|cell| cell.set(false));
+    // "first block" has 11 bytes: the failing write took 5 of them, and the output stops there.
+    assert_eq!(sizes[0], 5, "{sizes:?}");
+    assert_eq!(fs::read(dir.join(RAW)).unwrap(), b"first");
+    assert_eq!(
+        sealed.dropped,
+        11 + 12,
+        "the whole block is counted as lost, and the block after it"
+    );
+    assert_eq!(report_of(&dir).verdict, inc(sealed.dropped, sealed.errors));
+}
+
+#[test]
+fn a_session_that_cannot_write_its_events_any_more_counts_each_line_it_does_not_write() {
+    let base = Base::new();
+    let mut r = rec_with(&base, lim());
+    r.event(start_event(), SystemTime::now());
+    // A line fails for another reason than space, and the file cannot be cut back: no line can be written after it.
+    FAULT.with(|cell| cell.set(disk_full(Kind::Events, 0, 1)));
+    CUT_FAILS.with(|cell| cell.set(true));
+    let warn = |n: u32| {
+        Event::Warn(Warn {
+            text: format!("w{n}"),
+        })
+    };
+    r.event(warn(0), SystemTime::now());
+    CUT_FAILS.with(|cell| cell.set(false));
+    FAULT.with(|cell| cell.set(None));
+    assert!(r.events_dead);
+    let before = r.errors;
+    assert_eq!(before, 1);
+    for n in 1..=3 {
+        r.event(warn(n), SystemTime::now());
+        assert_eq!(r.errors, before + u64::from(n), "after {n} lines");
+    }
+    let sealed = r.seal(end_event());
+    assert_eq!(sealed.seal, None);
+    assert_eq!(
+        sealed.errors,
+        before + 3 + 2,
+        "the end and the seal are counted as well"
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_synced_is_counted_once_in_the_seal() {
+    // A socket cannot be synced (`EINVAL` on Linux and on macOS): it stands for a disk that fails at the end.
+    let broken = || {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        File::from(std::os::fd::OwnedFd::from(ours))
+    };
+    assert!(
+        broken().sync_all().is_err(),
+        "the stand-in cannot be synced"
+    );
+    for (raw, idx, errors) in [
+        (false, false, 0),
+        (true, false, 1),
+        (false, true, 1),
+        (true, true, 2),
+    ] {
+        let base = Base::new();
+        let mut r = rec_with(&base, lim());
+        r.event(start_event(), SystemTime::now());
+        if raw {
+            r.raw = broken();
+        }
+        if idx {
+            r.idx = broken();
+        }
+        let sealed = r.seal(end_event());
+        assert_eq!(sealed.errors, errors, "raw {raw}, idx {idx}");
+        assert!(sealed.seal.is_some());
+    }
+}
+
+#[test]
+fn the_room_for_the_end_line_is_as_large_as_the_reserve_and_no_larger() {
+    // Lines that fill the file to its limit; then the warning that says so; then the end and the seal, which may go
+    // beyond the limit by the reserve only.
+    let run = |reserve: u64| {
+        let base = Base::new();
+        let mut r = rec_with(
+            &base,
+            Limits {
+                events_max: 1200,
+                reserve,
+                ..lim()
+            },
+        );
+        r.event(start_event(), SystemTime::now());
+        for i in 0..20 {
+            r.event(cmd_event(i, &"x".repeat(100)), SystemTime::now());
+        }
+        let dir = r.dir().to_path_buf();
+        let before = fs::metadata(dir.join(EVENTS)).unwrap().len();
+        let sealed = r.seal(end_event());
+        (base, dir, before, sealed)
+    };
+    // A reserve that is used up by the lines and the warning: the end is not written (the seal line is, it has its
+    // own way in, and says how many lines are lost).
+    let (_base, dir, before, sealed) = run(10);
+    assert!(before >= 1200 + 10, "{before}");
+    let k = kinds(&dir);
+    assert!(!k.contains(&"end".to_string()), "{k:?}");
+    assert!(sealed.seal.is_some() && sealed.errors > 0, "{sealed:?}");
+    // A reserve that holds them: both are written, and the file is no longer than limit and reserve.
+    let (_base, dir, before, sealed) = run(2000);
+    assert!(before < 1200 + 2000, "{before}");
+    assert!(sealed.seal.is_some());
+    let k = kinds(&dir);
+    assert_eq!(&k[k.len() - 2..], ["end", "seal"]);
+    assert!(fs::metadata(dir.join(EVENTS)).unwrap().len() <= 1200 + 2000 + 1000);
+}
+
+// ---------------------------------------------------------------- the name of a session and the store below a file
+
+thread_local! {
+    static RANDOM: std::cell::RefCell<(std::collections::VecDeque<[u8; 2]>, usize)> =
+        const { std::cell::RefCell::new((std::collections::VecDeque::new(), 0)) };
+}
+
+/// The random part of a session name: the bytes that a test put in, then real ones; and how many were asked for.
+pub(super) fn session_random() -> io::Result<[u8; 2]> {
+    RANDOM.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        cell.1 += 1;
+        match cell.0.pop_front() {
+            Some(bytes) => Ok(bytes),
+            None => crate::runtime_dir::random_bytes::<2>(),
+        }
+    })
+}
+
+/// A session in a store where the names `[k, 0]` for `k` below `taken` are taken. Returns the result and the number of
+/// random parts that were asked for.
+fn create_with_taken_names(taken: u8) -> (io::Result<PathBuf>, usize) {
+    let base = Base::new();
+    let store = base.store();
+    let now = epoch_plus(1_798_804_800);
+    let case = CaseName::default_case();
+    let case_dir = store.join("cases").join(case.as_str());
+    fs::create_dir_all(&case_dir).unwrap();
+    for k in 0..taken {
+        let id = SessionId::new(now, "web01", [k, 0]);
+        fs::create_dir(case_dir.join(id.as_str())).unwrap();
+    }
+    RANDOM.with(|cell| {
+        *cell.borrow_mut() = ((0..taken).map(|k| [k, 0]).chain([[0xc8, 1]]).collect(), 0);
+    });
+    let made =
+        Recorder::create_with(&store, &case, "web01", now, lim()).map(|r| r.dir().to_path_buf());
+    let asked = RANDOM.with(|cell| cell.borrow().1);
+    // The folder of the test stays until the end of this function only; the name is what counts.
+    (made, asked)
+}
+
+#[test]
+fn a_name_that_is_taken_gets_a_new_random_part_eight_times_and_then_the_session_is_refused() {
+    // No collision: one random part.
+    let (made, asked) = create_with_taken_names(0);
+    assert!(made.unwrap().ends_with("20270101T120000Z-web01-c801"));
+    assert_eq!(asked, 1);
+    // Up to eight names taken: the ninth try is the one that works.
+    for taken in [1, 7, 8] {
+        let (made, asked) = create_with_taken_names(taken);
+        let made = made.unwrap_or_else(|e| panic!("{taken} taken: {e}"));
+        assert!(
+            made.ends_with("20270101T120000Z-web01-c801"),
+            "{taken}: {made:?}"
+        );
+        assert_eq!(asked, usize::from(taken) + 1, "{taken} taken");
+    }
+    // Nine taken: no tenth try.
+    let (made, asked) = create_with_taken_names(9);
+    assert_eq!(made.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(asked, 9);
+}
+
+#[test]
+fn a_store_below_a_file_is_refused_with_the_reason_and_a_folder_that_is_there_is_taken() {
+    let base = Base::new();
+    let file = base.0.join("plain");
+    fs::write(&file, b"x").unwrap();
+    let error = private_dir_as(&file.join("store"), me()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{error}");
+    let error = private_dir_as(&base.0.join("missing").join("store"), me()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    // A parent that cannot be written gives the reason of the make, not a "not found" of a look at a name that is not there.
+    let closed = base.0.join("closed");
+    fs::DirBuilder::new().mode(0o500).create(&closed).unwrap();
+    if fs::File::create(closed.join("probe")).is_err() {
+        let error = private_dir_as(&closed.join("store"), me()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    // Null control: a folder that is not there is made, one that is there is taken.
+    let folder = base.0.join("store");
+    assert!(private_dir_as(&folder, me()).is_ok());
+    assert!(private_dir_as(&folder, me()).is_ok());
+}

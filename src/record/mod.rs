@@ -273,6 +273,17 @@ fn cut_injected() -> bool {
     false
 }
 
+/// The random part of the name of a session. A test can make it a known one, to make names collide.
+#[cfg(test)]
+fn session_random() -> io::Result<[u8; 2]> {
+    tests::session_random()
+}
+
+#[cfg(not(test))]
+fn session_random() -> io::Result<[u8; 2]> {
+    crate::runtime_dir::random_bytes::<2>()
+}
+
 /// Whether a failed write says that the disk (or the quota) has no room, and not that this file is the trouble.
 fn lacks_space(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
@@ -365,7 +376,7 @@ impl Recorder {
         private_dir(&case_dir)?;
         let mut tries = 0;
         let dir = loop {
-            let id = SessionId::new(now, host, crate::runtime_dir::random_bytes::<2>()?);
+            let id = SessionId::new(now, host, session_random()?);
             let dir = case_dir.join(id.as_str());
             match DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => break dir,
