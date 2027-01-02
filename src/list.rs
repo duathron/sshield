@@ -463,6 +463,23 @@ mod tests {
         }
     }
 
+    /// `verification` of a record that nobody writes: asked again while the answer is "still running". A copy of the lock
+    /// descriptor in a process that another test makes for a moment (between `fork` and `exec`) holds the lock too.
+    fn settled_verification(store: &Path, word: &std::ffi::OsStr) -> Outcome {
+        for _ in 0..100 {
+            let outcome = verification(store, word);
+            if !outcome
+                .err
+                .iter()
+                .any(|line| line.contains("still running"))
+            {
+                return outcome;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        verification(store, word)
+    }
+
     /// 2027-01-01T12:00:00Z plus `secs`.
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_798_804_800 + secs)
@@ -1094,7 +1111,7 @@ mod tests {
                 let got = resolve(&store.path(), std::ffi::OsStr::new(word)).unwrap();
                 assert_eq!(got.id, text, "{word}");
                 assert_eq!(
-                    verification(&store.path(), std::ffi::OsStr::new(word)).code,
+                    settled_verification(&store.path(), std::ffi::OsStr::new(word)).code,
                     0,
                     "{word}"
                 );
@@ -1161,7 +1178,7 @@ mod tests {
         let store = Store::new();
         let dir = sealed(&store, "default", "web01", 0, 2);
         let name = dir.file_name().unwrap().to_os_string();
-        let outcome = verification(&store.path(), &name);
+        let outcome = settled_verification(&store.path(), &name);
         assert_eq!(outcome.code, 0);
         assert_eq!(outcome.out[0], "sealed, intact");
         // the name of the session that was checked: the same word gives another session under `last`
@@ -1175,24 +1192,24 @@ mod tests {
             "{outcome:?}"
         );
         // a beginning of the name and `last` print the whole name
-        let begin = verification(
+        let begin = settled_verification(
             &store.path(),
             std::ffi::OsStr::new(&name.to_string_lossy()[..8]),
         );
         assert_eq!(begin, outcome);
         assert_eq!(
-            verification(&store.path(), std::ffi::OsStr::new("last")),
+            settled_verification(&store.path(), std::ffi::OsStr::new("last")),
             outcome
         );
         assert!(outcome.err.is_empty());
         // the seal is the hash that the writer returned, and the same for the same record
-        assert_eq!(verification(&store.path(), &name), outcome);
+        assert_eq!(settled_verification(&store.path(), &name), outcome);
         // a changed byte: altered, status 1, no seal line (nothing vouches for the file)
         let raw = dir.join("stream.raw");
         let mut data = fs::read(&raw).unwrap_or_default();
         data.push(b'x');
         fs::write(&raw, data).unwrap();
-        let changed = verification(&store.path(), &name);
+        let changed = settled_verification(&store.path(), &name);
         assert_eq!(changed.code, 1, "{changed:?}");
         assert!(changed.out[0].starts_with("altered: "), "{changed:?}");
         assert_eq!(
@@ -1267,15 +1284,15 @@ mod tests {
         let store = Store::new();
         let dir = sealed(&store, "default", "web01", 0, 1);
         let name = dir.file_name().unwrap().to_os_string();
-        let good = verification(&store.path(), &name);
-        assert_eq!(good.code, 0);
+        let good = settled_verification(&store.path(), &name);
+        assert_eq!(good.code, 0, "{good:?}");
         // events.jsonl is now a link to the same file
         let events = dir.join("events.jsonl");
         let real = dir.join("real.jsonl");
         fs::rename(&events, &real).unwrap();
         symlink(&real, &events).unwrap();
         let path = store.path();
-        let shown = within(20, move || verification(&path, &name));
+        let shown = within(20, move || settled_verification(&path, &name));
         assert_eq!(shown.code, 2, "{shown:?}");
         assert!(shown.out.is_empty());
         assert_eq!(shown.err.len(), 1, "{shown:?}");
