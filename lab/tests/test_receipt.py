@@ -12,15 +12,19 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from test_handshake_lab import container_only, fake_bash, line_of, run_shld
+from test_handshake_lab import READY, container_only, fake_bash, line_of, run_shld
 from test_record import kinds, read_events, seal_of, the_session
 from test_session import Session, shld
 from test_shsu import PASSWORD
 from test_shsu import session as shsu_session
 
 CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-FIRST = re.compile(r"^shld     lab  (\d\d):(\d\d):(\d\d)  (\d+) commands?$", re.M)
+FIRST = re.compile(r"^shld     lab  (\d\d):(\d\d):(\d\d)  (\d+) commands? \(host report\)$", re.M)
 SEAL = re.compile(r"^seal     ([0-9a-f]{64})   keep it separately to prove later changes$", re.M)
+
+
+STARTED = "programs shld started on the host: sh, bash, base64, stty, head"
+ASKED = "shld asked the host to start: sh, bash, base64, stty, head; whether they ran is not known"
 
 
 def plain(screen: str | bytes) -> str:
@@ -98,9 +102,12 @@ def test_a_host_that_gives_a_plain_session_has_a_receipt_with_no_count_and_the_r
     receipt = screen[found.start() :]
     assert re.search(r"^ {9}timeline: none \(.+\)$", receipt, re.M), receipt
     assert SEAL.search(receipt), receipt
+    # the shell of the tool never came up: the programs were asked for, and nothing says that they ran
+    assert ASKED in receipt and "started on the host" not in receipt, receipt
     # null control: the same run on a host in order counts commands and has no timeline line
     good = receipt_of(run_shld(tmp_path / "good").screen)
     assert "no commands counted" not in good and "timeline:" not in good, good
+    assert STARTED in good and "asked the host" not in good, good
 
 
 def test_shsu_adds_sudo_to_the_programs_and_a_session_without_it_does_not(tmp_path: Path):
@@ -112,7 +119,9 @@ def test_shsu_adds_sudo_to_the_programs_and_a_session_without_it_does_not(tmp_pa
         with_shsu = plain(r.s.received)
     assert PASSWORD not in with_shsu, "the password is nowhere on the terminal"
     receipt = receipt_of_any(with_shsu)
-    assert re.search(r"programs shld started on the host: .*head, sudo \(shsu\)", receipt), receipt
+    # what the tool knows is not said of `sudo`; what the host reported is named as its report
+    assert re.search(r"programs shld started on the host: sh, bash, base64, stty, head$", receipt, re.M), receipt
+    assert "sudo (shsu)" in receipt and "the host reported" in receipt, receipt
     with shsu_session(tmp_path / "without") as r:
         r.say("echo nothing")
         r.leave()
@@ -120,6 +129,7 @@ def test_shsu_adds_sudo_to_the_programs_and_a_session_without_it_does_not(tmp_pa
         without = plain(r.s.received)
     programs = re.search(r"programs shld started on the host: (.*)", receipt_of_any(without))
     assert programs and programs.group(1).endswith("stty, head") and "sudo" not in programs.group(1), without
+    assert "the host reported" not in receipt_of_any(without), without
 
 
 def receipt_of_any(screen: str) -> str:
@@ -161,10 +171,54 @@ def test_tmux_is_named_with_its_session_and_that_it_is_not_checked_and_only_with
             assert s.end(20) == ("exited", 0), s.received[-300:]
             shown = plain(s.received)
     receipt = receipt_of_any(shown)
-    assert re.search(r"^ {9}programs shld started on the host: .*head, tmux \(--tmux\)$", receipt, re.M), receipt
-    assert "\n         tmux session w1: not checked\n" in receipt, receipt
+    assert re.search(r"^ {9}programs shld started on the host: sh, bash, base64, stty, head$", receipt, re.M), receipt
+    assert "tmux (--tmux)" not in receipt, receipt
+    assert "\n         tmux session w1: asked for (--tmux), whether it started is not known\n" in receipt, receipt
     # null control: the same kind of session without the option names no tmux
     control = receipt_of(run_shld(tmp_path / "plain").screen)
     named = [line for line in control.splitlines() if "(--tmux)" in line or line.strip().startswith("tmux session")]
     if named:
         raise AssertionError(repr(control))
+
+
+def test_tmux_asked_for_where_it_is_not_started_is_not_said_to_have_started(tmp_path: Path):
+    """The host is already inside tmux (`TMUX` is set): the shell of the tool says that `tmux` is not started. The
+    receipt says that it was asked for and that it is not known whether it started, and it never says that it did."""
+    from test_handshake_lab import expect_prompt, real_run
+
+    with real_run(tmp_path, None, host_env={"TMUX": "/tmp/x,1,0"}) as lb:  # noqa: S108
+        argv = [shld(), "-F", str(lb.config), "--tmux", "w1", lb.host]
+        with Session(tmp_path, "", argv=argv) as s:
+            assert s.expect(b"shld: already inside tmux: w1 is not started", 20), s.received
+            assert expect_prompt(s, 30), s.received[-300:]
+            s.type(b"exit 4\r")
+            assert s.end(20) == ("exited", 4), s.received[-300:]
+            shown = plain(s.received)
+    receipt = receipt_of_any(shown)
+    assert "tmux (--tmux)" not in receipt and "keeps running on this host" not in receipt, receipt
+    assert "\n         tmux session w1: asked for (--tmux), whether it started is not known\n" in receipt, receipt
+    # null control: the same run without the option says nothing about tmux
+    (tmp_path / "plain").mkdir()
+    with real_run(tmp_path / "plain", None, host_env={"TMUX": "/tmp/x,1,0"}) as lb:  # noqa: S108
+        with Session(tmp_path / "plain", "", argv=[shld(), "-F", str(lb.config), lb.host]) as s:
+            assert expect_prompt(s, 30), s.received[-300:]
+            s.type(b"exit 4\r")
+            assert s.end(20) == ("exited", 4), s.received[-300:]
+            control = plain(s.received)
+    named = [line for line in receipt_of_any(control).splitlines() if "(--tmux)" in line or "tmux session" in line]
+    if named:
+        raise AssertionError(repr(control))
+
+
+def test_a_forced_command_that_gives_its_own_shell_is_not_said_to_have_run_our_programs(tmp_path: Path):
+    """A `ForceCommand` that ignores the start command of the tool: the host gives a shell of its own. The receipt
+    says what the tool asked for, not that it ran."""
+    force = f"{READY} BASH_SILENCE_DEPRECATION_WARNING=1 PS1='FORCED> ' exec bash --noprofile --norc -i"
+    run = run_shld(tmp_path / "forced", force=force, line=b"FORCED> ")
+    assert run.result == ("exited", 7), run.screen
+    receipt = receipt_of_any(plain(run.screen))
+    assert ASKED in receipt and "started on the host" not in receipt, receipt
+    assert SEAL.search(receipt), receipt
+    # null control: the host without a forced command runs them, and the receipt says so
+    good = receipt_of(run_shld(tmp_path / "good").screen)
+    assert STARTED in good and "asked the host" not in good, good

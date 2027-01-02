@@ -12,7 +12,7 @@ pub mod event;
 pub mod verify;
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -31,6 +31,8 @@ use event::{CaseName, End, Event, Seal, Stamp, StreamMark, Warn};
 struct Limits {
     /// Bytes of `stream.raw`.
     raw_max: u64,
+    /// Bytes of `stream.idx`: the limit that `verify` reads, so that a record that was written is never too large to read.
+    idx_max: u64,
     /// Bytes of `events.jsonl`; a part of `reserve` stays free for the last two lines.
     events_max: u64,
     /// `stream.raw` stops when less than this is free on the disk.
@@ -42,6 +44,7 @@ struct Limits {
 impl Limits {
     const STANDARD: Limits = Limits {
         raw_max: 2 << 30,
+        idx_max: IDX_MAX,
         events_max: 256 << 20,
         min_free: 1 << 30,
         reserve: 64 << 10,
@@ -59,13 +62,16 @@ const FREE_EVERY_BYTES: u64 = 1 << 20;
 const FREE_EVERY: Duration = Duration::from_secs(5);
 /// Warnings per session (the last one says that there are no more).
 const MAX_WARNS: u32 = 100;
-/// The limit of `stream.idx`, used by `verify` (a block of 64 KB gives a line of at most 40 bytes).
+/// The limit of `stream.idx`, for the writer and for `verify` (a block of 64 KB gives a line of at most 40 bytes).
 const IDX_MAX: u64 = 64 << 20;
 
 const RAW: &str = "stream.raw";
 const IDX: &str = "stream.idx";
 const EVENTS: &str = "events.jsonl";
 const RESERVE: &str = "reserve";
+/// How long the writer waits for a reader (`ls`, `verify`) that holds its shared lock in the moment between the making
+/// of `events.jsonl` and the lock of the writer. A reader must never stop a session from starting.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests;
@@ -221,6 +227,22 @@ pub(crate) fn new_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Take the exclusive lock of `events.jsonl`. It is a new file, so the only one that can hold it is a reader that opened it
+/// in the moment since it was made: wait for that reader for `wait` at most (it lets go at once).
+fn lock_events(file: &File, wait: Duration) -> io::Result<()> {
+    let end = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
 /// Which file of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -238,6 +260,33 @@ fn injected(kind: Kind) -> bool {
 #[cfg(not(test))]
 fn injected(_kind: Kind) -> bool {
     false
+}
+
+/// Whether a test wants the cut back after a failed write to fail as well (a disk that is full to the last byte).
+#[cfg(test)]
+fn cut_injected() -> bool {
+    tests::cut_fails()
+}
+
+#[cfg(not(test))]
+fn cut_injected() -> bool {
+    false
+}
+
+/// The random part of the name of a session. A test can make it a known one, to make names collide.
+#[cfg(test)]
+fn session_random() -> io::Result<[u8; 2]> {
+    tests::session_random()
+}
+
+#[cfg(not(test))]
+fn session_random() -> io::Result<[u8; 2]> {
+    crate::runtime_dir::random_bytes::<2>()
+}
+
+/// Whether a failed write says that the disk (or the quota) has no room, and not that this file is the trouble.
+fn lacks_space(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
 }
 
 /// What `seal` returns. `seal` is the hash of the seal line, or `None` when it could not be written; then `reason` says
@@ -292,6 +341,12 @@ pub struct Recorder {
     events_len: u64,
     events_dead: bool,
     events_full: bool,
+    /// A write failed for lack of space: the room that was held back is for a warning, the end and the seal only.
+    no_space: bool,
+    /// A cut back of `stream.raw` or `stream.idx` after a failed write failed too: a part of a block may stand after the
+    /// bytes that the seal covers. `seal` tries the cut once more and writes no seal when it fails again.
+    raw_dirty: bool,
+    idx_dirty: bool,
     n: u64,
     prev: [u8; 32],
     warns: u32,
@@ -325,7 +380,7 @@ impl Recorder {
         private_dir(&case_dir)?;
         let mut tries = 0;
         let dir = loop {
-            let id = SessionId::new(now, host, crate::runtime_dir::random_bytes::<2>()?);
+            let id = SessionId::new(now, host, session_random()?);
             let dir = case_dir.join(id.as_str());
             match DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => break dir,
@@ -335,7 +390,7 @@ impl Recorder {
         };
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let events = new_file(&dir.join(EVENTS))?;
-        events.try_lock()?;
+        lock_events(&events, LOCK_WAIT)?;
         let raw = new_file(&dir.join(RAW))?;
         let idx = new_file(&dir.join(IDX))?;
         let mut reserve = new_file(&dir.join(RESERVE))?;
@@ -368,6 +423,9 @@ impl Recorder {
             events_len: 0,
             events_dead: false,
             events_full: false,
+            no_space: false,
+            raw_dirty: false,
+            idx_dirty: false,
             n: 0,
             prev: [0; 32],
             warns: 0,
@@ -394,12 +452,33 @@ impl Recorder {
         self.total
     }
 
+    /// The clock of the record: the wall time at its start and the moment that this is the time of. Every event of the
+    /// session takes its time from it (`wall`), the marks of the shell too, so the times stand in the order of the lines.
+    pub fn clock(&self) -> (SystemTime, Instant) {
+        (self.started_at, self.started)
+    }
+
+    /// The time now, on the clock of the record.
+    pub fn now(&self) -> SystemTime {
+        self.wall(Instant::now())
+    }
+
     /// UTC time of an `Instant` of this session.
     fn wall(&self, now: Instant) -> SystemTime {
         self.started_at + now.saturating_duration_since(self.started)
     }
 
+    /// The one place that decides whether a file may be written now. After a lack of space the room that was held back is
+    /// for the last lines of `events.jsonl` (a warning, the end, the seal): the output and its index write nothing more,
+    /// and what they would have written is counted as dropped.
+    fn may_write(&self, kind: Kind) -> bool {
+        kind == Kind::Events || !self.no_space
+    }
+
     fn write(&mut self, kind: Kind, bytes: &[u8]) -> io::Result<()> {
+        if !self.may_write(kind) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         if injected(kind) {
             // What a full disk does: part of the bytes are written, then the call fails.
             self.file(kind).write_all(&bytes[..bytes.len() / 2])?;
@@ -418,7 +497,7 @@ impl Recorder {
 
     /// Cut a file back to the last good place after a failed write. `false` when that fails too.
     fn cut_back(&mut self, kind: Kind, len: u64) -> bool {
-        self.file(kind).set_len(len).is_ok()
+        !cut_injected() && self.file(kind).set_len(len).is_ok()
     }
 
     /// Give the held-back bytes to the disk: the last lines need them. Called at the first failed write and before the
@@ -430,6 +509,15 @@ impl Recorder {
             .open(self.dir.join(RESERVE))
         {
             let _ = file.set_len(0);
+        }
+    }
+
+    /// A write failed: the room that was held back goes to the disk now (the warning about it and the last lines need
+    /// it). After a lack of space nothing but a warning, the end and the seal may use it (see `event`).
+    fn failed(&mut self, error: &io::Error) {
+        self.release_reserve();
+        if lacks_space(error) {
+            self.no_space = true;
         }
     }
 
@@ -487,9 +575,10 @@ impl Recorder {
                 }
                 Err(e) => {
                     self.errors += 1;
-                    self.release_reserve();
-                    // A cut back that fails too leaves a partial block; `verify` then reports the size.
-                    let _ = self.cut_back(Kind::Raw, self.raw_written);
+                    self.failed(&e);
+                    // A cut back that fails too leaves a partial block: `seal` tries again and, if it still fails, writes
+                    // no seal (a seal that the files do not fit is never written).
+                    self.raw_dirty |= !self.cut_back(Kind::Raw, self.raw_written);
                     stop = Some(format!("stream.raw stopped: write failed ({e})"));
                 }
             }
@@ -511,6 +600,16 @@ impl Recorder {
         }
         let micros = since.saturating_duration_since(self.started).as_micros();
         let line = format!("{micros} {bytes}\n");
+        if self.idx_written + line.len() as u64 > self.limits.idx_max {
+            // The reader would call a longer file altered: the index stops here, as after a failed write.
+            self.errors += 1;
+            self.idx_stopped = true;
+            self.warn(
+                "stream.idx stopped: the size limit is reached".into(),
+                Instant::now(),
+            );
+            return;
+        }
         match self.write(Kind::Idx, line.as_bytes()) {
             Ok(()) => {
                 self.idx_hash.update(line.as_bytes());
@@ -518,8 +617,8 @@ impl Recorder {
             }
             Err(e) => {
                 self.errors += 1;
-                self.release_reserve();
-                let _ = self.cut_back(Kind::Idx, self.idx_written);
+                self.failed(&e);
+                self.idx_dirty |= !self.cut_back(Kind::Idx, self.idx_written);
                 self.idx_stopped = true;
                 self.warn(
                     format!("stream.idx stopped: write failed ({e})"),
@@ -587,6 +686,11 @@ impl Recorder {
             other => other,
         };
         let last_two = matches!(event, Event::End(_) | Event::Seal(_));
+        if self.no_space && !last_two && !matches!(event, Event::Warn(_)) {
+            // The room that was held back is for the last lines: this line is counted, not written.
+            self.errors += 1;
+            return;
+        }
         let room = if last_two {
             self.limits.events_max + self.limits.reserve
         } else {
@@ -631,7 +735,7 @@ impl Recorder {
         bytes.push(b'\n');
         if let Err(e) = self.write(Kind::Events, &bytes) {
             self.errors += 1;
-            self.release_reserve();
+            self.failed(&e);
             if !self.cut_back(Kind::Events, self.events_len) {
                 self.events_dead = true;
             }
@@ -650,6 +754,13 @@ impl Recorder {
         self.release_reserve();
         let at = self.wall(now);
         self.event(Event::End(end), at);
+        let mut unfit = None;
+        if self.raw_dirty && !self.cut_back(Kind::Raw, self.raw_written) {
+            unfit = Some("stream.raw could not be cut back to the last good place");
+        }
+        if self.idx_dirty && !self.cut_back(Kind::Idx, self.idx_written) {
+            unfit = Some("stream.idx could not be cut back to the last good place");
+        }
         for file in [&self.raw, &self.idx] {
             if file.sync_all().is_err() {
                 self.errors += 1;
@@ -664,8 +775,12 @@ impl Recorder {
             dropped_bytes: self.dropped,
             write_errors: self.errors,
         });
-        // The seal line is built once and written once; what went wrong before is in its counters.
-        let written = self.append(&seal, self.wall(Instant::now()));
+        // The seal line is built once and written once; what went wrong before is in its counters. Files that the seal
+        // would not fit get no seal: the session is unsealed and the reason says why, never altered.
+        let written = match unfit {
+            Some(reason) => Err(io::Error::other(reason)),
+            None => self.append(&seal, self.wall(Instant::now())),
+        };
         let _ = self.events.sync_all();
         let _ = fs::remove_file(self.dir.join(RESERVE));
         match written {

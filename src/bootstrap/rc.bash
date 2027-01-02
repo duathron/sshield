@@ -66,8 +66,14 @@ shsu() {
 }
 # For C and T: the number of the last history entry, `;`, its text as `%q`. The number is the `\!` of the prompt before
 # exactly when the text is the command that ran (a line that HISTCONTROL kept out leaves an older entry).
+# The argument is `\#`, the number of the prompt, for T (bash before 4.4): at the first prompt of a shell no command came
+# before, and the last entry of the history is one of an earlier session (a host that keeps its history file): none.
 __shld_c() {
     builtin local __shld_a __shld_b
+    if [[ ${1-} == 1 ]]; then
+        builtin printf ';%q' ''
+        builtin return 0
+    fi
     __shld_a=$({ HISTTIMEFORMAT=; [[ -z ${HISTTIMEFORMAT-} ]] && builtin history 1; } 2>/dev/null)
     __shld_a=${__shld_a#"${__shld_a%%[0-9]*}"}
     __shld_b=${__shld_a%%[!0-9]*}
@@ -202,7 +208,7 @@ __shld_main() {
         __shld_ka=$__shld_ko'A'$__shld_kn'\#;\!'$__shld_kz
         __shld_kb=$__shld_ko'B'$__shld_kn'\#'$__shld_kz
         if [[ $__shld_v == 0 ]]; then
-            __shld_kt=$__shld_ko'T'$__shld_kn'\#;$(__shld_s=$?;__shld_c;"builtin" exit "$__shld_s")'$__shld_kz
+            __shld_kt=$__shld_ko'T'$__shld_kn'\#;$(__shld_s=$?;__shld_c \#;"builtin" exit "$__shld_s")'$__shld_kz
         else
             PS0='\033]133;C'$__shld_kn'${__shld_nr};$(__shld_c)\a'${PS0-}
             builtin export -n PS0

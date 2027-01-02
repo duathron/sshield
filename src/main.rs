@@ -101,6 +101,12 @@ fn pass_through(args: &[OsString], not_recorded: Option<&str>) -> ExitCode {
 /// An interactive session: `ssh -t` in a PTY of its own, unless the configuration of `ssh` says that the user asked for
 /// something else.
 fn session(args: &[OsString], request: &Request) -> ExitCode {
+    // A file size limit of the user (`ulimit -f`) makes a write to the record fail, and the record goes on without it;
+    // it must not end the tool, and with it the session. The programs of the tool get the signal as it was at the start.
+    let _ = pty::sys::survive_size_limit();
+    // A caller that ignores SIGCHLD would make the kernel reap `ssh -G` and the monitor before the tool can wait for
+    // them. `ssh` and every program that the tool becomes get the disposition of the caller back.
+    let _ = pty::sys::reap_normally();
     let ssh = match ssh::find() {
         Ok(ssh) => ssh,
         Err(message) => return fail(&message),
@@ -250,6 +256,7 @@ fn shared_session(
                 coverage: &ran.coverage,
                 modes: &request.modes,
                 shsu: ran.shsu,
+                up: ran.up,
                 record: closed.as_ref(),
             });
             true
@@ -351,6 +358,10 @@ fn session_over(
     let mut handshake = Handshake::new(bootstrap, request.modes.promise(), Instant::now())
         .with_tmux(request.modes.tmux.is_some())
         .with_events(record.is_some());
+    if let Some(record) = record.as_ref() {
+        let (wall, at) = record.recorder.clock();
+        handshake = handshake.on_clock(wall, at);
+    }
     progress.started = Some(Instant::now());
     say(&status_line(request));
     let first = hooked(
@@ -508,5 +519,70 @@ mod tests {
                 Ok(Ending::Signal(sig))
             );
         }
+    }
+    fn request_for(host: &str, record: bool, case: &str) -> Request {
+        Request {
+            ssh_args: Vec::new(),
+            host: OsString::from(host),
+            modes: bootstrap::Modes::default(),
+            record,
+            case: record::event::CaseName::new(case).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_host_is_what_stands_after_the_last_at_sign_and_nothing_else() {
+        for (typed, host) in [
+            ("web01", "web01"),
+            ("root@web01", "web01"),
+            ("a@b@web01", "web01"),
+            ("web01.example.org", "web01.example.org"),
+            ("user@", ""),
+            ("", ""),
+        ] {
+            assert_eq!(
+                host_of(&request_for(typed, true, "default")),
+                host,
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_before_the_session_names_the_host_the_case_and_whether_it_is_kept() {
+        assert_eq!(
+            status_line(&request_for("root@web01", true, "acme-0142")),
+            "shld  web01  case acme-0142  recording"
+        );
+        assert_eq!(
+            status_line(&request_for("web01", false, "default")),
+            "shld  web01  case default  not recorded (--no-record)"
+        );
+    }
+
+    #[test]
+    fn a_record_is_made_only_when_the_session_is_recorded() {
+        assert!(
+            record_of(&request_for("web01", false, "default"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_session_that_did_not_run_says_why_and_one_that_ran_says_nothing() {
+        assert_eq!(
+            refusal_reason(&Ok(Finished::Refused("x".into()))),
+            Some("no session was opened")
+        );
+        assert_eq!(
+            refusal_reason(&Err("shld: x".to_string())),
+            Some("the tool failed")
+        );
+        assert_eq!(refusal_reason(&Ok(Finished::Ending(Ending::Exit(0)))), None);
+        assert_eq!(
+            refusal_reason(&Ok(Finished::Ending(Ending::Signal(9)))),
+            None
+        );
     }
 }

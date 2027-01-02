@@ -330,6 +330,9 @@ def run_shld(
                     prompt = expect_prompt(s)
                 s.type(b"echo $((6*7))\r")
                 typed = s.expect(b"42", 10)
+                if prompt:
+                    # the next prompt first: a line typed before its prompt is a gap in a shell before bash 4.4
+                    expect_prompt(s)
                 s.type(f"exit {status}\r".encode())
             result = s.end(WAIT_REAL if not drive else 15)
             return Run(screen(s), result, prompt, typed, sessions(lb))

@@ -201,3 +201,48 @@ def test_the_marks_of_a_bash_of_an_image_and_the_reader_agree_also_for_a_long_se
     assert not [e["text"] for e in events if e["type"] == "warn"], "a normal session has no warning"
     assert b"133;" not in STATUS.sub(b"", seen) and b"7711;" not in seen
     assert next(e for e in events if e["type"] == "end")["timeline"] == {"state": "full"}
+
+
+def test_shsu_with_a_password_and_the_shell_ended_by_ctrl_d_is_full_and_the_password_is_no_line(tmp_path: Path):
+    """The Enter of the password is typed while `shsu` runs, and the new shell starts with a clean prompt: it must not
+    count as a line typed ahead there. Ctrl-D ends the new shell, the next prompt is the old one."""
+    with session(tmp_path) as r:
+        r.say("echo one")
+        r.into("shsu")
+        r.say("echo two")
+        r.type(b"\x04")
+        assert r.prompt(15), r.s.received[r.s.mark :]
+        r.say("echo three")
+    events = read_events(the_session(tmp_path / "run"))
+    found = cmds(events)
+    said = [c["text"] for c in found if c["text"] and c["text"].startswith("echo")]
+    assert said == ["echo one", "echo two", "echo three"], said
+    end = next(e for e in events if e["type"] == "end")
+    assert end["timeline"] == {"state": "full"}, (end, [(c["text"], c["level"]) for c in found])
+
+
+@pytest.mark.skipif(not LAB, reason="needs the bash 5.2 of the lab container: bracketed paste, a real sudo")
+def test_lines_pasted_in_one_go_into_shsu_are_a_command_each_of_the_new_shell(tmp_path: Path):
+    """Bash 5.1 and later: the lines of a paste run one after the other with no prompt between them. In the shell of
+    `shsu` as in the login shell each is a command of its own, with its text; only the last has a status."""
+    with session(tmp_path) as r:
+        r.into("shsu")
+        r.type(b"\x1b[200~echo sp-1\necho sp-2\necho sp-3\x1b[201~\r")
+        assert r.prompt(15), r.s.received[r.s.mark :]
+        r.say("echo sp-typed")
+        r.out_of()
+        r.say("echo sp-after")
+    events = read_events(the_session(tmp_path / "run"))
+    found = [
+        (c["text"], c["status"], c["level"]) for c in cmds(events) if c["text"] and c["text"].startswith("echo sp")
+    ]
+    assert found == [
+        ("echo sp-1", None, 1),
+        ("echo sp-2", None, 1),
+        ("echo sp-3", 0, 1),
+        ("echo sp-typed", 0, 1),
+        ("echo sp-after", 0, 0),
+    ], found
+    end = next(e for e in events if e["type"] == "end")
+    assert end["timeline"] == {"state": "full"}, (end, [(c["text"], c["level"]) for c in cmds(events)])
+    assert not [e["text"] for e in events if e["type"] == "warn"]

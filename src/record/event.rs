@@ -119,7 +119,11 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
     if !(1..=12).contains(&month) || day == 0 {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
     let era = y / 400;
     let year_of_era = y % 400;
     let shifted_month = (month + 9) % 12;
@@ -183,6 +187,9 @@ pub struct Start {
     pub payload_sha256: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// The command line, the host or the user was cut so that the line fits the limit that `verify` reads.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// The connection as the host reports it (`SSH_CONNECTION`).
@@ -212,6 +219,9 @@ pub enum StartSource {
     Mark,
     /// The first Enter after the prompt: the mark is missing.
     Enter,
+    /// The line was typed before its prompt (a paste, a fast hand) in a shell that sends no `C`: the start is the mark
+    /// `B` of the prompt before it, so it is not exact; the command began after it.
+    Ahead,
 }
 
 /// A command. `off` and `len` are the range in `stream.raw` (marks included). `level` is 0 for the shell of the login
@@ -252,8 +262,15 @@ pub enum Coverage {
     Full,
     /// There were no marks at all; `reason` says why.
     None { reason: String },
-    /// The marks stopped at `since`; `enters` lines were entered after that without a mark.
-    Gap { since: Stamp, enters: u64 },
+    /// The timeline may miss a command. Without `cause`: the marks stopped at `since`, `enters` lines were entered after
+    /// that without a mark. With a `cause` (one line of text): `since` is where the doubt begins, `enters` the lines that
+    /// are in doubt (0 when that is not a count of lines).
+    Gap {
+        since: Stamp,
+        enters: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
+    },
 }
 
 /// The reason in `end.reason` of a session whose login failed: `state` shows it as `login failed`.
@@ -346,6 +363,7 @@ mod tests {
             payload_sha256: None,
             cols: 80,
             rows: 24,
+            cut: false,
         })
     }
 
@@ -463,10 +481,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Coverage::Gap {
                 since: at(86_400, 0),
-                enters: 3
+                enters: 3,
+                cause: None,
             })
             .unwrap(),
             json!({"state": "gap", "since": "1970-01-02T00:00:00.000Z", "enters": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(Coverage::Gap {
+                since: at(86_400, 0),
+                enters: 1,
+                cause: Some("lines were typed before their prompt".into()),
+            })
+            .unwrap(),
+            json!({"state": "gap", "since": "1970-01-02T00:00:00.000Z", "enters": 1,
+                   "cause": "lines were typed before their prompt"})
         );
     }
 
@@ -526,6 +555,62 @@ mod tests {
         }
         // Null control: a leap day that exists.
         assert!(Stamp::parse("2028-02-29T12:00:00.000Z").is_some());
+    }
+
+    #[test]
+    fn every_day_from_1970_to_2500_has_its_date_and_its_time_text() {
+        fn leap(year: u64) -> bool {
+            year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        }
+        // The fixed dates that a wrong sum in the calendar gets wrong: the first March after 1970, the first March
+        // after a century that is no leap year, and a leap day of a year that divides by 400.
+        for (secs, text) in [
+            (5_097_600, "1970-03-01T00:00:00.000Z"),
+            (4_107_542_400, "2100-03-01T00:00:00.000Z"),
+            (4_107_456_000, "2100-02-28T00:00:00.000Z"),
+            (13_574_563_200, "2400-02-29T00:00:00.000Z"),
+        ] {
+            assert_eq!(at(secs, 0).text(), text);
+        }
+        // An independent count: month lengths from a table and a leap rule, one day at a time.
+        let mut days = 0u64;
+        for year in 1970..=2500 {
+            for (month, length) in [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+                .into_iter()
+                .enumerate()
+            {
+                let month = month as u64 + 1;
+                let length = length + u64::from(month == 2 && leap(year));
+                for day in 1..=length {
+                    assert_eq!(civil(days), (year, month, day), "day {days}");
+                    assert_eq!(days_from_civil(year, month, day), Some(days));
+                    days += 1;
+                }
+            }
+        }
+        // Null control of the count: the day after the last day of 2500 is the first of 2501.
+        assert_eq!(civil(days), (2501, 1, 1));
+        assert_eq!(days_from_civil(2100, 2, 29), None, "2100 is no leap year");
+        assert!(days_from_civil(2400, 2, 29).is_some());
+    }
+
+    #[test]
+    fn a_date_outside_the_calendar_is_no_day_count() {
+        // Year 0 would run below zero in the shift of the first two months.
+        for (y, m, d) in [
+            (0, 1, 1),
+            (0, 2, 1),
+            (0, 13, 1),
+            (2027, 0, 1),
+            (2027, 13, 1),
+            (2027, 3, 0),
+            (2027, 1, 0),
+        ] {
+            assert_eq!(days_from_civil(y, m, d), None, "{y}-{m}-{d}");
+        }
+        assert_eq!(Stamp::parse("0000-00-01T00:00:00.000Z"), None);
+        // Null control: a day that exists.
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
     }
 
     #[test]

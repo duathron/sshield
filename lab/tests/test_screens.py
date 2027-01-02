@@ -114,3 +114,81 @@ def test_the_shared_connection_line_is_accepted_for_shld_at_exit() -> None:
 )
 def test_anything_but_the_accepted_line_is_a_difference(step: str, target: str, got: screens.Screen) -> None:
     assert screens.differences(step, exit_screen(CLOSED), got, target)
+
+
+LINE = "shld  host  case default  recording"
+
+
+def login_screen(*lines: str, cursor: str = "13 0 1 0") -> screens.Screen:
+    return screens.Screen(screens.parse_cells([*lines, ""], 80), cursor)
+
+
+def test_the_line_before_the_session_is_accepted_for_shld_at_login() -> None:
+    ref = login_screen("remote-bash#", "")
+    got = login_screen(LINE, "remote-bash#", cursor="13 1 1 0")
+    assert not screens.differences("login", ref, got, "shld")
+    assert not screens.differences(
+        "login",
+        ref,
+        login_screen(LINE.replace("recording", "not recorded (--no-record)"), "remote-bash#", cursor="13 1 1 0"),
+        "shld",
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "target", "got"),
+    [
+        ("login", "shld", login_screen("shld  host  case default  recording x", "remote-bash#", cursor="13 1 1 0")),
+        ("login", "shld", login_screen("shld  host  case default  watching", "remote-bash#", cursor="13 1 1 0")),
+        ("login", "shld", login_screen(LINE, "remote-bash#", cursor="13 0 1 0")),
+        ("login", "shld", login_screen(LINE, "remote-bash$", cursor="13 1 1 0")),
+        ("login", "shld", login_screen(LINE, "other line", "remote-bash#", cursor="13 2 1 0")),
+        ("exit", "shld", login_screen(LINE, "remote-bash#", cursor="13 1 1 0")),
+        ("login", "ssh", login_screen(LINE, "remote-bash#", cursor="13 1 1 0")),
+    ],
+    ids=["more text", "other text", "cursor", "other prompt", "a second line", "other step", "other target"],
+)
+def test_anything_but_the_accepted_first_line_is_a_difference_at_login(
+    step: str, target: str, got: screens.Screen
+) -> None:
+    assert screens.differences(step, login_screen("remote-bash#", ""), got, target)
+
+
+RECEIPT = [
+    "shld     lab  00:00:09  no commands counted",
+    "host     sshield files: none",
+    "seal     abc   keep it",
+    "ove later",
+]
+
+
+def end_screen(*lines: str, cursor: str) -> screens.Screen:
+    return screens.Screen(screens.parse_cells([*lines, *[""] * (14 - len(lines))], 80), cursor)
+
+
+def test_the_receipt_is_accepted_for_shld_at_exit() -> None:
+    ref = end_screen("Connection to h closed.", "client status 0", cursor="0 2 1 0")
+    got = end_screen("Connection to h closed.", *RECEIPT, "client status 0", cursor="0 6 1 0")
+    assert not screens.differences("exit", ref, got, "shld")
+
+
+@pytest.mark.parametrize(
+    ("step", "target", "got"),
+    [
+        ("exit", "shld", end_screen("Connection to h closed.", *RECEIPT, "client status 0", cursor="0 5 1 0")),
+        ("exit", "shld", end_screen("Connection to h closed.", *RECEIPT, "client status 1", cursor="0 6 1 0")),
+        ("exit", "shld", end_screen("Connection to h closed.", "x", *RECEIPT, "client status 0", cursor="0 7 1 0")),
+        ("exit", "shld", end_screen("Connection to h closed.", *RECEIPT[1:], "client status 0", cursor="0 5 1 0")),
+        (
+            "exit",
+            "shld",
+            end_screen("Connection to h closed.", *RECEIPT, *RECEIPT, "client status 0", cursor="0 10 1 0"),
+        ),
+        ("login", "shld", end_screen("Connection to h closed.", *RECEIPT, "client status 0", cursor="0 6 1 0")),
+        ("exit", "ssh", end_screen("Connection to h closed.", *RECEIPT, "client status 0", cursor="0 6 1 0")),
+    ],
+    ids=["cursor", "status", "a row before", "no first line", "two receipts", "other step", "other target"],
+)
+def test_anything_but_the_receipt_is_a_difference_at_exit(step: str, target: str, got: screens.Screen) -> None:
+    ref = end_screen("Connection to h closed.", "client status 0", cursor="0 2 1 0")
+    assert screens.differences(step, ref, got, target)

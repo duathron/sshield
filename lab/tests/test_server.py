@@ -215,9 +215,10 @@ def test_busy_port_on_every_try_raises(monkeypatch):
 # --- life cycle: the lab owns its sshd and its directory from the first moment (F4)
 
 
-def lab_dirs() -> set[str]:
-    """Directories of labs in /tmp (not the matrix or stub work directories)."""
-    return {p for p in glob.glob("/tmp/shl-*") if not p.startswith(("/tmp/shl-matrix-", "/tmp/shl-stub-"))}  # noqa: S108
+def lab_dirs(prefix: str = "shl-") -> set[str]:
+    """Directories of labs in /tmp with this name prefix. A test that looks for its own leaks gives a prefix that only
+    its own children use (`SHL_LAB_PREFIX`), so the folders of other test runs at the same time are not seen."""
+    return set(glob.glob(f"/tmp/{prefix}*"))  # noqa: S108
 
 
 @pytest.fixture
@@ -390,6 +391,21 @@ def test_a_signal_between_the_directory_and_the_first_step_removes_the_directory
     assert not any(d.exists() for d in made_dirs)
 
 
+def test_the_lab_directory_has_the_prefix_that_the_environment_gives(monkeypatch, made_dirs):
+    """The sweep below finds its own leaks by this prefix: the lab must really use it (and the plain one without it)."""
+    monkeypatch.setenv("SHL_LAB_PREFIX", "shl-prefixtest-")
+    with lab(KIND):
+        pass
+    assert made_dirs
+    assert all(d.name.startswith("shl-prefixtest-") for d in made_dirs), made_dirs
+    monkeypatch.delenv("SHL_LAB_PREFIX")
+    made_dirs.clear()
+    with lab(KIND):
+        pass
+    assert made_dirs
+    assert all(d.name.startswith("shl-") and not d.name.startswith("shl-prefixtest-") for d in made_dirs), made_dirs
+
+
 SWEEP_DELAYS = [0.05 + 0.03 * i for i in range(16)]  # 0.05 s to 0.5 s after the start of run.py
 
 
@@ -398,10 +414,14 @@ def test_sigint_to_run_py_at_many_points_of_the_start_leaves_no_sshd_and_no_dire
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from test_run import RUN, start  # the same launcher as the other run.py tests
 
-    before_dirs, before_sshd = lab_dirs(), sshd_pids()
+    prefix = f"shl-sweep{os.getpid()}-"
+    # Null control: a directory with this prefix is seen, one of another test run (plain prefix) is not.
+    with tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp") as mine:  # noqa: S108
+        assert lab_dirs(prefix) == {mine}
+    before_dirs, before_sshd = lab_dirs(prefix), sshd_pids()
     codes = []
     for delay in SWEEP_DELAYS:
-        proc = start(RUN, "--group", "background")
+        proc = start(RUN, "--group", "background", SHL_LAB_PREFIX=prefix)
         try:
             time.sleep(delay)
             proc.send_signal(signal.SIGINT)  # to run.py only, not to its group
@@ -412,7 +432,7 @@ def test_sigint_to_run_py_at_many_points_of_the_start_leaves_no_sshd_and_no_dire
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.communicate()
     assert len(codes) >= 10
-    assert wait_for(lambda: not lab_dirs() - before_dirs, 10), lab_dirs() - before_dirs
+    assert wait_for(lambda: not lab_dirs(prefix) - before_dirs, 10), lab_dirs(prefix) - before_dirs
     assert wait_for(lambda: not sshd_pids() - before_sshd, 10), sshd_pids() - before_sshd
 
 

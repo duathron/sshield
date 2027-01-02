@@ -17,6 +17,10 @@ use crate::record::event::{Coverage, End, Event, Start, Warn};
 use crate::record::verify::missing;
 use crate::record::{Recorder, Sealed, hex, open_store};
 use crate::text;
+use crate::timeline::MAX_TEXT;
+
+/// The most bytes of the host and of the user in the start event.
+const WORD_MAX: usize = 4096;
 
 /// A hook whose events can be taken: the handshake (it reads the marks) and the plain session (it reads none).
 pub trait Marked: Hook {
@@ -99,6 +103,8 @@ pub struct Ran {
     pub commands: u64,
     /// How many times `shsu` ran.
     pub shsu: usize,
+    /// The shell of the tool came up on the host (the handshake saw `UP`): the programs of the start command ran.
+    pub up: bool,
 }
 
 /// The output of the session is over: what the timeline holds open ends, and the timeline says how far it can be
@@ -112,6 +118,7 @@ pub fn finish(handshake: &mut Handshake, record: Option<&mut Record>) -> Ran {
         coverage,
         commands: handshake.commands(),
         shsu: handshake.shsu_requests(),
+        up: handshake.up_seen(),
     };
     if let Some(record) = record {
         for (at, event) in events {
@@ -164,7 +171,7 @@ impl Record {
     ) {
         let size = sys::get_winsize(sys::STDIN).map_or((0, 0), |w| w.size());
         let event = start_event(request, args, user, payload, size, ssh_version);
-        self.recorder.event(event, SystemTime::now());
+        self.recorder.event(event, self.recorder.now());
     }
 
     /// The descriptors the monitor must close.
@@ -174,7 +181,7 @@ impl Record {
 
     pub fn warn(&mut self, text: &str) {
         let warn = Event::Warn(Warn { text: text.into() });
-        self.recorder.event(warn, SystemTime::now());
+        self.recorder.event(warn, self.recorder.now());
     }
 
     /// The end and the seal. `status` is the exit status of `ssh`, `None` when a signal ended it; `reason` says why there
@@ -241,15 +248,30 @@ pub fn start_event(
 ) -> Event {
     let host = request.host.to_string_lossy();
     let host = host.rsplit('@').next().unwrap_or("");
-    let argv = args
-        .iter()
-        .map(|a| text::redact(&a.to_string_lossy()).0)
-        .collect();
+    // The start line must fit the line limit of `verify` (1 MiB) with every byte written as `\u00XX`: the command line
+    // gets 64 KB, host and user 4 KB each, and `cut` says that something was cut.
+    let mut cut = false;
+    let mut left = MAX_TEXT;
+    let mut argv = Vec::new();
+    for arg in args {
+        if left == 0 {
+            cut = true;
+            break;
+        }
+        let mut word = text::redact(&arg.to_string_lossy()).0;
+        cut |= shorten(&mut word, left - 1);
+        left -= word.len() + 1;
+        argv.push(word);
+    }
+    let mut host = host.to_string();
+    let mut user = user.to_string();
+    cut |= shorten(&mut host, WORD_MAX);
+    cut |= shorten(&mut user, WORD_MAX);
     Event::Start(Start {
         kind: "session".into(),
         case: request.case.to_string(),
-        host: host.into(),
-        user: user.into(),
+        host,
+        user,
         hostkey: None,
         ssh_version,
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -258,7 +280,21 @@ pub fn start_event(
         payload_sha256: payload.map(|p| hex(&Sha256::digest(p))),
         cols: size.0,
         rows: size.1,
+        cut,
     })
+}
+
+/// Cuts `text` to at most `max` bytes at a character boundary; true when something went.
+fn shorten(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
+    }
+    let mut at = max;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    text.truncate(at);
+    true
 }
 
 /// The user of the session from the output of `ssh -G`.
@@ -291,12 +327,23 @@ mod tests {
     }
 
     fn rig() -> Rig {
+        rig_with(&[], "web01", "lab")
+    }
+
+    fn rig_with(args: &[OsString], host: &str, user: &str) -> Rig {
+        rig_on_clock(args, host, user, Some(Duration::ZERO))
+    }
+
+    /// `skew`: the handshake takes the clock of the record and is that much ahead of it (`None`: its own clock, as
+    /// before the fix: it was made a little after the record, so it runs ahead of it by the time in between).
+    fn rig_on_clock(args: &[OsString], host: &str, user: &str, skew: Option<Duration>) -> Rig {
         let base = crate::testdir::fresh("shl-rc4-");
         let t0 = Instant::now();
         let mut recorder =
             Recorder::create(&base, &CaseName::default_case(), "web01", SystemTime::now()).unwrap();
-        let start = start_event(&request(&[], "web01"), &[], "lab", None, (80, 24), None);
-        recorder.event(start, SystemTime::now());
+        let start = start_event(&request(&[], host), args, user, None, (80, 24), None);
+        let at = recorder.now();
+        recorder.event(start, at);
         let bootstrap = Bootstrap {
             command: OsString::new(),
             payload: b"x".to_vec(),
@@ -305,10 +352,15 @@ mod tests {
             mark: Id::random().unwrap(),
         };
         let mark = bootstrap.mark.as_str().to_string();
+        let mut hs = Handshake::new(&bootstrap, None, t0).with_events(true);
+        if let Some(skew) = skew {
+            let (wall, at) = recorder.clock();
+            hs = hs.on_clock(wall + skew, at);
+        }
         Rig {
             base,
             recorder,
-            hs: Handshake::new(&bootstrap, None, t0).with_events(true),
+            hs,
             t0,
             mark,
         }
@@ -380,6 +432,91 @@ mod tests {
 
     fn tidy(base: &Path) {
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The lines of a record stand in the order of their times: the marks of the shell, the end that closes what is open
+    /// and the end of the session take their time from the one clock of the record (F4 of the gate: the last command was
+    /// 20 ms later than the end that was written after it).
+    #[test]
+    fn the_events_of_a_session_stand_in_the_order_of_their_times() {
+        for (skew, ordered) in [
+            (Some(Duration::ZERO), true),
+            // Null control: a handshake that runs 5 s ahead of the record (the two clocks of old) is out of order.
+            (Some(Duration::from_secs(5)), false),
+        ] {
+            let mut rig = rig_on_clock(&[], "web01", "lab", skew);
+            // The moments are at the start (the test does not wait): later than the real clock would make them out of order.
+            rig.out(&rig.prompt(1, 0), 0);
+            rig.typed(b"\r", 0);
+            let second = rig.prompt(2, 0);
+            rig.out(&second, 0);
+            rig.typed(b"\r", 0);
+            let (dir, events, base) = rig.sealed();
+            let times: Vec<&str> = events.iter().map(|e| e["t"].as_str().unwrap()).collect();
+            assert_eq!(
+                times.windows(2).all(|w| w[0] <= w[1]),
+                ordered,
+                "{skew:?}: {times:?}"
+            );
+            assert!(!of_type(&events, "cmd").is_empty(), "{skew:?}: {events:?}");
+            let _ = dir;
+            tidy(&base);
+        }
+    }
+
+    /// The start line has the length limit of `verify`: an untouched record of a call with a huge command line is not
+    /// "altered", and the event says that something in it was cut.
+    #[test]
+    fn a_start_line_stays_within_the_limit_of_verify_and_says_that_it_was_cut() {
+        let many: Vec<OsString> = (0..100_000)
+            .map(|_| OsString::from("-oLogLevel=QUIET"))
+            .collect();
+        // One word that the JSON writer expands six times (control characters), and a host and user of absurd size.
+        let wide = vec![OsString::from("\u{1}".repeat(300_000))];
+        let long = "h".repeat(2_000_000);
+        let word = |n: usize| vec![OsString::from("a".repeat(n))];
+        let lab = || "lab".to_string();
+        let web = || "web01".to_string();
+        let cases = [
+            (many, web(), lab(), true),
+            (wide, web(), lab(), true),
+            (vec![], long.clone(), long.clone(), true),
+            (vec![], long.clone(), lab(), true),
+            (vec![], web(), long, true),
+            // The edges: what just fits is not cut, one byte more is.
+            (word(MAX_TEXT - 1), web(), lab(), false),
+            (word(MAX_TEXT), web(), lab(), true),
+            // A cut never splits a multi-byte character.
+            (vec![OsString::from("é".repeat(40_000))], web(), lab(), true),
+            (vec![], format!("a{}", "é".repeat(3_000)), lab(), true),
+            (vec![], "h".repeat(WORD_MAX), lab(), false),
+            (vec![], "h".repeat(WORD_MAX + 1), lab(), true),
+            (vec![], web(), "u".repeat(WORD_MAX), false),
+            (vec![], web(), "u".repeat(WORD_MAX + 1), true),
+        ];
+        for (args, host, user, expect) in cases {
+            let r = rig_with(&args, &host, &user);
+            let (dir, events, base) = r.sealed();
+            let first = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            assert!(first.lines().next().unwrap().len() <= 1 << 20);
+            assert_eq!(verify::verify(&dir).unwrap(), Verdict::Intact);
+            assert_eq!(
+                events[0].get("cut").is_some(),
+                expect,
+                "{} args, host {}, user {}",
+                args.len(),
+                host.len(),
+                user.len()
+            );
+            tidy(&base);
+        }
+        // Null control: a call that fits says nothing about a cut.
+        let r = rig_with(&[OsString::from("-v")], "web01", "lab");
+        let (dir, events, base) = r.sealed();
+        assert!(events[0].get("cut").is_none());
+        assert_eq!(events[0]["argv"][0], "-v");
+        assert_eq!(verify::verify(&dir).unwrap(), Verdict::Intact);
+        tidy(&base);
     }
 
     /// Bytes, each once and in order, whatever the size of the reads: the marks are in `stream.raw` too.
@@ -793,6 +930,7 @@ mod tests {
                 coverage: Coverage::Full,
                 commands: 2,
                 shsu: 0,
+                up: true,
             }),
         };
         record.start(&request(&[], "web01"), &[], "lab", None, None);
@@ -851,6 +989,7 @@ mod tests {
         };
         let ran = finish(&mut r.hs, Some(&mut record));
         assert_eq!((ran.commands, ran.shsu), (1, 0));
+        assert!(!ran.up, "this handshake never saw UP");
         assert!(matches!(ran.coverage, Coverage::Full), "{:?}", ran.coverage);
         let closed = record.seal(Some(0), None);
         assert!(closed.problem().is_none());
@@ -860,6 +999,7 @@ mod tests {
         one_command(&mut second);
         let ran = finish(&mut second.hs, None);
         assert_eq!((ran.commands, ran.shsu), (1, 0));
+        assert!(!ran.up, "this handshake never saw UP");
         // Null control: a session with no command counts none.
         let mut empty = rig();
         let first = empty.prompt(1, 0);
@@ -921,5 +1061,46 @@ mod tests {
             };
             assert_eq!(closed.problem().is_some(), said, "{bytes} {errors}");
         }
+    }
+    #[test]
+    fn the_user_of_a_session_is_the_user_of_the_output_of_ssh_dash_g() {
+        let sample =
+            b"host web01\nport 22\nuser alice\nhostname 10.0.0.5\nidentityfile ~/.ssh/id_ed25519\n";
+        assert_eq!(config_user(Some(sample)), "alice");
+        // Null controls: no output of `ssh -G`, and an output that has no user line.
+        assert_eq!(config_user(None), "");
+        assert_eq!(config_user(Some(b"host web01\nport 22\n")), "");
+        // A user that is no UTF-8 is written with the replacement character.
+        assert_eq!(config_user(Some(b"user al\xffce\n")), "al\u{fffd}ce");
+    }
+
+    #[test]
+    fn a_command_is_placed_where_the_output_ended_when_the_user_pressed_enter() {
+        let mut rig = rig();
+        let first = rig.prompt(1, 0);
+        let second = rig.prompt(2, 0);
+        // Ten bytes reached the record before the reader of the marks saw any: the places are those of the record.
+        rig.recorder.output(&[b'x'; 10], rig.t0);
+        rig.out(&first, 0);
+        rig.typed(b"\r", 1);
+        rig.out(&second, 2);
+        // The first command is in the file as soon as its prompt came, not when the session ends.
+        assert_eq!(of_type(&lines(rig.recorder.dir()), "cmd").len(), 1);
+        rig.typed(b"\r", 3);
+        let third = rig.prompt(3, 0);
+        rig.out(&third, 4);
+        assert_eq!(of_type(&lines(rig.recorder.dir()), "cmd").len(), 2);
+        let (dir, events, base) = rig.sealed();
+        let cmds = of_type(&events, "cmd");
+        assert_eq!(cmds.len(), 2, "{events:?}");
+        // The place is in `stream.raw`: after the first prompt, and after the second.
+        let (l1, l2) = (first.len() as u64, second.len() as u64);
+        assert_eq!(cmds[0]["off"], 10 + l1);
+        assert_eq!(cmds[1]["off"], 10 + l1 + l2);
+        assert_eq!(
+            std::fs::metadata(dir.join("stream.raw")).unwrap().len(),
+            10 + l1 + l2 + third.len() as u64
+        );
+        tidy(&base);
     }
 }

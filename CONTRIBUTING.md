@@ -22,12 +22,15 @@ macOS (own `sshd` on `127.0.0.1`, clean `HOME`, nothing of your own ssh setup is
     python3 lab/run.py --server loopback --target ssh
     python3 lab/matrix.py --server loopback
 
-Container (Linux, `sshd -i`, no network, source mounted read-only):
+Container (Linux, `sshd -i`, no network, source mounted read-only). The container needs a Linux build of `shld`
+(`sh lab/build-linux.sh` makes `target/linux/shld`; it is the one step that uses the network) and `-e SHLD_BIN=/work/target/linux/shld`,
+or the lab runs the macOS binary and fails:
 
+    sh lab/build-linux.sh
     docker build -t sshield-lab -f lab/Dockerfile lab
-    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 -m pytest -p no:cacheprovider --timeout=30 lab/tests
-    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/run.py --server inetd --target ssh
-    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 sshield-lab python3 lab/matrix.py --server inetd
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 -m pytest -p no:cacheprovider --timeout=30 lab/tests
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/run.py --server inetd --target ssh
+    docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/matrix.py --server inetd
 
 CI runs the same steps in the jobs `linux-lab` and `macos-lab`, next to `rust`, `linux-tests` and `macos-tests`; the
 single required check `check` is red unless all five jobs ended with `success`. On a pull request all five run; on a push
@@ -68,6 +71,14 @@ open. Keys are made for each run in a directory under `/tmp`; none is in the rep
     python3 lab/residue.py --parallel 2    # R1: what a session leaves on the host, ssh against shld, per way to end
     python3 lab/latency.py                 # L1: the login time against plain ssh, with a round trip added
 
+- Timeline (H1 and H2): in `plain` mode, after the other checks, the check `timeline` types `echo`, `cd /tmp` and
+  `false` and then `exit 0`, and the check `ignoreboth` (with `HISTCONTROL=ignoreboth`) types a command twice and one
+  with a leading space. Both read the record of that session (`events.jsonl` in the lab directory: the client has its own
+  `XDG_DATA_HOME`, so the record never goes into your home) and compare text, status, directory, order and start source
+  with what was typed (`hosts.timeline_problems`, tested in `lab/tests/test_hosts_timeline.py`). Bash 4.2 (CentOS 7) has
+  no start mark: its start source is `enter`, from bash 4.4 it is `mark`. A repeated command or one with a leading
+  space has the text `null`. Each check has a null control in `controls()`: a third command that does not fail, and a
+  shell without the setting.
 - Modes: `hostlab.MODES` is the one list (`plain`, `--ir`, `--no-history`, `--tmux`). `--modes plain,ir` and `--hosts
   debian13,centos7` choose a part. `plain` runs on all systems and both accounts (`lab` and `root`); the other modes
   run on the systems in `hostlab.MODE_HOSTS`. On Alpine `--ir` and `--no-history` end with status 2, and `--tmux` gives a
@@ -83,6 +94,43 @@ open. Keys are made for each run in a directory under `/tmp`; none is in the rep
 - Data goes to `sshield-hosts` in `$TMPDIR`. The scripts stop their containers (`t2-host-*`) when they end or get
   SIGINT, SIGTERM or SIGHUP; they delete nothing else.
 - After a change of `lab/hostimage/setup.sh` build the images again (`docker build`, as `lab/hostlab.py` does it).
+
+### Measurements that need a quiet machine
+
+L1, L2 and the login cost are measurements of time and memory. Run them alone, on a machine whose CPU is below 60 %
+busy (the scripts wait for that on macOS, 10 minutes at most, and say so; a machine that stays busy gives "not a
+measurement" and exit 1). Numbers from a busy machine, or from a run with `--trial`, are trials: do not quote them as
+results. Every script has its own null controls (a brake, a delay, a stand-in that holds memory) that must come out red,
+and every one has a test file in `lab/tests/` that checks the script with short runs.
+
+| Row | What | Command (macOS) |
+|---|---|---|
+| L1 | login time against plain `ssh` at 40 ms round trip, median of 20, at most 300 ms more | `python3 lab/latency.py` |
+| L2 | 200 MB through a local `sshd`, `shld` at most 1.4 times `ssh` (median of 5), peak memory of `shld` below 200 MB | `python3 lab/throughput.py` |
+| - | what the record adds to the login: `shld` with the record against `shld` of `main`, median of 20, at most 300 ms more | `python3 lab/logincost.py --base BASE_SHLD` |
+
+L2 and the login cost also run in the container (the lab `sshd` is `inetd` there; `--cpus` keeps the result
+comparable between runs; a Linux binary is needed, see above):
+
+    docker run --rm --network none --cpus 2 -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/throughput.py --server inetd
+
+For the login cost you need a build of `main`, next to the one with the record, in the same profile (debug):
+
+    git worktree add --detach ../sshield-base origin/main
+    (cd ../sshield-base && cargo build --locked && sh lab/build-linux.sh)
+    cargo build --locked && sh lab/build-linux.sh
+    python3 lab/logincost.py --base ../sshield-base/target/debug/shld
+    docker run --rm --network none --cpus 2 -v "$PWD":/work:ro -v "$PWD/../sshield-base":/base:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 -e SHLD_BIN=/work/target/linux/shld sshield-lab python3 lab/logincost.py --server inetd --base /base/target/linux/shld --head /work/target/linux/shld
+
+`--runs` sets the number of runs (20 for the login cost, 5 for L2), `--limit-ms`, `--limit` and `--memory-limit` the
+limits. A short run to see that the program works: `--trial --runs 3` (L2 also `--mb 5`). `--trial` does not wait for
+a quiet machine and leaves the criteria out of the exit code; it marks every line `TRIAL`. The limit of the login cost
+(300 ms) is the one of L1; it was not set separately.
+
+N1 (no network) runs in the container only, because it needs `strace`: `lab/tests/test_network.py` starts a session,
+`shld ls` and `shld verify` against a lab `sshd` with no network (`ssh` goes through a local `ProxyCommand`) and fails
+when `shld` makes a socket call other than on a Unix socket. `lab/full.sh` runs it as the step `network`, and L2 as the
+step `throughput`, after `latency`.
 
 ### Known limit: SIGKILL
 

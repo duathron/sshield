@@ -56,6 +56,8 @@ const LETTERS: &[u8] = b"ABCDPT";
 /// The byte after the word of a request of `shsu`: the shell reads up to it (the word is hex, so it holds none).
 const WORD_END: u8 = b'%';
 const CTRL_C: u8 = 0x03;
+/// Readline takes this key as the end of a line too (operate-and-get-next).
+const CTRL_O: u8 = 0x0f;
 const CTRL_U: u8 = 0x15;
 const ESC: u8 = 0x1b;
 const SOH: u8 = 0x01;
@@ -820,6 +822,8 @@ pub struct Handshake {
     dropped: bool,
     /// Anything was typed since the start (held or not).
     typed: bool,
+    /// The last key that was counted was a CR, so that a LF right after it is the same Enter.
+    after_cr: bool,
     /// A key reached the host before the payload was confirmed.
     leaked: bool,
     acked: bool,
@@ -839,8 +843,10 @@ pub struct Handshake {
     events: Vec<(SystemTime, Recorded)>,
     /// Whether anybody takes the events: if not, they are not kept.
     collect: bool,
-    /// The wall clock at `start`: the time of a mark is this plus the time since `start`.
+    /// The wall clock at `clock_from`: the time of a mark is this plus the time since `clock_from`.
     clock: SystemTime,
+    /// The moment that `clock` is the time of: `start`, or the start of the record (`on_clock`).
+    clock_from: Instant,
     /// The place in the raw stream (`stream.raw`) where the next output begins.
     raw_pos: u64,
     /// The place of the mark that `on_event` is working on.
@@ -865,6 +871,7 @@ impl Handshake {
             holding: true,
             dropped: false,
             typed: false,
+            after_cr: false,
             leaked: false,
             acked: false,
             up: false,
@@ -878,6 +885,7 @@ impl Handshake {
             events: Vec::new(),
             collect: false,
             clock: SystemTime::now(),
+            clock_from: now,
             raw_pos: 0,
             mark_off: 0,
         }
@@ -889,6 +897,14 @@ impl Handshake {
     /// The events of the timeline are kept for `take_events` (a session that is recorded).
     pub fn with_events(mut self, on: bool) -> Handshake {
         self.collect = on;
+        self
+    }
+
+    /// The clock of the record: the time of a mark, of the end that closes what is open and of every other event of the
+    /// session comes from ONE clock (the record's own), so that the events stand in the order of their times.
+    pub fn on_clock(mut self, wall: SystemTime, at: Instant) -> Handshake {
+        self.clock = wall;
+        self.clock_from = at;
         self
     }
 
@@ -923,6 +939,12 @@ impl Handshake {
         self.timeline.commands()
     }
 
+    /// The shell of the tool came up: `UP` followed the confirmation of the payload. Only then is it known that the
+    /// programs of the start command ran on the host.
+    pub fn up_seen(&self) -> bool {
+        self.up_seen
+    }
+
     /// How many requests of `shsu` the session took (each is a `sudo` that the rc started).
     pub fn shsu_requests(&self) -> usize {
         self.requests.len()
@@ -937,12 +959,19 @@ impl Handshake {
     }
 
     fn wall(&self, now: Instant) -> SystemTime {
-        self.clock + now.saturating_duration_since(self.start)
+        self.clock + now.saturating_duration_since(self.clock_from)
     }
 
     fn store(&mut self, events: Vec<Recorded>, at: SystemTime) {
         if self.collect {
             self.events.extend(events.into_iter().map(|e| (at, e)));
+        }
+    }
+
+    /// Text of the output (not a mark): a line feed in it, while the timeline waits for the first key after a prompt.
+    fn line_feed_in(&mut self, text: &[u8]) {
+        if self.timeline.wants_line_feed() && text.contains(&b'\n') {
+            self.timeline.line_feed();
         }
     }
 
@@ -1375,12 +1404,16 @@ impl Hook for Handshake {
             return;
         }
         if self.marks.passes(data) {
+            self.line_feed_in(data);
             turn.terminal.extend_from_slice(data);
             return;
         }
         for piece in self.marks.scan(data, now, at) {
             match piece {
-                Piece::Text(text) => turn.terminal.extend_from_slice(&text),
+                Piece::Text(text) => {
+                    self.line_feed_in(&text);
+                    turn.terminal.extend_from_slice(&text);
+                }
                 Piece::Mark(source, event, off) => {
                     self.mark_off = off;
                     self.on_event(source, event, now, turn);
@@ -1396,10 +1429,20 @@ impl Hook for Handshake {
         }
         self.typed = true;
         if !self.holding {
-            // Only the place and the time of an Enter go to the timeline, never the key.
+            // Every key reaches the timeline as a yes or no for Enter (with the place and the time); its value is never
+            // stored.
+            // Readline takes CR (Enter), LF (Ctrl-J) and Ctrl-O as the end of a line; CR LF is one Enter, also when the two
+            // bytes come in different reads.
             let wall = self.wall(now);
-            for _ in data.iter().filter(|b| **b == b'\r') {
-                self.timeline.enter(self.raw_pos, wall);
+            for byte in data {
+                let enter = match *byte {
+                    b'\r' | CTRL_O => true,
+                    b'\n' => !self.after_cr,
+                    _ => false,
+                };
+                self.after_cr = *byte == b'\r';
+                // Every key, not only Enter: the first key after a prompt says whether lines typed ahead are waiting.
+                self.timeline.key(enter, self.raw_pos, wall);
             }
         }
         if self.holding {
@@ -3380,6 +3423,29 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_a_mark_and_of_the_end_of_the_output_is_on_the_clock_of_the_record() {
+        let mut r = rig(None);
+        // The record was made 5 s after the handshake began and its clock read 1000 s since the epoch at that moment.
+        r.h = r.h.on_clock(std::time::UNIX_EPOCH + s(1000), r.t0 + s(5));
+        let data = one_command(&r);
+        r.out(&data, s(7));
+        let events = r.events();
+        let at = events
+            .iter()
+            .find(|(_, e)| matches!(e, Rec::Cmd(_)))
+            .map(|(at, _)| *at);
+        assert_eq!(at, Some(std::time::UNIX_EPOCH + s(1002)));
+        // What is open at the end gets its time from the same clock.
+        r.out(&r.m('C', "2;2;sleep\\ 9"), s(8));
+        let (ended, _) = r.h.finish(0, r.t0 + s(9));
+        let at = ended
+            .iter()
+            .find(|(_, e)| matches!(e, Rec::Cmd(_)))
+            .map(|(at, _)| *at);
+        assert_eq!(at, Some(std::time::UNIX_EPOCH + s(1004)));
+    }
+
+    #[test]
     fn every_mark_of_the_timeline_split_at_every_byte_is_taken_once_and_never_shown() {
         let mut r = rig(None);
         let data = one_command(&r);
@@ -3523,8 +3589,9 @@ mod tests {
         // The events and the terminal output of a mark of `size` bytes that comes in reads of `read` bytes, and how the
         // cost of one read changes from the start of the mark to its end: the median of the first quarter of the
         // batches of 256 reads, and of the last quarter. A run that looks at the whole mark again on each read costs
-        // more per read the longer the mark is. The medians are not moved by a stop of the process (a container with a
-        // quarter of a CPU stops it for whole periods), which a total time is.
+        // more per read the longer the mark is. The time is the processor time of the thread, so that neither a stop
+        // of the process (a container with a quarter of a CPU stops it for whole periods) nor other load on the
+        // machine moves it.
         let feed = |size: usize, read: usize| {
             let mut r = rig(None);
             let mut data = r.prompt(1, 1, 0, "/");
@@ -3532,12 +3599,15 @@ mod tests {
             data.extend(r.prompt(2, 2, 0, "/"));
             let mut shown = Vec::new();
             let mut batches = Vec::new();
-            let mut started = Instant::now();
+            // The processor time of this thread, not the wall clock: other processes on the machine do not count (as in
+            // `text::growth`).
+            let mut started = crate::pty::sys::thread_cpu_micros();
             for (i, chunk) in data.chunks(read).enumerate() {
                 shown.extend(r.out(chunk, ms(i as u64 % 1000)).terminal);
                 if i % 256 == 255 {
-                    batches.push(started.elapsed().as_secs_f64());
-                    started = Instant::now();
+                    let now = crate::pty::sys::thread_cpu_micros();
+                    batches.push((now - started) as f64 * 1e-6);
+                    started = now;
                 }
             }
             let median = |part: &[f64]| {
@@ -3591,6 +3661,279 @@ mod tests {
         assert!(data.len() < MAX_MARK);
         assert!(r.out(&data, ms(1)).terminal.is_empty());
         assert_eq!(warnings_of(&r.events()), 0);
+    }
+
+    /// What a scan made of the data, one word for each piece.
+    fn shape(pieces: &[Piece]) -> Vec<String> {
+        pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => format!("text {:?}", String::from_utf8_lossy(text)),
+                Piece::Mark(source, event, at) => format!("mark {source:?} {event:?} at {at}"),
+                Piece::Warn(text) => format!("warn {text}"),
+            })
+            .collect()
+    }
+
+    /// A call that must end: a scan that loops on its data stops the test and does not hold the run up.
+    fn within<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        // A scan that loops also fills the memory (about 350 MB a second): the time is short on purpose, the call itself
+        // takes microseconds.
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("no result within 2 s"))
+    }
+
+    #[test]
+    fn two_marks_in_one_read_come_out_in_order_with_their_places() {
+        let r = rig(None);
+        let (ready, mark) = (r.ready.clone(), r.mark.clone());
+        let (rdy, ack) = (r.rdy(), r.ack(7));
+        let mut data = b"ab".to_vec();
+        data.extend(&rdy);
+        data.extend_from_slice(b"cde");
+        data.extend(&ack);
+        data.extend_from_slice(b"f");
+        let now = r.t0;
+        let new_marks = move || {
+            Marks::new(
+                &Id::parse(ready.as_bytes()).unwrap(),
+                &Id::parse(mark.as_bytes()).unwrap(),
+            )
+        };
+        let (whole, bytes) = (data.clone(), new_marks.clone());
+        let pieces = within(move || shape(&bytes().scan(&whole, now, 100)));
+        assert_eq!(
+            pieces,
+            [
+                "text \"ab\"".to_string(),
+                "mark Login Ready at 102".to_string(),
+                "text \"cde\"".to_string(),
+                format!("mark Login Ack(7) at {}", 102 + rdy.len() + 3),
+                "text \"f\"".to_string(),
+            ]
+        );
+        // The same in reads of one byte: the same marks at the same places, the text in whatever pieces.
+        let (marks, text) = within(move || {
+            let mut scanner = new_marks();
+            let (mut marks, mut text) = (Vec::new(), Vec::new());
+            for (i, byte) in data.iter().enumerate() {
+                for piece in scanner.scan(&[*byte], now, 100 + i as u64) {
+                    match piece {
+                        Piece::Text(t) => text.extend(t),
+                        Piece::Mark(_, _, at) => marks.push(at),
+                        Piece::Warn(_) => panic!("no warning"),
+                    }
+                }
+            }
+            (marks, text)
+        });
+        assert_eq!(marks, [102, 102 + rdy.len() as u64 + 3]);
+        assert_eq!(text, b"abcdef");
+    }
+
+    #[test]
+    fn an_escape_inside_an_open_mark_gives_the_bytes_before_it_back_and_goes_on_at_the_escape() {
+        let r = rig(None);
+        let head = b"\x1b]7711;m;";
+        // The escape came with the read before: it is the text that the mark gives back, and the scan goes on after it.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"x"), Fed::More));
+        assert!(matches!(open.feed(b"\x1b"), Fed::More));
+        assert!(matches!(open.feed(b"q"), Fed::Abort(0)));
+        assert_eq!(open.raw, [&head[..], b"x\x1b"].concat());
+        // The escape and the next byte in one read: the scan goes on at the escape.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"\x1bq"), Fed::Abort(0)));
+        assert_eq!(open.raw, head);
+        // The escape is inside the read: the bytes before it are text, and the scan goes on at the escape.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"xy\x1bq"), Fed::Abort(2)));
+        assert_eq!(open.raw, [&head[..], b"xy"].concat());
+        // Null control: an escape and a backslash end the mark.
+        let mut open = OpenMark::new(Frame::Short, head, 0, r.t0);
+        assert!(matches!(open.feed(b"xy\x1b\\z"), Fed::Done(4)));
+    }
+
+    #[test]
+    fn a_number_of_a_mark_has_one_to_18_digits_and_a_partial_mark_is_compared_to_its_last_byte() {
+        for (field, want) in [
+            (&b""[..], None),
+            (b"0", Some(0)),
+            (b"7", Some(7)),
+            (b"123456789012345678", Some(123_456_789_012_345_678)),
+            (b"1234567890123456789", None),
+            (b"12a", None),
+            (b"+1", None),
+            (b"-1", None),
+        ] {
+            assert_eq!(number(field), want, "{field:?}");
+        }
+        // `P` is a line of a command that goes on; it has a number and nothing else.
+        let p = mark_of(b'P', b";5").unwrap();
+        assert_eq!((p.seq, p.kind), (5, Kind::More));
+        assert!(mark_of(b'P', b";5;1").is_none());
+        assert_eq!(mark_of(b'B', b";5").unwrap().kind, Kind::Input);
+        // A start of a frame that is cut off is a partial one while it is a start of the frame, and not a mark once one
+        // byte is wrong, also the last one.
+        let want = b"\x1b]7711;abc;";
+        for cut in 1..want.len() {
+            assert!(matches!(compare(want, &want[..cut]), Compared::Partial));
+            let mut wrong = want[..cut].to_vec();
+            wrong[cut - 1] ^= 1;
+            assert!(matches!(compare(want, &wrong), Compared::Bad), "{cut}");
+        }
+        assert!(matches!(compare(want, want), Compared::Full));
+        let longer = [&want[..], b"body"].concat();
+        assert!(matches!(compare(want, &longer), Compared::Full));
+        let r = rig(None);
+        let mut start = r.up();
+        start.truncate(9);
+        assert!(matches!(r.h.marks.find(&start), Match::Incomplete));
+        start[8] ^= 1;
+        assert!(matches!(r.h.marks.find(&start), Match::No));
+    }
+
+    #[test]
+    fn a_body_is_64_bytes_except_for_conn_and_nomarks_and_the_shell_marks() {
+        let r = rig(None);
+        let short = OpenMark::new(Frame::Short, b"\x1b]7711;m;", 0, r.t0);
+        assert_eq!(short.limit(b"UP"), MAX_OSC_BODY);
+        assert_eq!(short.limit(b"CONN"), MAX_OSC_BODY);
+        assert_eq!(short.limit(b"NOMARKS"), MAX_OSC_BODY);
+        assert_eq!(short.limit(b"CONN;10.0.0.1"), MAX_MARK);
+        assert_eq!(short.limit(b"NOMARKS;x"), MAX_MARK);
+        // The word may be cut between the reads: what was taken counts with what is new.
+        let mut taken = OpenMark::new(Frame::Short, b"\x1b]7711;m;CONN", 0, r.t0);
+        taken.prefix = b"\x1b]7711;m;".len();
+        assert_eq!(taken.limit(b";1.2"), MAX_MARK);
+        assert_eq!(taken.limit(b"x;1.2"), MAX_OSC_BODY);
+        let letter = OpenMark::new(Frame::Letter(b'C'), b"\x1b]133;C;m;", 0, r.t0);
+        assert_eq!(letter.limit(b"1;1;ls"), MAX_MARK);
+        // The same through a scan: a body of 65 bytes in the short frame is text, one of 200 of `CONN;` is a mark.
+        let mut r = rig(None);
+        let long = format!("\x1b]7711;{};{}\x07", r.mark, "x".repeat(65)).into_bytes();
+        assert_eq!(r.out(&long, ms(1)).terminal, long);
+        let conn = format!("\x1b]7711;{};CONN;{}\x07", r.mark, "1".repeat(200)).into_bytes();
+        assert!(r.out(&conn, ms(2)).terminal.is_empty());
+    }
+
+    /// Bytes that a mark of the shell holds, as its body (a command of this text).
+    fn long_mark_run(size: usize, read: usize) -> (Vec<u8>, Vec<Cmd>, usize) {
+        let mut r = rig(None);
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;ls"));
+        data.extend_from_slice(b"before ");
+        data.extend(r.prompt(2, 2, 0, "/"));
+        data.extend(r.m('C', &format!("2;2;{}", "a".repeat(size))));
+        data.extend_from_slice(b"after ");
+        data.extend(r.prompt(3, 3, 0, "/"));
+        // A normal mark after the long one: a command whose text is short.
+        data.extend(r.m('C', "3;3;id"));
+        data.extend_from_slice(b"out\r\n");
+        data.extend(r.prompt(4, 4, 0, "/"));
+        let mut shown = Vec::new();
+        for chunk in data.chunks(read) {
+            shown.extend(r.out(chunk, ms(1)).terminal);
+        }
+        let events = r.events();
+        let cmds: Vec<Cmd> = commands_of(&events).into_iter().cloned().collect();
+        (shown, cmds, warnings_of(&events))
+    }
+
+    #[test]
+    fn a_mark_of_600_kb_in_reads_of_4_kb_and_of_one_byte_is_swallowed_to_its_limit_and_the_next_one_is_taken()
+     {
+        // The bytes of a mark that is too long: the first 272 KB are read, what comes after them is thrown away for
+        // another 272 KB, and what is left is ordinary output again (the end of the mark among it).
+        let size = 600_000;
+        let swallowed = 2 * MAX_MARK;
+        for read in [1, 4096] {
+            let (shown, cmds, warnings) = long_mark_run(size, read);
+            let text = String::from_utf8_lossy(&shown).into_owned();
+            let tail = text.strip_prefix("$ before $ ").unwrap();
+            // `a` is what is left of the body, then the end of the mark, the text after it and the prompts.
+            let kept = tail.find(|c| c != 'a').unwrap();
+            assert_eq!(&tail[kept..], "\x07after $ out\r\n$ ", "reads of {read}");
+            let lost = size - kept;
+            // The body starts with the shell, the number and the history number (`;1;1;`), which count for the limit
+            // as well. Whole reads are taken or dropped, so the amount that is lost is exact for one byte at a time
+            // and within two reads of it for the others.
+            let before_the_text = ";1;1;".len();
+            assert!(
+                lost + before_the_text + 2 * read >= swallowed && lost <= swallowed + 2 * read,
+                "reads of {read}: {lost} of {size} bytes lost, {swallowed} swallowed"
+            );
+            if read == 1 {
+                assert_eq!(
+                    lost,
+                    swallowed + 1 - before_the_text,
+                    "the byte that went over the limit is lost with the swallowed ones"
+                );
+            }
+            // The mark of the command after the long one is taken, shown as nothing, and the warning is one.
+            assert_eq!(warnings, 1, "reads of {read}");
+            let texts: Vec<Option<&str>> = cmds.iter().map(|c| c.text.as_deref()).collect();
+            // The command of the long mark is there and has no text; the one before and the one after it are whole.
+            assert_eq!(texts, [Some("ls"), None, Some("id")], "reads of {read}");
+        }
+    }
+
+    #[test]
+    fn what_a_swallowed_mark_still_owes_is_counted_down_by_each_read_and_ends_at_the_place_it_runs_out()
+     {
+        let r = rig(None);
+        let mut open = OpenMark::new(Frame::Letter(b'C'), b"\x1b]133;C;m;", 0, r.t0);
+        open.discard = Some(10);
+        // Exactly what is owed: thrown away, nothing left, the mark goes on.
+        assert!(open.take(&[b'x'; 4], 7).is_none());
+        assert_eq!(open.discard, Some(6));
+        assert!(open.take(&[b'x'; 6], 7).is_none());
+        assert_eq!(open.discard, Some(0));
+        // One byte more than is owed ends it, at the place in the read where what is owed ran out.
+        open.discard = Some(3);
+        assert!(matches!(open.take(&[b'x'; 4], 5), Some(Fed::Abort(8))));
+        open.discard = Some(0);
+        assert!(matches!(open.take(b"x", 5), Some(Fed::Abort(5))));
+    }
+
+    #[test]
+    fn the_time_of_an_open_mark_is_counted_on_from_the_time_it_was_found_late() {
+        let mut r = rig(None);
+        let mark = r.m('C', "1;1;ls");
+        r.out(&mark[..mark.len() - 3], ms(10));
+        let late = r.at(ms(10) + MARK_TIME);
+        // Not yet: nothing happens.
+        assert_eq!(r.h.marks.expire(late - ms(1)), None);
+        assert!(r.h.marks.open.as_ref().unwrap().discard.is_none());
+        // Late: dropped and swallowed for a while; the time of the swallowing runs from now.
+        assert!(r.h.marks.expire(late).is_some());
+        let open = r.h.marks.open.as_ref().unwrap();
+        assert_eq!(open.discard, Some(MAX_MARK));
+        assert_eq!(open.limit_at, late + MARK_TIME);
+        assert_eq!(r.h.marks.expire(late + MARK_TIME - ms(1)), None);
+        assert!(r.h.marks.open.is_some(), "still swallowed before the time");
+        assert_eq!(r.h.marks.expire(late + MARK_TIME), None);
+        assert!(r.h.marks.open.is_none(), "given up at the time");
+    }
+
+    #[test]
+    fn the_handshake_counts_the_secrets_it_cut_from_the_commands() {
+        let mut r = rig(None);
+        assert_eq!(r.h.redactions(), 0);
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;echo\\ token=abc"));
+        data.extend_from_slice(b"out\r\n");
+        data.extend(r.prompt(2, 2, 0, "/"));
+        data.extend(r.m('C', "2;2;echo\\ password=x\\ token=y"));
+        data.extend(r.prompt(3, 3, 0, "/"));
+        r.out(&data, ms(10));
+        let events = r.events();
+        assert_eq!(commands_of(&events).len(), 2);
+        assert_eq!(r.h.redactions(), 3);
     }
 
     #[test]
@@ -3711,6 +4054,81 @@ mod tests {
     }
 
     #[test]
+    fn a_line_feed_after_the_prompt_and_the_first_key_tell_a_line_taken_from_an_answer_to_a_program()
+     {
+        // Two Enters in one write, the first runs, its prompt comes (bash before 4.4: `T` with its text, then `D`, `A`, `B`).
+        let prompt_after_first = |r: &mut Rig, tail: &[u8]| {
+            r.handshake();
+            r.out(&r.prompt(1, 1, 0, "/"), ms(300));
+            r.key(b"one\rtwo\r", ms(5));
+            let mut next = r.m('T', "2;1;one");
+            next.extend(r.prompt(2, 2, 0, "/"));
+            next.extend_from_slice(tail);
+            r.out(&next, ms(10));
+        };
+        let commands = |r: &mut Rig| {
+            let (_, coverage) = r.h.finish(0, r.at(ms(50)));
+            (r.h.timeline.commands(), coverage)
+        };
+        // A line feed (readline writes the line it found in its input again) and the session ends: whether `two` ran is
+        // not guessed: one command and a gap.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"");
+        r.out(b"\n", ms(11));
+        let (found, coverage) = commands(&mut r);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // No line feed and no key: the same, a doubt (the end does not decide).
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"");
+        r.out(b"\r", ms(11));
+        let (found, coverage) = commands(&mut r);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // A key that is no Enter (Ctrl-D) after the prompt settles it in the same way, and a later line feed is the list
+        // of a completion, not a line taken.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"");
+        r.key(b"\x04", ms(12));
+        r.out(b"\r\nlist\r\n", ms(13));
+        let (found, coverage) = commands(&mut r);
+        assert_eq!((found, coverage), (1, Coverage::Full));
+        // With the line feed first, the key does not settle it: the line was taken, and it stays a doubt.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"");
+        r.out(b"\n", ms(11));
+        r.key(b"\x04", ms(12));
+        let (found, coverage) = commands(&mut r);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // A line feed in the text, then an Enter: the line was taken and this Enter is one more line typed ahead.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"text\n");
+        r.key(b"\r", ms(12));
+        let (found, coverage) = commands(&mut r);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // Null control: without the line feed the Enter is the line of the user at a clean prompt: it runs, and is full.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"text");
+        r.key(b"\r", ms(12));
+        let (found, coverage) = commands(&mut r);
+        assert_eq!((found, coverage), (2, Coverage::Full));
+    }
+
+    #[test]
     fn the_end_tells_how_far_the_marks_reach() {
         // Marks stop in the middle (the user changed `PS1`): lines entered after the last mark show in the coverage.
         let mut r = rig(None);
@@ -3733,6 +4151,51 @@ mod tests {
         r.out(&one_command(&r), ms(1));
         assert_eq!(r.h.finish(99, r.at(ms(7))).1, Coverage::Full);
         assert_eq!(r.h.redactions(), 0);
+    }
+
+    /// Marks stop after `C`; the user then enters the lines `keys` (each a separate read) and the session ends.
+    fn enters_after_a_gap(keys: &[&[u8]]) -> Coverage {
+        let mut r = rig(None);
+        r.handshake();
+        let mut data = r.prompt(1, 1, 0, "/");
+        data.extend(r.m('C', "1;1;PS1=x"));
+        r.out(&data, ms(300));
+        let mut turn = Turn::default();
+        for (n, key) in keys.iter().enumerate() {
+            r.h.input(key, r.at(ms(5 + n as u64)), &mut turn);
+        }
+        r.h.finish(99, r.at(ms(50))).1
+    }
+
+    #[test]
+    fn every_key_that_readline_takes_as_enter_counts_in_a_gap() {
+        // Enter (CR), Ctrl-J (LF) and Ctrl-O accept a line; a gap must never read as full.
+        for key in [&b"ls\r"[..], b"ls\n", b"ls\x0f"] {
+            let coverage = enters_after_a_gap(&[key, key]);
+            assert!(
+                matches!(coverage, Coverage::Gap { enters: 2, .. }),
+                "{key:?}: {coverage:?}"
+            );
+        }
+        // A paste of three lines with LF is three Enters.
+        let coverage = enters_after_a_gap(&[b"a\nb\nc\n"]);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 3, .. }),
+            "{coverage:?}"
+        );
+        // CR LF is one Enter, also when the two bytes come in different reads.
+        let coverage = enters_after_a_gap(&[b"a\r\nb\r\n"]);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        let coverage = enters_after_a_gap(&[b"a\r", b"\nb\r", b"\n"]);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        // Null control: text without an Enter key is no line.
+        assert_eq!(enters_after_a_gap(&[b"ls", b"id\x03"]), Coverage::Full);
     }
 
     fn rig_up() -> Rig {
@@ -3840,6 +4303,34 @@ mod tests {
         let req = r.req(&b2(1));
         r.out(&req, ms(1));
         assert_eq!(r.h.shsu_requests(), 0);
+    }
+
+    #[test]
+    fn the_shell_is_seen_up_when_up_follows_the_confirmation_and_not_before_or_without_it() {
+        // Nothing yet, and the confirmation alone is not the shell.
+        let mut r = rig(None);
+        assert!(!r.h.up_seen());
+        r.handshake();
+        assert!(!r.h.up_seen(), "confirmed, but no UP");
+        // UP after the confirmation: up, with and without a promise.
+        let up = r.up();
+        r.out(&up, ms(5));
+        assert!(r.h.up_seen());
+        let mut r = rig(Some("--ir"));
+        r.handshake();
+        let up = r.up();
+        r.out(&up, ms(5));
+        assert!(r.h.up_seen());
+        assert!(rig_up().h.up_seen());
+        // Null control: UP before the confirmation is nothing.
+        let mut r = rig(None);
+        let up = r.up();
+        r.out(&up, ms(1));
+        assert!(!r.h.up_seen());
+        let mut r = rig(Some("--ir"));
+        let up = r.up();
+        r.out(&up, ms(1));
+        assert!(!r.h.up_seen());
     }
 
     #[test]

@@ -38,6 +38,9 @@ from stub_ssh import burst_data
 
 HERE = Path(__file__).resolve().parent
 STUB = HERE / "stub_ssh.py"
+# The stand-in for `ssh` starts through a shell. Bash keeps a signal that was ignored at its start (dash, the `/bin/sh`
+# of Debian, resets an ignored SIGCHLD), so the test of it runs on Linux too.
+STUB_SHELL = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
 JOBSHELL = HERE / "jobshell.py"
 PENDIN = getattr(termios, "PENDIN", 0)
 WAIT = 10.0
@@ -57,7 +60,7 @@ def _path_with_stub(directory: Path) -> str:
     bin_dir = directory / "bin"
     bin_dir.mkdir(exist_ok=True)
     ssh = bin_dir / "ssh"
-    ssh.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n')
+    ssh.write_text(f'#!{STUB_SHELL}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n')
     ssh.chmod(0o755)
     return f"{bin_dir}{os.pathsep}/usr/bin:/bin"
 
@@ -540,6 +543,8 @@ def test_started_in_the_background_it_stops_at_the_terminal_and_fg_brings_the_se
 
 
 STATUS_LINE = b"shld  lab  case default  recording\r\n"
+# The receipt comes on the terminal after the output of the session: a bold label (the terminal is a terminal).
+RECEIPT_START = b"\x1b[1mshld     \x1b[0m"
 
 
 def _identical(got: bytes, expected: bytes) -> bool:
@@ -568,8 +573,11 @@ def test_all_output_arrives_also_what_ssh_wrote_just_before_it_ended_and_a_termi
             if not got and s.status(0, read_terminal=False) and not s.pump(0.3):
                 break
         assert s.result == ("exited", 0), s.result
-        # the line before the session is the tool's own, the rest is what ssh wrote, byte for byte
-        assert _identical(s.received.removeprefix(STATUS_LINE), burst_data(size)), (len(s.received), size)
+        # the line before the session is the tool's own, then what ssh wrote byte for byte, then the receipt
+        expected = burst_data(size)
+        body = s.received.removeprefix(STATUS_LINE)
+        assert _identical(body[: len(expected)], expected), (len(s.received), size)
+        assert body[len(expected) :].startswith(RECEIPT_START), body[len(expected) :][:80]
 
 
 def test_ctrl_c_gets_through_while_a_flood_cannot_be_written_to_the_terminal(tmp_path):

@@ -373,6 +373,7 @@ fn ssh_process(c: &Child) -> ! {
     c.original.restore_all();
     let _ = sys::restore(sys::SIGTTOU, &c.original.ttou);
     let _ = sys::set_default(sys::SIGPIPE);
+    sys::give_back_sigchld();
     // The mask of the caller, but a hang-up must reach this `ssh` (see `without_sighup`).
     if sys::set_mask(&sys::without_sighup(c.mask)).is_err() {
         sys::exit_now(126);

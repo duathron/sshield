@@ -329,6 +329,19 @@ pub fn kill(pid: Pid, sig: c_int) -> io::Result<()> {
     check(unsafe { libc::kill(pid, sig) }).map(|_| ())
 }
 
+/// Send a signal to every process of the process group `group`, one that this tool made for a child (`process_group(0)`:
+/// the group has the pid of the child, above 1). Refuses 0 (own group), 1 and -1 like `kill`.
+pub fn kill_group(group: Pid, sig: c_int) -> io::Result<()> {
+    if group <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to signal group 1 or lower",
+        ));
+    }
+    // SAFETY: no pointer, no memory effect.
+    check(unsafe { libc::killpg(group, sig) }).map(|_| ())
+}
+
 /// What `ssh` is started with, built before the fork: `execve` itself is async-signal-safe, building its arguments is not.
 pub struct Exec {
     path: CString,
@@ -373,6 +386,9 @@ impl Exec {
 
 /// Whether SIGPIPE was ignored when the process was started, before the Rust runtime set it to ignored.
 static SIGPIPE_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
+/// Whether SIGCHLD was ignored when the process was started (`trap '' CHLD`, some launchers): the kernel then reaps every
+/// child at once and `wait` finds nothing, so the tool must not run with it; `ssh` gets it back.
+static SIGCHLD_IGNORED_AT_START: AtomicBool = AtomicBool::new(false);
 /// Bit n is set when the standard descriptor n was closed at the start. The runtime opens `/dev/null` for each.
 static CLOSED_AT_START: AtomicU8 = AtomicU8::new(0);
 
@@ -390,6 +406,18 @@ extern "C" fn read_start_state() {
     if let Ok(was) = disposition(SIGPIPE) {
         SIGPIPE_IGNORED_AT_START.store(was.is_ignored(), Ordering::Relaxed);
     }
+    if let Ok(was) = disposition(libc::SIGCHLD) {
+        SIGCHLD_IGNORED_AT_START.store(was.is_ignored(), Ordering::Relaxed);
+    }
+}
+
+/// The tool waits for its own children, so SIGCHLD must have its default action in the tool (and in what it forks). What
+/// the caller had is given back to `ssh` and to the programs that the tool becomes (`put_back_start_state`).
+pub fn reap_normally() -> io::Result<()> {
+    if disposition(libc::SIGCHLD)?.is_ignored() {
+        set_default(libc::SIGCHLD)?;
+    }
+    Ok(())
 }
 
 // SAFETY: a table entry that the loader calls once before `main`, with the argument types of a C `main` that it
@@ -405,8 +433,16 @@ static START_STATE: extern "C" fn() = read_start_state;
 #[used]
 static START_STATE: extern "C" fn() = read_start_state;
 
+/// SIGCHLD as the caller had it, for a process that is about to become `ssh` or another program.
+pub fn give_back_sigchld() {
+    if SIGCHLD_IGNORED_AT_START.load(Ordering::Relaxed) {
+        let _ = set_ignored(libc::SIGCHLD);
+    }
+}
+
 /// Give back to the process what it had at the start, as far as the Rust runtime changed it.
 pub fn put_back_start_state() {
+    give_back_sigchld();
     let _ = if SIGPIPE_IGNORED_AT_START.load(Ordering::Relaxed) {
         set_ignored(SIGPIPE)
     } else {
@@ -690,6 +726,22 @@ pub fn set_handler(sig: c_int, handler: extern "C" fn(c_int)) -> io::Result<()> 
     set_action(sig, &action_for(handler as libc::sighandler_t))
 }
 
+pub const SIGXFSZ: c_int = libc::SIGXFSZ;
+
+extern "C" fn catch_size_limit(_: c_int) {}
+
+/// A write past a file size limit (`ulimit -f`, `LimitFSIZE`) ends a process with SIGXFSZ, unless the signal is ignored
+/// or caught; with either the write fails with EFBIG, which the record takes as a failed write and goes on without.
+/// The signal is caught, not ignored: a caught signal is reset to its default action by `exec`, so that `ssh` and every
+/// program the tool starts get the signal as the user started the tool with it. What was ignored at the start stays
+/// ignored (and is inherited as it was).
+pub fn survive_size_limit() -> io::Result<()> {
+    if disposition(SIGXFSZ)?.is_ignored() {
+        return Ok(());
+    }
+    set_handler(SIGXFSZ, catch_size_limit)
+}
+
 /// All signals blocked. Returns what was blocked before, for `set_mask`.
 pub struct Mask(libc::sigset_t);
 
@@ -805,6 +857,17 @@ pub fn test_pty(ws: &Winsize) -> (OwnedFd, OwnedFd) {
     openpty(&Termios(cooked), ws).unwrap()
 }
 
+/// The processor time that the calling thread has used so far, in microseconds. For the tests: a wait that should sleep
+/// must not spin.
+#[cfg(test)]
+pub fn thread_cpu_micros() -> u64 {
+    // SAFETY: timespec is a plain C struct; all zero bytes are a valid value that clock_gettime overwrites.
+    let mut now: libc::timespec = unsafe { zeroed() };
+    // SAFETY: `now` is a valid timespec for clock_gettime to fill in.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    (now.tv_sec as u64) * 1_000_000 + (now.tv_nsec as u64) / 1_000
+}
+
 /// The process ends by SIGALRM after `seconds`. The timer stays through `exec`.
 pub fn alarm_after(seconds: u32) {
     let _ = set_default(libc::SIGALRM);
@@ -890,6 +953,7 @@ mod tests {
     use super::super::support::{child_ending_with, own_descriptors, test_child};
     use super::*;
     use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
 
     fn core_limit() -> libc::rlimit {
         let mut limit = libc::rlimit {
@@ -926,6 +990,97 @@ mod tests {
             let err = kill(pid, 0).err().map(|e| e.kind());
             assert_eq!(err, Some(io::ErrorKind::InvalidInput), "pid {pid}");
         }
+    }
+
+    #[test]
+    fn kill_group_refuses_group_0_1_and_minus_1_and_takes_a_group_of_a_child() {
+        // Signal 0 only: nothing is sent, whatever the group is.
+        for group in [0, 1, -1, -2, i32::MIN] {
+            let err = kill_group(group, 0).err().map(|e| e.kind());
+            assert_eq!(err, Some(io::ErrorKind::InvalidInput), "group {group}");
+        }
+        // Null control: 2 is not refused by the tool (the system may have no such group, or not let us: no refusal kind).
+        let not_refused = kill_group(2, 0).err().map(|e| e.kind());
+        assert_ne!(not_refused, Some(io::ErrorKind::InvalidInput));
+        // A group of a child that leads it goes through, and the signal ends every process of it.
+        let _fork = super::super::support::forking();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = Pid::try_from(child.id()).unwrap();
+        assert!(kill_group(group, 0).is_ok());
+        assert!(kill_group(group, SIGKILL).is_ok());
+        assert!(!child.wait().unwrap().success());
+    }
+
+    /// The exit status of a program that writes 4 KiB into a file when files may not grow past 512 bytes: 153 when the
+    /// signal ended it (128 + 25), 1 when the write only failed.
+    fn status_of_a_program_that_writes_past_the_limit() -> Option<i32> {
+        let dir = crate::testdir::fresh("shl-xfsz-");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -f 1; head -c 4096 /dev/zero > \"$0\" 2>/dev/null")
+            .arg(dir.join("out"))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code());
+        let _ = std::fs::remove_dir_all(dir);
+        status
+    }
+
+    #[test]
+    fn a_file_size_limit_does_not_end_the_tool_and_leaves_its_programs_the_signal_it_had() {
+        let _fork = super::super::support::forking();
+        let before = disposition(SIGXFSZ).unwrap();
+        // Started with the default action: the tool catches the signal, a program it starts has the default again.
+        set_default(SIGXFSZ).unwrap();
+        assert_eq!(
+            status_of_a_program_that_writes_past_the_limit(),
+            Some(128 + SIGXFSZ),
+            "null control: a program with the default action is ended by the signal"
+        );
+        survive_size_limit().unwrap();
+        assert!(disposition(SIGXFSZ).unwrap().is_caught_by(catch_size_limit));
+        assert_eq!(
+            status_of_a_program_that_writes_past_the_limit(),
+            Some(128 + SIGXFSZ),
+            "a program that the tool starts is ended by the signal, as it would be without the tool"
+        );
+        // Started ignored: it stays ignored, and a program of the tool inherits that.
+        set_ignored(SIGXFSZ).unwrap();
+        assert_eq!(status_of_a_program_that_writes_past_the_limit(), Some(1));
+        survive_size_limit().unwrap();
+        assert!(disposition(SIGXFSZ).unwrap().is_ignored());
+        assert_eq!(status_of_a_program_that_writes_past_the_limit(), Some(1));
+        restore(SIGXFSZ, &before).unwrap();
+    }
+
+    #[test]
+    fn sigchld_that_the_caller_ignored_is_default_in_the_tool_and_ignored_again_in_ssh() {
+        let ok = crate::pty::support::in_child(|| {
+            SIGCHLD_IGNORED_AT_START.store(true, Ordering::Relaxed);
+            set_ignored(libc::SIGCHLD).unwrap();
+            reap_normally().unwrap();
+            let tool = disposition(libc::SIGCHLD).unwrap().is_default();
+            // What `ssh` is started with (an ignored signal stays ignored over `exec`).
+            give_back_sigchld();
+            let given_back = disposition(libc::SIGCHLD).unwrap().is_ignored();
+            // The same for a program that the tool becomes (`--plain`, a program of `run_job`).
+            set_default(libc::SIGCHLD).unwrap();
+            put_back_start_state();
+            let program = disposition(libc::SIGCHLD).unwrap().is_ignored();
+            // Null control: a caller that did not ignore it gets nothing changed.
+            set_default(libc::SIGCHLD).unwrap();
+            SIGCHLD_IGNORED_AT_START.store(false, Ordering::Relaxed);
+            reap_normally().unwrap();
+            give_back_sigchld();
+            let untouched = disposition(libc::SIGCHLD).unwrap().is_default();
+            tool && given_back && program && untouched
+        });
+        crate::pty::support::ok_child(ok);
     }
 
     #[test]
@@ -1490,5 +1645,84 @@ mod tests {
             "the open of a pipe waited"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_size_has_the_columns_first_and_the_rows_second() {
+        let size = Winsize(libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 7,
+            ws_ypixel: 9,
+        });
+        assert_eq!(size.size(), (100, 30));
+        assert_eq!(Winsize::unknown().size(), (0, 0));
+    }
+
+    #[test]
+    fn the_free_bytes_of_a_file_are_more_than_nothing_and_less_than_the_disk() {
+        let dir = crate::testdir::fresh("shl-free-");
+        let file = std::fs::File::create(dir.join("f")).unwrap();
+        let free = free_bytes(file.as_raw_fd()).unwrap();
+        // SAFETY: an all-zero `statvfs` is a valid value of the type (plain integers).
+        let mut stat: libc::statvfs = unsafe { zeroed() };
+        // SAFETY: `stat` is a live, writable `statvfs`.
+        assert_eq!(unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stat) }, 0);
+        #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+        let size = (stat.f_blocks as u64) * (stat.f_frsize as u64);
+        assert!(free > 0, "a disk with room for a test");
+        assert!(free <= size, "{free} of {size}");
+        #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+        let unit = stat.f_frsize as u64;
+        assert_eq!(free % unit, 0, "whole blocks of {unit} bytes");
+        assert!(size > 0);
+        // Null control: a file that is not a file of a disk (a closed descriptor) is an error, not a number.
+        assert!(free_bytes(-1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_offset_of_the_local_time_zone_follows_the_zone_and_the_season() {
+        const WINTER: i64 = 1_799_971_200; // 2027-01-15, midnight UTC
+        const SUMMER: i64 = 1_815_609_600; // 2027-07-15
+        let zone = |name: &'static CStr| {
+            move || {
+                // SAFETY: both strings are NUL-terminated; the child has one thread.
+                unsafe {
+                    libc::setenv(c"TZ".as_ptr(), name.as_ptr(), 1);
+                    libc::tzset();
+                }
+            }
+        };
+        let cases: [(&'static CStr, i32, i32); 3] = [
+            (c"UTC0", 0, 0),
+            (c"EST5EDT,M3.2.0,M11.1.0", -5 * 3600, -4 * 3600),
+            (c"IST-5:30", 19_800, 19_800),
+        ];
+        for (name, winter, summer) in cases {
+            let pid = test_child(zone(name), || {
+                // A time that no calendar holds: the system cannot tell, and the answer is 0 (not the zone).
+                i32::from(
+                    local_offset(WINTER) != winter
+                        || local_offset(SUMMER) != summer
+                        || local_offset(i64::MAX) != 0,
+                )
+            });
+            match peek_child(pid).unwrap() {
+                Peek::Ended(status) => assert_eq!(
+                    decode(status),
+                    Ended::Exit(0),
+                    "{name:?}: {winter} in winter, {summer} in summer"
+                ),
+                Peek::Stopped => panic!("the child was only expected to end"),
+            }
+            reap(pid).unwrap();
+        }
+        // Null control: the same check with a wrong expectation ends with 1.
+        let pid = test_child(zone(c"IST-5:30"), || i32::from(local_offset(WINTER) != 0));
+        match peek_child(pid).unwrap() {
+            Peek::Ended(status) => assert_eq!(decode(status), Ended::Exit(1)),
+            Peek::Stopped => panic!("the child was only expected to end"),
+        }
+        reap(pid).unwrap();
     }
 }

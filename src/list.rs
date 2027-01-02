@@ -80,6 +80,12 @@ struct Session {
     dir: PathBuf,
 }
 
+/// A character that the name of a session may hold: the one decision for the name that the tool makes (`is_session_id`)
+/// and for the word that names one (`resolve`). No `/`, so that no word is a path.
+fn is_name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')
+}
+
 /// `YYYYMMDDTHHMMSSZ-<host>-<4 hex>`: the shape that the writer gives a session (`SessionId`); anything else in a case
 /// folder (`case.json`, `hosts/`) is not a session.
 fn is_session_id(name: &str) -> bool {
@@ -98,9 +104,7 @@ fn is_session_id(name: &str) -> bool {
         && time[15] == b'Z'
         && head.first() == Some(&b'-')
         && (1..=64).contains(&host.len())
-        && host
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && host.iter().copied().all(is_name_char)
         && tail.first() == Some(&b'-')
         && tail[1..]
             .iter()
@@ -309,13 +313,9 @@ pub fn listing(store: &Path, case: Option<&CaseName>, header: bool) -> Outcome {
 /// Which session a word names: its whole name, the beginning of it (four characters at least), or `last`, the newest of
 /// all cases. The message is for the user.
 fn resolve(store: &Path, word: &std::ffi::OsStr) -> Result<Session, String> {
-    let text = word.to_str().filter(|text| {
-        !text.is_empty()
-            && !text.contains("..")
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    });
+    let text = word
+        .to_str()
+        .filter(|text| !text.is_empty() && text.bytes().all(is_name_char));
     let Some(word) = text else {
         return Err(format!(
             "shld: not the name of a session: {}",
@@ -381,7 +381,16 @@ pub fn verification(store: &Path, word: &std::ffi::OsStr) -> Outcome {
         Err(message) => return Outcome::refused(message),
     };
     match verify::report(&session.dir) {
-        Ok(report) => verdict_outcome(&report),
+        Ok(report) => {
+            let mut outcome = verdict_outcome(&report);
+            // The word may have been `last` or a beginning: the line says which record was checked. Not for a refusal.
+            if outcome.code != 2 {
+                outcome
+                    .out
+                    .insert(1, format!("session {}", one(&session.id)));
+            }
+            outcome
+        }
         Err(e) => Outcome::refused(format!(
             "shld: cannot read the record of {}: {}",
             one(&session.id),
@@ -454,6 +463,23 @@ mod tests {
         }
     }
 
+    /// `verification` of a record that nobody writes: asked again while the answer is "still running". A copy of the lock
+    /// descriptor in a process that another test makes for a moment (between `fork` and `exec`) holds the lock too.
+    fn settled_verification(store: &Path, word: &std::ffi::OsStr) -> Outcome {
+        for _ in 0..100 {
+            let outcome = verification(store, word);
+            if !outcome
+                .err
+                .iter()
+                .any(|line| line.contains("still running"))
+            {
+                return outcome;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        verification(store, word)
+    }
+
     /// 2027-01-01T12:00:00Z plus `secs`.
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_798_804_800 + secs)
@@ -482,6 +508,7 @@ mod tests {
             payload_sha256: None,
             cols: 80,
             rows: 24,
+            cut: false,
         })
     }
 
@@ -602,6 +629,65 @@ mod tests {
         ] {
             assert!(!is_session_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_name_is_a_session_from_its_shortest_length_on_and_never_below() {
+        // The shortest name: the time, `-`, one character of the host, `-`, four digits of hex: 23 bytes.
+        let shortest = "20270101T120000Z-a-0000";
+        assert_eq!(shortest.len(), 23);
+        assert!(is_session_id(shortest));
+        // Every prefix of a good name is no session, and none of them panics (20, 21 and 22 bytes are among them).
+        for cut in 0..shortest.len() {
+            assert!(!is_session_id(&shortest[..cut]), "{:?}", &shortest[..cut]);
+        }
+        // Every name of the lengths 20 to 22, in the shapes that a short name can have.
+        for name in [
+            "20270101T120000Z-a-0",
+            "20270101T120000Z-a-00",
+            "20270101T120000Z-a-000",
+            "20270101T120000Z--0000",
+            "20270101T120000Z-aa000",
+            "20270101T120000Z--a000",
+        ] {
+            assert!((20..=22).contains(&name.len()), "{name:?}");
+            assert!(!is_session_id(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn the_table_pads_every_cell_but_the_last_and_counts_characters() {
+        let row = |cells: [&str; 7]| Row(cells.map(str::to_string));
+        let rows = [
+            row(["a", "bb", "c", "dddd", "e", "f", "g"]),
+            row(["aaa", "b", "cc", "d", "eee", "ff", "ggg"]),
+        ];
+        assert_eq!(
+            table(&rows, false),
+            [
+                "a    bb  c   dddd  e    f   g",
+                "aaa  b   cc  d     eee  ff  ggg"
+            ]
+        );
+        // With the header, its cells count for the width, and the last cell of a line has no blank behind it.
+        let with = table(&rows, true);
+        assert_eq!(with[0], "ID   START  DURATION  HOST  CASE  COMMANDS  STATE");
+        assert_eq!(with[1], "a    bb     c         dddd  e     f         g");
+        assert!(with.iter().all(|line| !line.ends_with(' ')), "{with:?}");
+        // A wide character is one cell of width 1 (the width is counted in characters, not in bytes).
+        let wide = [
+            row(["äö", "b", "c", "d", "e", "f", "g"]),
+            row(["aa", "b", "c", "d", "e", "f", "g"]),
+        ];
+        assert_eq!(
+            table(&wide, false),
+            ["äö  b  c  d  e  f  g", "aa  b  c  d  e  f  g"]
+        );
+        // Null control: one row needs no more than two blanks between its cells.
+        assert_eq!(
+            table(&wide[1..], false),
+            ["aa  b  c  d  e  f  g".to_string()]
+        );
     }
 
     #[test]
@@ -984,14 +1070,13 @@ mod tests {
         assert_eq!(find(one).unwrap().dir, late);
         // too short, unknown, empty, with a slash or two dots, not a name at all
         assert!(find("202").unwrap_err().contains("at least 4 characters"));
+        assert!(find("..").unwrap_err().contains("at least 4 characters"));
         assert!(
             find("2028")
                 .unwrap_err()
                 .contains("no session begins with 2028")
         );
-        for bad in [
-            "", "a/b", "../x", "..", "a..b", "/etc", "x y", "a\u{1b}b", "\n",
-        ] {
+        for bad in ["", "a/b", "../x", "/etc", "x y", "a\u{1b}b", "\n", "a/../b"] {
             let message = find(bad).unwrap_err();
             assert!(
                 message.starts_with("shld: not the name of a session: "),
@@ -1004,6 +1089,46 @@ mod tests {
         }
         // Null control: the same kind of word that fits is found.
         assert_eq!(find("last").unwrap().case, "acme");
+    }
+
+    #[test]
+    fn a_session_that_the_tool_made_for_a_host_with_two_dots_is_named_by_ls_last_and_its_name_alike()
+     {
+        let store = Store::new();
+        for host in ["a..b", ".."] {
+            let dir = sealed(&store, "default", host, 0, 1);
+            let name = dir.file_name().unwrap().to_os_string();
+            let text = name.to_string_lossy().to_string();
+            // `ls` lists it (one decision: the shape of the name), and all three ways to name it find it.
+            assert!(is_session_id(&text), "{text}");
+            assert!(
+                listing(&store.path(), None, false)
+                    .out
+                    .iter()
+                    .any(|l| l.contains(&text))
+            );
+            for word in [text.as_str(), "last", &text[..20]] {
+                let got = resolve(&store.path(), std::ffi::OsStr::new(word)).unwrap();
+                assert_eq!(got.id, text, "{word}");
+                assert_eq!(
+                    settled_verification(&store.path(), std::ffi::OsStr::new(word)).code,
+                    0,
+                    "{word}"
+                );
+            }
+            // Null control: a path is no name, also when the tool made a host with dots.
+            for bad in [
+                format!("../{text}"),
+                format!("{text}/x"),
+                format!("{}/..", &text[..8]),
+            ] {
+                assert!(
+                    resolve(&store.path(), std::ffi::OsStr::new(&bad)).is_err(),
+                    "{bad}"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -1053,26 +1178,45 @@ mod tests {
         let store = Store::new();
         let dir = sealed(&store, "default", "web01", 0, 2);
         let name = dir.file_name().unwrap().to_os_string();
-        let outcome = verification(&store.path(), &name);
+        let outcome = settled_verification(&store.path(), &name);
         assert_eq!(outcome.code, 0);
         assert_eq!(outcome.out[0], "sealed, intact");
-        assert_eq!(outcome.out.len(), 2, "{outcome:?}");
+        // the name of the session that was checked: the same word gives another session under `last`
+        assert_eq!(
+            outcome.out[1],
+            format!("session {}", name.to_string_lossy())
+        );
+        assert_eq!(outcome.out.len(), 3, "{outcome:?}");
         assert!(
-            outcome.out[1].starts_with("seal ") && hex64(&outcome.out[1][5..]),
+            outcome.out[2].starts_with("seal ") && hex64(&outcome.out[2][5..]),
             "{outcome:?}"
+        );
+        // a beginning of the name and `last` print the whole name
+        let begin = settled_verification(
+            &store.path(),
+            std::ffi::OsStr::new(&name.to_string_lossy()[..8]),
+        );
+        assert_eq!(begin, outcome);
+        assert_eq!(
+            settled_verification(&store.path(), std::ffi::OsStr::new("last")),
+            outcome
         );
         assert!(outcome.err.is_empty());
         // the seal is the hash that the writer returned, and the same for the same record
-        assert_eq!(verification(&store.path(), &name), outcome);
+        assert_eq!(settled_verification(&store.path(), &name), outcome);
         // a changed byte: altered, status 1, no seal line (nothing vouches for the file)
         let raw = dir.join("stream.raw");
         let mut data = fs::read(&raw).unwrap_or_default();
         data.push(b'x');
         fs::write(&raw, data).unwrap();
-        let changed = verification(&store.path(), &name);
+        let changed = settled_verification(&store.path(), &name);
         assert_eq!(changed.code, 1, "{changed:?}");
         assert!(changed.out[0].starts_with("altered: "), "{changed:?}");
-        assert_eq!(changed.out.len(), 1);
+        assert_eq!(
+            changed.out[1],
+            format!("session {}", name.to_string_lossy())
+        );
+        assert_eq!(changed.out.len(), 2, "{changed:?}");
     }
 
     #[test]
@@ -1140,15 +1284,15 @@ mod tests {
         let store = Store::new();
         let dir = sealed(&store, "default", "web01", 0, 1);
         let name = dir.file_name().unwrap().to_os_string();
-        let good = verification(&store.path(), &name);
-        assert_eq!(good.code, 0);
+        let good = settled_verification(&store.path(), &name);
+        assert_eq!(good.code, 0, "{good:?}");
         // events.jsonl is now a link to the same file
         let events = dir.join("events.jsonl");
         let real = dir.join("real.jsonl");
         fs::rename(&events, &real).unwrap();
         symlink(&real, &events).unwrap();
         let path = store.path();
-        let shown = within(20, move || verification(&path, &name));
+        let shown = within(20, move || settled_verification(&path, &name));
         assert_eq!(shown.code, 2, "{shown:?}");
         assert!(shown.out.is_empty());
         assert_eq!(shown.err.len(), 1, "{shown:?}");

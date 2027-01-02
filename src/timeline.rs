@@ -9,7 +9,8 @@
 //! the next (the command ran). A mark with another number is text that the host printed again and changes nothing
 //! either. The next prompt of an outer shell closes the shells above it (their `END` was lost).
 //!
-//! What a typed key is never reaches this module: `enter` gets the place and the time of an Enter, nothing else.
+//! A typed key reaches this module only as a yes or no for Enter (`key`), with the place and the time of an Enter; its
+//! value is never stored.
 
 use std::net::IpAddr;
 use std::time::SystemTime;
@@ -89,6 +90,28 @@ struct Level {
     text: Option<(Option<u64>, Vec<u8>)>,
     /// The directory the shell was in when the command began (from the last `D`).
     dir: Option<String>,
+    /// Enters that came while the command before ran, or between `D` and `B`, and that no `D` has answered yet: lines
+    /// that the shell reads from its input as soon as it has the prompt. The `C` of a shell that sends it settles them
+    /// (each of those commands announces itself); in a shell without `C` a later `D` with no Enter of its own settles
+    /// one each, and so does a line of the user at a clean prompt.
+    ahead: u64,
+    /// When the oldest of those Enters came.
+    ahead_since: Option<SystemTime>,
+    /// A prompt (`A`) was drawn at least once: the first `D` of a shell answers no Enter.
+    booted: bool,
+    /// The end of the last prompt (`B`): a line that was typed ahead begins after it.
+    input_at: Option<(u64, SystemTime)>,
+    /// A line feed came in the output since the last `B`, while lines typed ahead were counted: readline writes a line
+    /// that it finds in its input to the screen again, with a line feed, right after the prompt. After an answer to a
+    /// program nothing comes after `B` until the user types.
+    echoed: bool,
+    /// The first key of the user since the last `B` came, and `ahead` was decided by it.
+    decided: bool,
+    /// That decision: the shell took a line from its input and runs it (no `C` announces it in a shell before bash 4.4).
+    taken: bool,
+    /// A key that is no Enter came since the last command started: text is on the line, or a completion list may be
+    /// drawn, and the prompt that is drawn again for it answers no Enter.
+    typed: bool,
 }
 
 impl Level {
@@ -103,6 +126,28 @@ impl Level {
             started: None,
             text: None,
             dir: None,
+            ahead: 0,
+            ahead_since: None,
+            booted: false,
+            input_at: None,
+            echoed: false,
+            decided: false,
+            taken: false,
+            typed: false,
+        }
+    }
+
+    /// Whether the output is looked at for a line feed: only at a prompt while lines typed ahead are counted. (The first
+    /// key without a line feed settles them, so `ahead` is 0 again; after a line feed the flag is set already.)
+    fn wants_line_feed(&self) -> bool {
+        self.ahead > 0 && self.phase == Phase::Editing
+    }
+
+    /// One of the Enters that were typed ahead has an answer.
+    fn settle_one_ahead(&mut self) {
+        self.ahead = self.ahead.saturating_sub(1);
+        if self.ahead == 0 {
+            self.ahead_since = None;
         }
     }
 
@@ -117,13 +162,18 @@ impl Level {
             };
         };
         let next = cur.checked_add(1) == Some(mark.seq);
-        // A command that runs (its `C` came) is closed by the next number only: a prompt with the current number cannot
-        // come before it, so a copy of old output cannot reset what runs.
+        // Numbers never go back: a mark with a lower number (a copy of old output printed again) changes nothing. A number
+        // that is higher than expected is taken, the level goes on from there (`Timeline::mark` says that a command may be
+        // missing when it skipped one). A command that runs (its `C` came) is closed by a higher number only: a prompt
+        // with the current number cannot come before it, so a copy of old output cannot reset what runs.
+        let higher = mark.seq > cur;
         let running = self.started.is_some();
         match mark.kind {
-            Kind::Done { .. } | Kind::Prompt { .. } => next || (mark.seq == cur && !running),
+            Kind::Done { .. } | Kind::Prompt { .. } | Kind::Start { .. } => {
+                higher || (mark.seq == cur && !running)
+            }
             Kind::Text { .. } => mark.seq == cur || next,
-            Kind::More | Kind::Input | Kind::Start { .. } => mark.seq == cur && !running,
+            Kind::More | Kind::Input => mark.seq == cur && !running,
         }
     }
 
@@ -152,6 +202,14 @@ pub struct Timeline {
     last_mark: Option<SystemTime>,
     /// Enters since the last mark that was taken (the Enter that starts a command is not counted).
     enters: u64,
+    /// The time of the first mark that the levels could not place (a number that did not follow, a shell that is not
+    /// open): a command may have been lost with it.
+    unplaced: Option<SystemTime>,
+    /// The time of the first mark with a number that skipped one or more (fewer `C` than the number moved): a command may
+    /// have been lost with it. The mark was taken, the timeline went on.
+    skipped: Option<SystemTime>,
+    /// Lines typed ahead in the shells that are closed now, and not answered.
+    closed_ahead: u64,
     conn_seen: bool,
     warns: u32,
     redactions: u64,
@@ -191,6 +249,9 @@ impl Timeline {
             no_marks: None,
             last_mark: None,
             enters: 0,
+            unplaced: None,
+            skipped: None,
+            closed_ahead: 0,
             conn_seen: false,
             warns: 0,
             redactions: 0,
@@ -250,14 +311,60 @@ impl Timeline {
     }
 
     /// An Enter of the user: the place in `stream.raw` and the time. Nothing else of the key.
+    ///
+    /// At a clean prompt it starts the line. Any other Enter is counted in `enters` (the marks may have stopped) and, when
+    /// no command of this shell runs that announced itself by `C` and the line is not the next line of a command over more
+    /// lines, it is typed ahead: the shell may read a command from its input that nothing else announces.
+    #[cfg(test)]
     pub fn enter(&mut self, off: u64, now: SystemTime) {
+        self.key(true, off, now);
+    }
+
+    /// The output had a line feed (in text, not in a mark). Only looked at while the first key after `B` is awaited and
+    /// lines typed ahead are counted.
+    pub fn wants_line_feed(&self) -> bool {
+        self.levels.last().is_some_and(Level::wants_line_feed)
+    }
+
+    pub fn line_feed(&mut self) {
         if let Some(level) = self.levels.last_mut()
-            && level.phase == Phase::Editing
-            && level.first_enter.is_none()
+            && level.wants_line_feed()
         {
+            level.echoed = true;
+        }
+    }
+
+    /// A key of the user: the first one after `B` decides what the lines typed ahead were. At a prompt that is clean (no
+    /// line feed since `B`) they were answers to a program, or had their prompt: they are settled. With a line feed the
+    /// shell has taken a line from its input: it runs now, and this key is typed ahead of it.
+    pub fn key(&mut self, enter: bool, off: u64, now: SystemTime) {
+        let Some(level) = self.levels.last_mut() else {
+            return;
+        };
+        if level.phase == Phase::Editing && !level.decided {
+            level.decided = true;
+            if level.ahead > 0 {
+                if level.echoed {
+                    level.taken = true;
+                } else {
+                    level.ahead = 0;
+                    level.ahead_since = None;
+                }
+            }
+        }
+        if !enter {
+            level.typed = true;
+            return;
+        }
+        if level.phase == Phase::Editing && level.first_enter.is_none() && !level.taken {
             level.first_enter = Some((off, now));
-        } else {
-            self.enters = self.enters.saturating_add(1);
+            level.typed = false;
+            return;
+        }
+        self.enters = self.enters.saturating_add(1);
+        if level.phase != Phase::Running && !level.more {
+            level.ahead = level.ahead.saturating_add(1);
+            level.ahead_since.get_or_insert(now);
         }
     }
 
@@ -287,11 +394,13 @@ impl Timeline {
         let level = self.levels.len().saturating_sub(1);
         let mut events = Vec::new();
         let cwd = self.levels.get(level).and_then(|l| l.dir.clone());
-        if let Some(pending) = self.levels.get_mut(level).and_then(take_pending) {
+        if let Some(pending) = self.levels.get_mut(level).and_then(end_of_shell) {
             events = self.command(level, pending, None, None, off, cwd);
         }
-        if level > 0 {
-            self.levels.pop();
+        if level > 0
+            && let Some(closed) = self.levels.pop()
+        {
+            self.closed_ahead = self.closed_ahead.saturating_add(closed.ahead);
         }
         let _ = now;
         events
@@ -300,19 +409,27 @@ impl Timeline {
     /// One mark at `off` (the place of its first byte in `stream.raw`) and the time it arrived.
     pub fn mark(&mut self, mark: Mark, off: u64, now: SystemTime) -> Vec<Event> {
         let Some(k) = self.levels.iter().position(|l| l.id == mark.shell) else {
+            self.unplaced.get_or_insert(now);
             return self.warn("a mark of a shell that is not open was ignored");
         };
         let Some(level) = self.levels.get(k) else {
             return Vec::new();
         };
         if !level.fits(&mark) {
+            if !matches!(mark.kind, Kind::Text { .. }) {
+                self.unplaced.get_or_insert(now);
+            }
             return self.warn("a mark with a number that was not expected was ignored");
         }
-        let next = level.cur.and_then(|c| c.checked_add(1)) == Some(mark.seq);
+        let higher = level.cur.is_some_and(|c| mark.seq > c);
+        let jumped = level.cur.is_some_and(|c| mark.seq > c.saturating_add(1));
         let prompt = matches!(mark.kind, Kind::Done { .. } | Kind::Prompt { .. });
         let silent = level.cur == Some(mark.seq) && matches!(mark.kind, Kind::Text { .. });
         let mut events = Vec::new();
-        if next && prompt {
+        if jumped {
+            self.skipped.get_or_insert(now);
+        }
+        if higher && prompt {
             // The next prompt of an outer shell: the shells above it are gone (their `END` was lost).
             while self.levels.len() > k + 1 {
                 events.extend(self.close_top(off, now));
@@ -332,23 +449,21 @@ impl Timeline {
         let Some(level) = self.levels.get_mut(k) else {
             return events;
         };
-        let next = level
-            .cur
-            .is_some_and(|c| c.checked_add(1) == Some(mark.seq));
+        let next = level.cur.is_some_and(|c| mark.seq > c);
         if level.cur.is_none() {
             level.cur = Some(mark.seq);
         }
         match mark.kind {
             Kind::Done { status, dir } => {
                 let pending = if next {
-                    let taken = take_pending(level);
-                    Some(taken.unwrap_or_else(|| Pending {
-                        off,
-                        time: now,
-                        source: StartSource::Enter,
-                        text: level.text.take(),
-                    }))
+                    Some(settle(level, off, now))
                 } else {
+                    // A prompt drawn again answers one Enter: the line of the user, else one that was typed ahead (an
+                    // empty line). The first prompt of the shell answers none.
+                    // Not after a key that is no Enter: a completion list draws the prompt again as well.
+                    if level.booted && level.first_enter.is_none() && !level.typed {
+                        level.settle_one_ahead();
+                    }
                     None
                 };
                 let before = level.dir.clone();
@@ -371,12 +486,7 @@ impl Timeline {
             Kind::Prompt { hist } => {
                 if next {
                     // The `D` of the command was lost: the command ran, its status is not known.
-                    let pending = take_pending(level).unwrap_or(Pending {
-                        off,
-                        time: now,
-                        source: StartSource::Enter,
-                        text: level.text.take(),
-                    });
+                    let pending = settle(level, off, now);
                     let before = level.dir.clone();
                     level.cur = Some(mark.seq);
                     level.first_enter = None;
@@ -388,6 +498,7 @@ impl Timeline {
                     return events;
                 };
                 level.prompt_hist = hist;
+                level.booted = true;
                 level.phase = Phase::Prompt;
                 level.more = false;
                 self.prompt_seen = true;
@@ -398,12 +509,34 @@ impl Timeline {
             Kind::Input => {
                 if !level.more {
                     level.first_enter = None;
+                    level.input_at = Some((off, now));
+                    level.echoed = false;
+                    level.decided = false;
+                    level.taken = false;
                 }
                 level.phase = Phase::Editing;
             }
             Kind::Start { hist, text } => {
-                if level.started.is_some() {
-                    return self.warn("a second start of the same command was ignored");
+                // A command that still runs when the next `C` comes (bash 5.1 and later: lines pasted in one go run one
+                // after the other with no prompt between them) ended without a `D`: its status is not known. The text
+                // of the next is the history entry after that of the one before.
+                let mut closed = None;
+                let higher = level.cur.is_some_and(|c| mark.seq > c);
+                // (The same when the `C` of the line before was lost: only its Enter started it.)
+                if higher && (level.started.is_some() || level.first_enter.is_some()) {
+                    let after = level
+                        .started
+                        .as_ref()
+                        .and_then(|s| s.text.as_ref())
+                        .and_then(|(h, _)| h.map(|h| h.saturating_add(1)));
+                    closed = take_pending(level).map(|p| (p, after));
+                }
+                let before = level.dir.clone();
+                level.cur = Some(mark.seq);
+                // A line that was typed ahead announces itself with its own `C`: this one answers one Enter of those,
+                // unless it is the line that the first Enter started, or one of a paste (no Enter of its own).
+                if level.first_enter.is_none() && closed.is_none() {
+                    level.settle_one_ahead();
                 }
                 level.started = Some(Started {
                     off,
@@ -412,7 +545,18 @@ impl Timeline {
                 });
                 level.phase = Phase::Running;
                 level.first_enter = None;
+                level.typed = false;
                 level.more = false;
+                // A higher number and nothing that ran before it: the number moved for a command that nothing saw.
+                if higher && closed.is_none() {
+                    self.skipped.get_or_insert(now);
+                }
+                if let Some((pending, after)) = closed {
+                    events.extend(self.command(k, pending, None, Some(now), off, before));
+                    if let Some(level) = self.levels.get_mut(k) {
+                        level.prompt_hist = after;
+                    }
+                }
             }
             Kind::Text { hist, text } => {
                 level.text = Some((hist, text));
@@ -491,42 +635,82 @@ impl Timeline {
     /// it can be trusted.
     pub fn finish(&mut self, off: u64, now: SystemTime) -> (Vec<Event>, Coverage) {
         let open = self.levels.iter().any(Level::is_open);
+        let mut ahead = self.closed_ahead;
+        let ahead_since = self.levels.iter().filter_map(|l| l.ahead_since).min();
         let mut events = Vec::new();
         while !self.levels.is_empty() {
             let level = self.levels.len() - 1;
             let cwd = self.levels.get(level).and_then(|l| l.dir.clone());
-            if let Some(pending) = self.levels.get_mut(level).and_then(take_pending) {
+            if let Some(pending) = self.levels.get_mut(level).and_then(end_of_shell) {
                 events.extend(self.command(level, pending, None, None, off, cwd));
+            }
+            if let Some(l) = self.levels.get(level) {
+                ahead = ahead.saturating_add(l.ahead);
             }
             self.levels.pop();
         }
         self.levels.push(Level::new(""));
-        let _ = now;
-        let coverage = if !self.prompt_seen {
-            Coverage::None {
+        let coverage = self.coverage(open, ahead, ahead_since, now);
+        (events, coverage)
+    }
+}
+
+impl Timeline {
+    /// How far the record can be trusted: the ONE place that decides it. `Full` is given only when none of the ways is
+    /// left in which a command can run and not be in the timeline; every other state is a gap or none. The ways (and the
+    /// tests that hold each of them) are in the report of the fix round and in `README.md` (Known limits).
+    fn coverage(
+        &self,
+        open: bool,
+        ahead: u64,
+        ahead_since: Option<SystemTime>,
+        now: SystemTime,
+    ) -> Coverage {
+        if !self.prompt_seen {
+            return Coverage::None {
                 reason: match self.no_marks.as_deref() {
                     Some("ps1") => "PS1 is read-only, the shell cannot set marks".to_string(),
                     Some("ps0") => "PS0 is read-only, the shell cannot set marks".to_string(),
                     Some(other) => format!("the shell cannot set marks ({other})"),
                     None => "no marks came from the host".to_string(),
                 },
-            }
-        } else if open && self.enters > 0 {
-            Coverage::Gap {
-                since: self.last_mark.unwrap_or(now).into(),
-                enters: self.enters,
-            }
+            };
+        }
+        let since = self.last_mark.unwrap_or(now);
+        let gap = |since: SystemTime, enters: u64, cause: Option<&str>| Coverage::Gap {
+            since: since.into(),
+            enters,
+            cause: cause.map(str::to_string),
+        };
+        if open && self.enters > 0 {
+            // The marks stopped while a command was open and lines were entered.
+            gap(since, self.enters, None)
+        } else if ahead > 0 {
+            gap(
+                ahead_since.unwrap_or(since),
+                ahead,
+                Some("lines typed before their prompt may be missing"),
+            )
+        } else if let Some(at) = self.unplaced {
+            gap(at, 0, Some("marks that did not fit were ignored"))
+        } else if let Some(at) = self.skipped {
+            gap(
+                at,
+                0,
+                Some("a command may be missing: the number of the marks skipped one"),
+            )
+        } else if self.no_marks.is_some() {
+            gap(since, 0, Some("a shell of the session cannot set marks"))
         } else {
             Coverage::Full
-        };
-        (events, coverage)
+        }
     }
 }
 
 /// The command that a level has open: one that `C` started, or one that an Enter started.
 fn take_pending(level: &mut Level) -> Option<Pending> {
-    let text = level.text.take();
     if let Some(started) = level.started.take() {
+        let text = level.text.take();
         level.first_enter = None;
         return Some(Pending {
             off: started.off,
@@ -540,9 +724,44 @@ fn take_pending(level: &mut Level) -> Option<Pending> {
         off,
         time,
         source: StartSource::Enter,
-        text,
+        text: level.text.take(),
     })
 }
+
+/// The open command of a shell at its end: the one that `C` or an Enter at a clean prompt started. Nothing is guessed:
+/// lines typed ahead that are still counted stay in `ahead` and give a gap; no command is made up for them.
+fn end_of_shell(level: &mut Level) -> Option<Pending> {
+    take_pending(level)
+}
+
+/// The command that a `D` (or a `A` of the next number) closes: the one that `C` or the Enter of the user started; else a
+/// line that was typed ahead, which began after the prompt before it (its real start is not known); else the end of
+/// a command whose start nothing saw.
+fn settle(level: &mut Level, off: u64, now: SystemTime) -> Pending {
+    if let Some(pending) = take_pending(level) {
+        return pending;
+    }
+    let text = level.text.take();
+    if level.ahead > 0 {
+        level.settle_one_ahead();
+        let (off, time) = level.input_at.unwrap_or((off, now));
+        return Pending {
+            off,
+            time,
+            source: StartSource::Ahead,
+            text,
+        };
+    }
+    Pending {
+        off,
+        time: now,
+        source: StartSource::Enter,
+        text,
+    }
+}
+
+#[cfg(test)]
+mod truth;
 
 #[cfg(test)]
 mod tests {
@@ -697,28 +916,194 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_with_an_old_or_a_far_number_changes_nothing_and_warns() {
+    fn a_mark_with_an_old_or_an_equal_number_changes_nothing_and_warns() {
         let mut s = Shell::new();
         s.run(1, 1, "one", 0, "/");
         s.run(2, 2, "two", 0, "/");
         let before = cmd_list(&s.events).len();
         assert_eq!(before, 2);
-        // A copy of an earlier part of the session: C 1, D 2 (old numbers).
+        // A copy of an earlier part of the session: C 1, D 2 (old numbers), D with no number that moved on.
         s.tl.enter(s.off, t(500));
         let mut added = Vec::new();
         added.extend(s.tl.mark(c(1, 1, "echo forged"), 900, t(501)));
         added.extend(s.tl.mark(d(2, 0, "/x"), 910, t(502)));
-        added.extend(s.tl.mark(c(9, 9, "far"), 920, t(503)));
-        added.extend(s.tl.mark(d(9, 0, "/y"), 930, t(504)));
+        added.extend(s.tl.mark(d(0, 0, "/y"), 920, t(503)));
         assert_eq!(cmd_list(&added).len(), 0);
-        assert_eq!(warns(&added), 4);
+        assert_eq!(warns(&added), 3);
+        // A command that runs is closed by a higher number only: the same number cannot reset it.
+        s.send(c(3, 3, "run"));
+        let again = s.tl.mark(d(3, 0, "/z"), 930, t(504));
+        assert_eq!((cmd_list(&again).len(), warns(&again)), (0, 1));
         // The real next command is still the next one, with its own text and directory.
-        s.run(3, 3, "three", 0, "/");
+        s.send(d(4, 0, "/"));
+        s.send(a(4, 4));
+        s.send(b(4));
+        s.run(4, 4, "four", 0, "/");
         let all = s.events.clone();
         let cmds = cmd_list(&all);
-        assert_eq!(cmds.len(), 3);
-        assert_eq!(cmds[2].text.as_deref(), Some("three"));
-        assert_eq!(cmds[2].cwd.as_deref(), Some("/"));
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[2].text.as_deref(), Some("run"));
+        assert_eq!(cmds[3].text.as_deref(), Some("four"));
+        assert_eq!(cmds[3].cwd.as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn a_number_that_is_higher_than_expected_is_taken_the_level_goes_on_and_a_command_may_be_missing()
+     {
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        // The marks of commands 2 to 8 did not come: C 9, D 10.
+        s.run(9, 9, "far", 0, "/");
+        // The next command is the next one.
+        s.run(10, 10, "after", 0, "/");
+        let all = s.events.clone();
+        let texts: Vec<_> = cmd_list(&all).iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                Some("one".to_string()),
+                None,
+                None,
+                Some("after".to_string())
+            ]
+        );
+        let (_, coverage) = s.tl.finish(s.off, t(1000));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 0, .. }),
+            "{coverage:?}"
+        );
+        assert!(cause_of(&coverage).is_some_and(|c| c.contains("skipped")));
+        // Null control: numbers that follow one another are full.
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        s.run(2, 2, "two", 0, "/");
+        assert_eq!(s.tl.finish(s.off, t(1000)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn lines_pasted_in_one_go_are_a_command_each_the_one_before_ends_without_a_status_and_the_texts_are_theirs()
+     {
+        // Bash 5.1 and later: the pasted lines run one after the other, a `C` for each, no prompt between them. The
+        // Enter of the user is the only one. The numbers are 1 to 5, the `D` after the last one says 6.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        for i in 1..=5 {
+            s.send(c(i, i, &format!("echo p{i}")));
+        }
+        s.send(d(6, 0, "/"));
+        s.send(a(6, 6));
+        s.send(b(6));
+        s.run(6, 6, "typed", 0, "/");
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 6);
+        let shown: Vec<_> = cmds
+            .iter()
+            .map(|c| (c.text.clone().unwrap_or_default(), c.status))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("echo p1".to_string(), None),
+                ("echo p2".to_string(), None),
+                ("echo p3".to_string(), None),
+                ("echo p4".to_string(), None),
+                ("echo p5".to_string(), Some(0)),
+                ("typed".to_string(), Some(0)),
+            ]
+        );
+        assert!(
+            cmds.iter()
+                .all(|c| c.start_source == StartSource::Mark && c.end.is_some())
+        );
+        assert!(
+            cmds[..5]
+                .windows(2)
+                .all(|w| w[0].end.as_ref() == Some(&w[1].start))
+        );
+        assert_eq!(warns(&all), 0);
+        assert_eq!(s.tl.finish(s.off, t(1000)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_second_enter_after_a_paste_is_still_a_line_that_may_wait_until_the_prompt_answers_it() {
+        // The paste and Enter, then one Enter more: a line typed ahead or an empty one. A pasted `C` is not its answer.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(2, 2, "echo b"));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        // The prompt that is drawn again (an empty line) answers it: full.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(2, 2, "echo b"));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_pasted_line_that_the_history_did_not_keep_has_no_text_and_the_next_one_has_its_own() {
+        // HISTCONTROL=ignoredups: the second line is the first again, `history 1` still says entry 1.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(2, 1, "echo a"));
+        s.send(c(3, 2, "echo b"));
+        s.send(d(4, 0, "/"));
+        s.send(a(4, 3));
+        s.send(b(4));
+        let all = s.events.clone();
+        let texts: Vec<_> = cmd_list(&all).iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            texts,
+            vec![Some("echo a".to_string()), None, Some("echo b".to_string())]
+        );
+        assert_eq!(s.tl.finish(s.off, t(1000)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_pasted_line_that_is_missing_is_a_gap_and_the_timeline_goes_on() {
+        // C 1, C 3 (the `C` of 2 is lost), D 4: three numbers moved for two commands.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "echo a"));
+        s.send(c(3, 3, "echo c"));
+        s.send(d(4, 0, "/"));
+        s.send(a(4, 4));
+        s.send(b(4));
+        s.run(4, 4, "typed", 0, "/");
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all).len(), 3);
+        let (_, coverage) = s.tl.finish(s.off, t(1000));
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        assert!(cause_of(&coverage).is_some());
+        // A `C` twice with the same number, and a copy of the last screen printed again: refused, no command more.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "echo a"));
+        let twice = s.tl.mark(c(1, 1, "echo a"), 500, t(500));
+        assert_eq!((cmd_list(&twice).len(), warns(&twice)), (0, 1));
+        s.send(c(2, 2, "echo b"));
+        let back = s.tl.mark(c(1, 1, "echo a"), 600, t(600));
+        assert_eq!((cmd_list(&back).len(), warns(&back)), (0, 1));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        let all = s.events.clone();
+        assert_eq!(cmd_list(&all).len(), 2);
+        assert!(matches!(
+            s.tl.finish(s.off, t(1000)).1,
+            Coverage::Gap { .. }
+        ));
     }
 
     #[test]
@@ -726,7 +1111,7 @@ mod tests {
         let mut s = Shell::new();
         let mut warnings = 0;
         for i in 0..1000 {
-            warnings += warns(&s.tl.mark(d(50 + i, 0, "/"), 1, t(1)));
+            warnings += warns(&s.tl.mark(d(0, 0, "/"), 1 + i, t(1)));
         }
         assert_eq!(warnings, MAX_WARNS as usize + 1);
     }
@@ -1023,7 +1408,11 @@ mod tests {
         s.tl.enter(s.off, t(510));
         s.tl.enter(s.off, t(520));
         match s.tl.finish(s.off, t(600)).1 {
-            Coverage::Gap { since, enters } => {
+            Coverage::Gap {
+                since,
+                enters,
+                cause: None,
+            } => {
                 assert_eq!(enters, 2);
                 assert_eq!(since, t(s.clock).into());
             }
@@ -1051,6 +1440,591 @@ mod tests {
             s.tl.finish(s.off, t(600)).1,
             Coverage::Gap { enters: 2, .. }
         ));
+    }
+
+    // --- lines typed before their prompt, and every other way in which a command can be missing (F1, A4)
+
+    fn t_mark(seq: u64, hist: Option<u64>, text: &str) -> Mark {
+        mark(
+            seq,
+            Kind::Text {
+                hist,
+                text: text.as_bytes().to_vec(),
+            },
+        )
+    }
+
+    /// A shell below bash 4.4 at its first prompt: `T` without number and text, `D`, `A`, `B`.
+    fn old_shell() -> Shell {
+        let mut s = Shell::bare();
+        s.send(t_mark(1, None, ""));
+        s.send(d(1, 0, "/"));
+        s.send(a(1, 1));
+        s.send(b(1));
+        s
+    }
+
+    /// The prompt after command `n` of such a shell: `T` with its text, `D`, `A`, `B`.
+    fn old_prompt(s: &mut Shell, n: u64, text: &str) {
+        s.send(t_mark(n + 1, Some(n), text));
+        s.send(d(n + 1, 0, "/"));
+        s.send(a(n + 1, n + 1));
+        s.send(b(n + 1));
+    }
+
+    fn cause_of(coverage: &Coverage) -> Option<&str> {
+        match coverage {
+            Coverage::Gap { cause, .. } => cause.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// What the shell writes when it finds a line in its input at its prompt: the line again, with a line feed.
+    fn echo(s: &mut Shell) {
+        s.tl.line_feed();
+    }
+
+    #[test]
+    fn a_last_line_typed_before_its_prompt_in_a_shell_without_c_is_a_doubt_and_no_command_is_made_up_for_it()
+     {
+        // `sleep 1` Enter, `exit` Enter in one write: the second Enter comes while the first runs. At the prompt the shell
+        // reads `exit` from its input (a line feed after `B`) and the session ends in it. Nothing at the end says
+        // whether that line ran: one command, and a gap with its cause.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "sleep 1");
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off + 5, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 1);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }) && cause_of(&coverage).is_some(),
+            "{coverage:?}"
+        );
+        // The session is killed while the second runs and a third was typed ahead of it: a doubt, with its cause.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "sleep 1");
+        echo(&mut s);
+        s.tl.enter(s.off, t(310));
+        let (events, coverage) = s.tl.finish(s.off + 5, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 1);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }) && cause_of(&coverage).is_some(),
+            "{coverage:?}"
+        );
+        // Without the line feed and without a key the end says nothing either: a doubt (the price of not guessing).
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "sleep 1");
+        let (events, coverage) = s.tl.finish(s.off + 5, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        // Null control: the same session without the second line is full.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "sleep 1");
+        assert_eq!(s.tl.finish(s.off + 5, t(400)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_line_typed_ahead_in_the_middle_is_a_command_with_its_text_and_a_start_that_is_the_prompt_before_it()
+     {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "sleep 1");
+        echo(&mut s);
+        let prompt_b = s.off;
+        old_prompt(&mut s, 2, "echo two");
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty());
+        assert_eq!(coverage, Coverage::Full);
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[1].text.as_deref(), Some("echo two"));
+        assert_eq!(cmds[1].start_source, StartSource::Ahead);
+        // It began after the `B` of the prompt before it, and its range holds what came after that.
+        assert_eq!(cmds[1].off, prompt_b);
+        assert!(cmds[1].len > 0);
+        assert_eq!(cmds[0].start_source, StartSource::Enter);
+    }
+
+    #[test]
+    fn a_line_typed_between_d_and_b_is_typed_ahead_as_well() {
+        // The shell reads it at `B` (a line feed): it runs, and the session ends in it. Not guessed at the end: a doubt.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.send(t_mark(2, Some(1), "ls"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.tl.enter(s.off, t(310));
+        s.send(b(2));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 1);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        // The session ends before the `B` comes: no command is open, the line is the only doubt, and it says why.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.send(t_mark(2, Some(1), "ls"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.tl.enter(s.off, t(310));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert!(cause_of(&coverage).is_some());
+        // The doubt begins at the Enter of that line, not at the last mark.
+        match coverage {
+            Coverage::Gap { since, .. } => assert_eq!(since, t(310).into()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_line_at_a_clean_prompt_settles_an_enter_that_may_have_answered_a_program() {
+        // `sudo ls`, its password, then `exit` typed at a clean prompt (no line feed after `B`): full.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "sudo ls");
+        s.tl.enter(s.off, t(320));
+        assert_eq!(s.tl.finish(s.off + 5, t(400)).1, Coverage::Full);
+        // Any key settles it, Ctrl-D too. The end of the session without a key does not: nothing says what the Enter was.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "sudo ls");
+        s.tl.key(false, s.off, t(320));
+        assert_eq!(s.tl.finish(s.off + 5, t(400)).1, Coverage::Full);
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "sudo ls");
+        let coverage = s.tl.finish(s.off, t(400)).1;
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(s.tl.commands(), 1);
+        // Null control: with a line feed after `B` a line was waiting, and a key does not settle it.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "sudo ls");
+        echo(&mut s);
+        s.tl.key(false, s.off, t(320));
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+    }
+
+    #[test]
+    fn the_output_is_only_looked_at_for_a_line_feed_while_the_first_key_after_a_prompt_is_awaited()
+    {
+        let mut s = old_shell();
+        // No line typed ahead: nothing to tell apart.
+        assert!(!s.tl.wants_line_feed());
+        s.tl.enter(s.off, t(300));
+        assert!(!s.tl.wants_line_feed());
+        // A line typed ahead is counted, and the next prompt awaits its first key.
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        assert!(s.tl.wants_line_feed());
+        // The first key (no Enter) decides; after it the output is not looked at any more.
+        s.tl.key(false, s.off, t(310));
+        assert!(!s.tl.wants_line_feed());
+    }
+
+    #[test]
+    fn a_key_that_is_no_enter_decides_and_a_later_line_feed_is_a_completion_list_not_a_line_taken()
+    {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "one");
+        s.tl.key(false, s.off, t(310));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(cmd_list(&events).is_empty());
+        assert_eq!(s.tl.commands(), 1);
+        assert_eq!(coverage, Coverage::Full);
+    }
+
+    #[test]
+    fn the_enter_after_a_line_feed_is_one_more_line_typed_ahead_and_both_are_a_doubt_at_the_end() {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "one");
+        echo(&mut s);
+        s.tl.enter(s.off, t(310));
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 1);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+    }
+
+    #[test]
+    fn a_completion_list_draws_the_prompt_again_and_answers_no_enter() {
+        // `one` and `two` in one write; `ec` and Tab Tab typed while `two` runs, then `exit` typed ahead. The lists draw the
+        // prompt again (the same number); that is no empty line. `exit` waits in the input: at the end it is a doubt, not a command.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        echo(&mut s);
+        s.tl.key(false, s.off, t(310));
+        s.tl.key(false, s.off, t(311));
+        s.tl.enter(s.off, t(320));
+        old_prompt(&mut s, 2, "two");
+        for _ in 0..2 {
+            echo(&mut s);
+            s.send(t_mark(3, Some(2), "two"));
+            s.send(d(3, 0, "/"));
+            s.send(a(3, 3));
+            s.send(b(3));
+        }
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 2);
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        // Null control: the same redraws after an empty Enter (no key) answer the Enters that were counted.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        s.send(t_mark(2, Some(1), "one"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        assert_eq!(s.tl.commands(), 1);
+    }
+
+    #[test]
+    fn keys_before_the_enter_or_before_the_c_of_a_command_do_not_hold_back_the_answer_of_an_empty_line()
+     {
+        // A key, then the Enter that starts `one`, then one more Enter: an empty line typed ahead. The prompt drawn
+        // again for it answers it (the keys belong to the command that started), and the echo after it is no line taken.
+        let mut s = old_shell();
+        s.tl.key(false, s.off, t(290));
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "one");
+        s.send(t_mark(2, Some(1), "one"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(cmd_list(&events).is_empty(), "{events:?}");
+        assert_eq!((s.tl.commands(), coverage), (1, Coverage::Full));
+        // The same with `C`: the key comes between the Enter and the `C`.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.tl.key(false, s.off, t(301));
+        s.tl.enter(s.off, t(302));
+        s.send(c(1, 1, "one"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(cmd_list(&events).is_empty(), "{events:?}");
+        assert_eq!((s.tl.commands(), coverage), (1, Coverage::Full));
+    }
+
+    #[test]
+    fn a_line_typed_while_a_command_that_was_typed_ahead_runs_is_a_doubt_at_the_end_and_no_command()
+    {
+        // Three lines ran: `one`, `two` (typed ahead, it runs from its line feed) and `exit` (typed while `two` runs).
+        // The Enter of `exit` comes after the line feed: it is one more line typed ahead, not one at a clean prompt.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        echo(&mut s);
+        s.tl.enter(s.off, t(320));
+        // `two` ends, and the prompt shows `exit` that is waiting in the input: its line feed, the session ends in it.
+        old_prompt(&mut s, 2, "two");
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 2);
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        // Killed while `two` runs: `exit` may be waiting, may not: a doubt.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        echo(&mut s);
+        s.tl.enter(s.off, t(320));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert_eq!(s.tl.commands(), 1);
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+    }
+
+    #[test]
+    fn an_empty_line_typed_ahead_is_answered_by_the_prompt_that_is_drawn_again() {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "true");
+        // The empty line: the same number again, T is the old one and is ignored.
+        s.send(t_mark(2, Some(1), "true"));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        assert_eq!(s.tl.commands(), 1);
+    }
+
+    #[test]
+    fn the_lines_of_a_command_over_more_lines_are_no_lines_typed_ahead() {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.send(mark(1, Kind::More));
+        s.send(b(1));
+        s.tl.enter(s.off, t(305));
+        s.send(mark(1, Kind::More));
+        s.send(b(1));
+        s.tl.enter(s.off, t(306));
+        old_prompt(&mut s, 1, "for i in 1; do\n echo\ndone");
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn in_a_shell_with_c_a_line_typed_during_a_command_is_no_gap_and_each_line_has_its_own_c() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "sleep 1"));
+        s.tl.enter(s.off, t(301));
+        s.tl.enter(s.off, t(302));
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.send(b(2));
+        s.send(c(2, 2, "echo two"));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        s.send(c(3, 3, "exit"));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        assert_eq!(s.tl.commands(), 3);
+        // Typed between D and B: the line feed after `B` says that the shell read it; the C of that line settles it.
+        let mut s = Shell::new();
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.tl.enter(s.off, t(310));
+        s.send(b(2));
+        echo(&mut s);
+        s.send(c(2, 2, "exit"));
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        assert_eq!(
+            s.tl.commands(),
+            2,
+            "the first command ended with the D, and `exit`"
+        );
+        // Without the `C` (lost) nothing at the end says that the line ran: a doubt, and no command made up.
+        let mut s = Shell::new();
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.tl.enter(s.off, t(310));
+        s.send(b(2));
+        echo(&mut s);
+        let coverage = s.tl.finish(s.off, t(400)).1;
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(s.tl.commands(), 1);
+        // The session ends before `B`: the line is a doubt.
+        let mut s = Shell::new();
+        s.send(d(2, 0, "/"));
+        s.send(a(2, 2));
+        s.tl.enter(s.off, t(310));
+        assert!(matches!(
+            s.tl.finish(s.off, t(400)).1,
+            Coverage::Gap { enters: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_mark_that_does_not_fit_is_a_gap_unless_it_is_only_a_text() {
+        // A number that skipped ahead: a command was lost with it.
+        let mut s = Shell::new();
+        s.run(1, 1, "one", 0, "/");
+        s.send(c(5, 5, "far"));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        assert!(cause_of(&coverage).is_some());
+        // A mark of a shell that is not open.
+        let mut s = Shell::new();
+        s.send(inner(B3, d(1, 0, "/")));
+        assert!(matches!(s.tl.finish(s.off, t(400)).1, Coverage::Gap { .. }));
+        // A `T` with a number that does not fit changes nothing, and is no gap (it loses no command).
+        let mut s = Shell::new();
+        let events = s.tl.mark(t_mark(9, Some(9), "copy"), 900, t(500));
+        assert_eq!(warns(&events), 1);
+        assert_eq!(s.tl.finish(s.off, t(600)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_shell_of_the_session_that_cannot_set_marks_is_a_gap_once_marks_have_come() {
+        let mut s = Shell::new();
+        s.tl.no_marks("ps1");
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(matches!(coverage, Coverage::Gap { .. }), "{coverage:?}");
+        assert!(cause_of(&coverage).is_some());
+    }
+
+    #[test]
+    fn a_line_typed_ahead_in_a_shell_that_is_closed_is_still_in_doubt() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "shsu"));
+        assert!(s.tl.open_level(B2).is_empty());
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.tl.enter(s.off, t(310));
+        let _ = s.tl.close_level(B2, s.off, t(320));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+    }
+
+    #[test]
+    fn output_with_a_line_feed_after_the_prompt_and_then_a_key_is_no_command_at_the_end() {
+        // An Enter that answered a program is counted; a background job writes a line feed after `B`; the user types a
+        // letter and the connection ends. The line feed is no echo of a line: no command is made up, and the end says
+        // that an Enter is not explained.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "sudo ls");
+        echo(&mut s);
+        s.tl.key(false, s.off, t(310));
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 1);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }) && cause_of(&coverage).is_some(),
+            "{coverage:?}"
+        );
+    }
+
+    #[test]
+    fn a_connection_that_is_cut_with_lines_waiting_and_no_key_is_a_doubt_with_their_count() {
+        let mut s = old_shell();
+        for n in 0..4 {
+            s.tl.enter(s.off, t(300 + n));
+        }
+        old_prompt(&mut s, 1, "one");
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(s.tl.commands(), 1);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 3, .. }) && cause_of(&coverage).is_some(),
+            "{coverage:?}"
+        );
+    }
+
+    #[test]
+    fn two_lines_typed_at_once_in_a_shell_that_is_closed_after_the_first_stay_a_doubt() {
+        // `exit` and one more line in one write at the prompt of a shsu shell: the shell ends in the first, the second
+        // was never read. The count of the closed shell goes to the end (else this becomes `full`).
+        let run = |lines: u32| {
+            let mut s = Shell::new();
+            s.tl.enter(s.off, t(300));
+            s.send(c(1, 1, "shsu"));
+            assert!(s.tl.open_level(B2).is_empty());
+            s.send(inner(B2, d(1, 0, "/root")));
+            s.send(inner(B2, a(1, 1)));
+            s.send(inner(B2, b(1)));
+            for n in 0..lines {
+                s.tl.enter(s.off, t(310 + u64::from(n)));
+            }
+            let _ = s.tl.close_level(B2, s.off, t(320));
+            // The outer shell has its prompt again: no command is open, only the count of the closed shell is left.
+            s.send(d(2, 0, "/"));
+            s.send(a(2, 2));
+            s.send(b(2));
+            s.tl.finish(s.off, t(400)).1
+        };
+        assert!(
+            matches!(run(2), Coverage::Gap { enters: 1, .. }),
+            "{:?}",
+            run(2)
+        );
+        // Null control: one line is the command that ended the shell.
+        assert_eq!(run(1), Coverage::Full);
+    }
+
+    #[test]
+    fn several_lines_that_wait_are_all_settled_by_the_first_key_at_a_clean_prompt() {
+        // `one`, then two answers to a program (Enters with no line): at the next prompt the first key settles both.
+        let run = |key: bool| {
+            let mut s = old_shell();
+            s.tl.enter(s.off, t(300));
+            s.tl.enter(s.off, t(301));
+            s.tl.enter(s.off, t(302));
+            old_prompt(&mut s, 1, "sudo ls");
+            if key {
+                s.tl.key(false, s.off, t(310));
+            }
+            (s.tl.finish(s.off, t(400)).1, s.tl.commands())
+        };
+        assert_eq!(run(true), (Coverage::Full, 1));
+        // Null control: without the key the two Enters are not settled and the end is a doubt with both.
+        let (coverage, found) = run(false);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn a_text_of_a_line_that_nothing_announced_is_kept_for_its_command() {
+        // F1, middle case: no `C`, no first Enter for it, and its text came before its `D`.
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        old_prompt(&mut s, 2, "two");
+        let all = s.events.clone();
+        let texts: Vec<_> = cmd_list(&all).iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            texts,
+            vec![Some("one".to_string()), Some("two".to_string())]
+        );
     }
 
     // --- levels
@@ -1111,6 +2085,60 @@ mod tests {
         s.send(inner(B2, a(2, 2)));
         assert_eq!(s.events.len(), before + 1, "one warn");
         assert_eq!(cmd_list(&s.events).len(), 2);
+    }
+
+    #[test]
+    fn a_prompt_with_a_number_that_skipped_ahead_also_closes_the_shells_above_it() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "shsu"));
+        assert!(s.tl.open_level(B2).is_empty());
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(inner(B2, b(1)));
+        // The `D` 2 of the outer shell did not come, the `D` 3 does: the inner shell is gone.
+        s.send(d(3, 0, "/home/u"));
+        let again = s.tl.mark(inner(B2, a(2, 2)), s.off + 5, t(900));
+        assert_eq!(
+            warns(&again),
+            1,
+            "the inner shell is closed: its name is not open any more"
+        );
+    }
+
+    #[test]
+    fn a_line_whose_c_was_lost_is_closed_by_the_next_c_and_a_number_that_moved_for_nothing_is_a_gap()
+     {
+        // The Enter started the line, its `C` 1 is lost, the `C` 2 of the next line comes: two commands.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(2, 2, "echo b"));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            (cmds[0].start_source, cmds[0].status),
+            (StartSource::Enter, None)
+        );
+        assert_eq!(
+            cmds[1].text.as_deref(),
+            None,
+            "history 2 is not the entry the prompt said"
+        );
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        // A `C` with the next number and nothing that ran before it (no Enter, no `C`): the number moved for a command
+        // that nothing saw.
+        let mut s = Shell::new();
+        s.send(c(2, 2, "echo b"));
+        s.send(d(3, 0, "/"));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 0, .. }) && cause_of(&coverage).is_some(),
+            "{coverage:?}"
+        );
     }
 
     #[test]
@@ -1276,11 +2304,172 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_typing_never_reaches_the_events() {
-        // `enter` takes a place and a time, nothing else: what the user typed has no way in.
+    fn a_key_reaches_the_timeline_only_as_a_yes_or_no_for_enter_and_never_the_events() {
+        // `key` takes a yes or no for Enter, a place and a time: what the user typed has no way in.
         let mut s = Shell::new();
+        s.tl.key(false, s.off, t(299));
+        s.tl.key(true, s.off, t(300));
         s.run(1, 1, "echo a", 0, "/");
         let json = serde_json::to_string(&s.events).unwrap_or_default();
-        assert!(!json.contains("typed"));
+        assert!(!json.contains("typed"), "{json}");
+        // Null control: the text that the shell announced is in the events, so the check can see a text.
+        assert!(json.contains("echo a"), "{json}");
+    }
+
+    #[test]
+    fn the_first_text_of_a_shell_is_its_start_only_without_a_number_and_without_a_text() {
+        let text = |hist: Option<u64>, text: &[u8]| {
+            let mut tl = Timeline::new();
+            let added = tl.mark(
+                mark(
+                    1,
+                    Kind::Text {
+                        hist,
+                        text: text.to_vec(),
+                    },
+                ),
+                10,
+                t(1),
+            );
+            warns(&added)
+        };
+        // Null control: no number and no text is the start of the shell, and is taken.
+        assert_eq!(text(None, b""), 0);
+        // A number, or a text, is a copy of old output at the start of a shell: ignored.
+        assert_eq!(text(Some(3), b""), 1);
+        assert_eq!(text(None, b"ls"), 1);
+        assert_eq!(text(Some(3), b"ls"), 1);
+    }
+
+    #[test]
+    fn a_line_that_nothing_answered_is_open_only_when_a_command_or_an_enter_is_open() {
+        // Nothing open, an Enter at a prompt that is drawn but not ended: typed ahead, and the gap says so.
+        let mut s = Shell::bare();
+        s.send(d(1, 0, "/"));
+        s.send(a(1, 1));
+        s.tl.enter(s.off, t(500));
+        match s.tl.finish(s.off, t(600)).1 {
+            Coverage::Gap {
+                enters: 1,
+                cause: Some(cause),
+                ..
+            } => assert!(cause.contains("typed before their prompt"), "{cause}"),
+            other => panic!("{other:?}"),
+        }
+        // An Enter is open (no `C` for it): the marks stopped while it was open, and there is no other cause.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(500));
+        s.tl.enter(s.off, t(501));
+        assert!(matches!(
+            s.tl.finish(s.off, t(600)).1,
+            Coverage::Gap {
+                enters: 1,
+                cause: None,
+                ..
+            }
+        ));
+        // A command is open (its `C` came), no Enter of the line is left.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(500));
+        s.send(c(1, 1, "sleep 9"));
+        s.tl.enter(s.off, t(501));
+        assert!(matches!(
+            s.tl.finish(s.off, t(600)).1,
+            Coverage::Gap {
+                enters: 1,
+                cause: None,
+                ..
+            }
+        ));
+        // Nothing is open and no Enter came: full.
+        let mut s = Shell::new();
+        s.run(1, 1, "id", 0, "/");
+        assert_eq!(s.tl.finish(s.off, t(600)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_mark_of_the_outer_shell_closes_the_shells_above_it_only_with_the_next_number_of_a_prompt()
+    {
+        // The inner shell is open; the outer shell says something that is no "next prompt".
+        let open = || {
+            let mut s = Shell::new();
+            s.tl.enter(s.off, t(300));
+            s.send(c(1, 1, "shsu"));
+            s.tl.open_level(B2);
+            s.send(inner(B2, d(1, 0, "/root")));
+            s.send(inner(B2, a(1, 1)));
+            s.send(inner(B2, b(1)));
+            s
+        };
+        let inner_is_open = |s: &mut Shell| warns(&s.tl.mark(inner(B2, a(1, 1)), 900, t(900))) == 0;
+        // The same prompt again (the same number, no command of this level runs): the inner shell stays.
+        let mut s = open();
+        assert!(s.tl.levels[0].started.is_some());
+        let added = s.tl.mark(text_only(1), 800, t(800));
+        assert_eq!(warns(&added), 0, "a text with the current number is silent");
+        assert!(inner_is_open(&mut s), "a text with the current number");
+        // The next number of a text (no prompt): the inner shell stays.
+        let mut s = open();
+        let added = s.tl.mark(text_only(2), 800, t(800));
+        assert_eq!(warns(&added), 0);
+        assert!(inner_is_open(&mut s), "a text with the next number");
+        // The same number of a prompt while nothing runs in the outer shell: a prompt drawn again, the inner shell stays.
+        let mut s = Shell::new();
+        s.tl.open_level(B2);
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(a(1, 1));
+        assert!(inner_is_open(&mut s), "a prompt with the current number");
+        // Null control: the next number of a prompt closes the inner shell, and its marks are not taken any more.
+        let mut s = open();
+        s.send(d(2, 0, "/home/u"));
+        assert!(!inner_is_open(&mut s), "a prompt with the next number");
+    }
+
+    fn text_only(seq: u64) -> Mark {
+        mark(
+            seq,
+            Kind::Text {
+                hist: Some(seq),
+                text: b"x".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_text_is_cut_at_64_kb_before_the_character_that_does_not_end_there() {
+        // A cut that never ends must be red, not a test that waits for the clock of the whole run.
+        let run = |text: &str| {
+            let text = text.to_string();
+            let (done, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut s = Shell::new();
+                s.run(1, 1, &text, 0, "/");
+                let all = s.events.clone();
+                let cmd = cmd_list(&all)[0].text.clone().unwrap();
+                let _ = done.send((cmd.len(), warns(&all)));
+            });
+            got.recv_timeout(Duration::from_secs(10))
+                .expect("the text was not cut in 10 seconds")
+        };
+        let pad = |n: usize| "a".repeat(n);
+        // Exactly the limit: no cut and no note. One byte more: cut, and the note.
+        assert_eq!(run(&pad(MAX_TEXT)), (MAX_TEXT, 0));
+        assert_eq!(run(&pad(MAX_TEXT + 1)), (MAX_TEXT, 1));
+        // A character of three bytes that begins one byte before the limit: the cut goes before it, never inside.
+        assert_eq!(
+            run(&format!("{}\u{20ac}", pad(MAX_TEXT - 1))),
+            (MAX_TEXT - 1, 1)
+        );
+        // One that ends at the limit is kept whole.
+        assert_eq!(
+            run(&format!("{}\u{20ac}", pad(MAX_TEXT - 3))),
+            (MAX_TEXT, 0)
+        );
+        // Three bytes over the limit in the middle of characters: the cut takes back to the last boundary.
+        assert_eq!(
+            run(&format!("{}{}", pad(MAX_TEXT - 2), "\u{20ac}\u{20ac}")),
+            (MAX_TEXT - 2, 1)
+        );
     }
 }

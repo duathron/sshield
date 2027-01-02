@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -29,7 +30,7 @@ import pytest
 from helpers import alive, below, process_table, wait_for
 from real_lab import argv_for
 from test_handshake import run as stub_run
-from test_handshake_lab import WAIT_REAL, container_only, expect_prompt, real_run
+from test_handshake_lab import IN_CONTAINER, WAIT_REAL, container_only, expect_prompt, real_run
 from test_session import Session, shld
 
 LOGIN_FAILED = "login failed"
@@ -138,6 +139,19 @@ def test_a_session_is_recorded_and_sealed_and_its_files_are_private(tmp_path):
     modes = modes_of(directory)
     assert modes["."] == 0o700 and {v for k, v in modes.items() if k != "."} == {0o600}, modes
     assert (store(tmp_path) / "cases" / "default").stat().st_mode & 0o777 == 0o700
+
+
+def test_a_caller_that_ignores_sigchld_still_gets_a_record(tmp_path):
+    # `trap '' CHLD`: the kernel would reap `ssh -G` before the tool can wait for it: a plain session, no record.
+    with (
+        real_run(tmp_path, None) as lb,
+        Session(tmp_path, "", argv=argv_for("shld", lb), ignore=(signal.SIGCHLD,)) as s,
+    ):
+        assert expect_prompt(s, WAIT_REAL), s.received
+        s.type(b"exit 4\r")
+        assert s.end(10) == ("exited", 4)
+        assert b"not recorded" not in s.received, s.received
+    seal_of(the_session(tmp_path))
 
 
 def test_null_control_the_chain_check_sees_a_changed_byte(tmp_path):
@@ -393,15 +407,22 @@ def test_two_sessions_to_the_same_host_make_two_records_that_do_not_mix(tmp_path
         seal_of(directory)
 
 
-def test_the_record_goes_on_after_ctrl_z_and_fg_and_the_time_of_the_stop_is_not_in_it(tmp_path):
+STOP_SECONDS = 3.0
+
+
+def test_the_record_goes_on_after_ctrl_z_and_fg_and_the_time_of_the_stop_stays_in_the_timeline_as_real_time(tmp_path):
+    """The stop is real time: the second command starts at least `STOP_SECONDS` after the first one ends (F5 of the
+    gate: the name of this test once said the opposite, and the test asserted no time at all)."""
     with real_run(tmp_path, None) as lb, Session(tmp_path, "", argv=argv_for("shld", lb)) as s:
         assert expect_prompt(s, WAIT_REAL), s.received
         s.type(b"echo before-the-stop\r")
         assert s.expect(b"before-the-stop", 10), s.received
+        assert expect_prompt(s, WAIT_REAL), s.received
         s.type(b"\r~\x1a")  # the escape of ssh that stops the session
         assert s.status(10) == ("stopped", 0)
         directory = the_session(tmp_path)
         assert lock_held(directory), "stopped is not ended: the record is still held"
+        time.sleep(STOP_SECONDS)
         s.fg()
         s.type(b"echo after-the-stop-$((6*7))\r")
         assert s.expect(b"after-the-stop-42", 10), s.received
@@ -410,6 +431,12 @@ def test_the_record_goes_on_after_ctrl_z_and_fg_and_the_time_of_the_stop_is_not_
     raw = (directory / "stream.raw").read_bytes()
     assert b"before-the-stop" in raw and b"after-the-stop-42" in raw
     seal_of(directory)
+    first, second = (e for e in read_events(directory) if e["type"] == "cmd" and "-the-stop" in (e["text"] or ""))
+
+    def seconds(stamp: str) -> float:
+        return dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=dt.UTC).timestamp()
+
+    assert seconds(second["start"]) - seconds(first["end"]) >= STOP_SECONDS
 
 
 # --- S1: a typed secret reaches no file of ours
@@ -466,15 +493,36 @@ def test_null_control_the_scan_finds_a_copy_of_the_input_in_every_encoding(tmp_p
     assert find_secret(secret, [clean]) == []
 
 
+SUDO_USER_NAME = "worker"
+
+
+@pytest.fixture
+def sudo_account():
+    """The account `worker` and its sudoers file: made by the test, gone at its end, after a failure too. Only in the
+    container: anywhere else the fixture refuses to touch the accounts."""
+    assert IN_CONTAINER, "this changes the accounts of the machine: container only"
+    sudoers = Path("/etc/sudoers.d") / SUDO_USER_NAME
+
+    def remove():
+        sudoers.unlink(missing_ok=True)
+        subprocess.run(["userdel", "-r", "-f", SUDO_USER_NAME], capture_output=True, timeout=30, check=False)  # noqa: S603, S607
+
+    remove()  # what an earlier run that was killed may have left
+    try:
+        yield sudoers
+    finally:
+        remove()
+
+
 @container_only
-def test_a_password_for_sudo_and_a_passphrase_are_in_no_file_of_ours(tmp_path):
+def test_a_password_for_sudo_and_a_passphrase_are_in_no_file_of_ours(tmp_path, sudo_account):
     password = b'S3"c\\ret\x01\x02-xyzzy'
     with real_run(tmp_path, None) as lb:
-        subprocess.run(["useradd", "-m", "-s", "/bin/bash", "worker"], check=True, timeout=30)  # noqa: S603, S607
+        subprocess.run(["useradd", "-m", "-s", "/bin/bash", SUDO_USER_NAME], check=True, timeout=30)  # noqa: S603, S607
         subprocess.run(["chpasswd"], input=b"worker:" + password + b"\n", check=True, timeout=30)  # noqa: S603, S607
-        Path("/etc/sudoers.d").mkdir(exist_ok=True)
-        Path("/etc/sudoers.d/worker").write_text("worker ALL=(ALL) ALL\n")
-        Path("/etc/sudoers.d/worker").chmod(0o440)
+        sudo_account.parent.mkdir(exist_ok=True)
+        sudo_account.write_text("worker ALL=(ALL) ALL\n")
+        sudo_account.chmod(0o440)
         # the passphrase of the key is typed at the login: the terminal, not the tool
         argv = [shld(), "-F", str(lb.config_locked), lb.host]
         with Session(tmp_path, "", argv=argv) as s:
@@ -588,7 +636,9 @@ LIMIT_CODE = (
     "import os, resource, signal, sys\n"
     "n = int(sys.argv[1])\n"
     "resource.setrlimit(resource.RLIMIT_FSIZE, (n, n))\n"  # a file cannot grow past n bytes: the error is EFBIG
-    "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"  # else the signal ends the tool, as it would end any program
+    # Python starts with this signal ignored, and `exec` hands that on: the tool must be started as a user's shell
+    # starts it, with the default action (the signal ends a program that writes past the limit).
+    "signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
     "os.execv(sys.argv[2], sys.argv[2:])\n"
 )
 
@@ -626,6 +676,16 @@ def test_a_file_that_cannot_grow_any_more_stops_the_stream_and_not_the_session(t
     assert any(e["type"] == "warn" and "stream.raw stopped" in e["text"] for e in events), kinds(events)
     assert events[-2]["type"] == "end" and events[-2]["status"] == 0
     seal_of(directory)
+
+
+def test_null_control_the_size_limit_ends_a_program_that_was_started_with_the_default_action(tmp_path):
+    # The witness of the test above: what starts with `LIMIT_CODE` really is ended by the signal when it does not care.
+    command = "head -c 100000 /dev/zero > out 2>/dev/null"
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", LIMIT_CODE, "4096", "/bin/sh", "-c", command], cwd=tmp_path, check=False
+    )
+    assert done.returncode == 128 + int(signal.SIGXFSZ), done.returncode
+    assert (tmp_path / "out").stat().st_size == 4096
 
 
 def test_null_control_the_same_session_without_a_limit_is_whole(tmp_path):
@@ -679,6 +739,9 @@ def test_a_disk_that_fills_up_during_the_login_and_the_session_does_not_end_the_
                 assert s.expect(b"flood-42", 60), s.received[-200:]
                 during = s.received
                 assert b"no space" not in during.lower() and b"record" not in during.split(b"recording")[-1]
+                # Many more commands after the disk said no: none of them may use up the room held back for the seal.
+                s.type(b"".join(b"echo c%d\r" % n for n in range(300)) + b"echo last-$((6*7))\r")
+                assert s.expect(b"last-42", 60), s.received[-200:]
                 s.type(b"exit\r")
                 assert s.end(20) == ("exited", 0), s.received[-200:]
             finally:
@@ -688,6 +751,8 @@ def test_a_disk_that_fills_up_during_the_login_and_the_session_does_not_end_the_
         assert seal["type"] == "seal", kinds(events)
         assert seal["dropped_bytes"] > 0, seal
         assert events[0]["type"] == "start"
+        assert events[-2]["type"] == "end", kinds(events)
+        assert (directory / "events.jsonl").read_bytes().endswith(b"\n")
 
 
 # --- a session that falls back to plain ssh goes on in the same record

@@ -57,3 +57,26 @@ def test_contributing_names_the_sigkill_limit_and_how_to_find_leftovers() -> Non
         "kill PID",
     ):
         assert word in text, word
+
+
+def crates_of_the_manifest() -> set[str]:
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    section = re.search(r"^\[dependencies\]\n(.*?)(?=^\[|\Z)", text, re.S | re.M)
+    assert section, "no [dependencies] in Cargo.toml"
+    return set(re.findall(r"^([A-Za-z0-9_-]+)\s*=", section.group(1), re.M))
+
+
+def crates_the_readme_names(readme: str) -> set[str]:
+    sentence = re.search(r"`shld` uses [a-z]+ crates\s*\(([^)]*)\)", readme)
+    assert sentence, "the README does not say which crates `shld` uses"
+    return set(re.findall(r"`([^`]+)`", sentence.group(1)))
+
+
+def test_the_crates_that_the_readme_names_are_the_ones_of_cargo_toml() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert crates_the_readme_names(readme) == crates_of_the_manifest()
+
+
+def test_null_control_the_comparison_sees_a_crate_that_is_missing_from_the_readme() -> None:
+    old = "`shld` uses four crates\n(`libc`) and no other"
+    assert crates_the_readme_names(old) != crates_of_the_manifest()

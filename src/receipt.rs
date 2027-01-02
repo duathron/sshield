@@ -4,6 +4,7 @@
 //!
 //! Everything that comes from the record or the host goes through `sanitize` (one line) before it is printed.
 
+use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
@@ -24,6 +25,9 @@ pub struct Facts<'a> {
     pub modes: &'a Modes,
     /// How many times `shsu` ran in the session.
     pub shsu: usize,
+    /// The shell of the tool came up on the host (the handshake saw `UP`). Only then is it known that the programs of the
+    /// start command ran; before that they were asked for.
+    pub up: bool,
     /// The record as it was closed; `None` with `--no-record`.
     pub record: Option<&'a Closed>,
 }
@@ -91,14 +95,19 @@ pub fn text(facts: &Facts, color: bool) -> String {
 /// Print the receipt on stderr: once, in one write, in colour only when stderr is a terminal and `NO_COLOR` is not set.
 /// Nothing that goes wrong here reaches the user or changes the exit status of the session.
 pub fn show(facts: &Facts) {
-    let color = std::io::stderr().is_terminal()
-        && crate::theme::depth(
-            std::env::var_os("COLORTERM").as_deref(),
-            std::env::var_os("NO_COLOR").as_deref(),
-        ) != crate::theme::Depth::None;
+    let color = in_color(
+        std::io::stderr().is_terminal(),
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
     let _ = std::io::stderr()
         .lock()
         .write_all(text(facts, color).as_bytes());
+}
+
+/// Colour only on a terminal, and not when `NO_COLOR` says no.
+fn in_color(terminal: bool, colorterm: Option<&OsStr>, no_color: Option<&OsStr>) -> bool {
+    terminal && crate::theme::depth(colorterm, no_color) != crate::theme::Depth::None
 }
 
 fn lines(f: &Facts) -> Vec<Line> {
@@ -121,8 +130,8 @@ fn lines(f: &Facts) -> Vec<Line> {
 fn counted(f: &Facts) -> String {
     match f.coverage {
         Coverage::None { .. } => "no commands counted".to_string(),
-        _ if f.commands == 1 => "1 command".to_string(),
-        _ => format!("{} commands", f.commands),
+        _ if f.commands == 1 => "1 command (host report)".to_string(),
+        _ => format!("{} commands (host report)", f.commands),
     }
 }
 
@@ -145,24 +154,42 @@ fn visible(f: &Facts) -> Vec<Line> {
             "to the system owner: login records, shell history (kept as the host keeps it)",
         ));
     }
+    // What the tool asked of the host is known from what it sent; that it ran is known only when the shell came up. A
+    // host that does not run the command (a forced command, a device, no bash) gives a session without it.
     let named: Vec<String> = HOST_PROGRAMS
         .iter()
         .filter_map(|p| match p.needs {
             Needs::Always => Some(p.name.to_string()),
             Needs::Ir => f.modes.ir.then(|| format!("{} (--ir)", p.name)),
-            Needs::Shsu => (f.shsu > 0).then(|| format!("{} (shsu)", p.name)),
-            Needs::Tmux => f
-                .modes
-                .tmux
-                .is_some()
-                .then(|| format!("{} (--tmux)", p.name)),
-            Needs::Bash3 => None,
+            // Whether `sudo` ran is not known to the tool: a request is a report of the host, said below.
+            Needs::Shsu => None,
+            // Whether `tmux` started is not reported by the host: it has a line of its own below.
+            Needs::Tmux | Needs::Bash3 => None,
         })
         .collect();
-    out.push(line(
-        "",
-        format!("programs shld started on the host: {}", named.join(", ")),
-    ));
+    let programs = named.join(", ");
+    if f.up {
+        out.push(line(
+            "",
+            format!("programs shld started on the host: {programs}"),
+        ));
+    } else {
+        out.push(warning(
+            "",
+            format!("shld asked the host to start: {programs}; whether they ran is not known"),
+        ));
+    }
+    // What the host reported is named as such: a program of the same user on the host can send it too.
+    if f.up && f.shsu > 0 {
+        out.push(line(
+            "",
+            format!(
+                "the host reported {} request{} for a shell with sudo (shsu); not checked",
+                f.shsu,
+                if f.shsu == 1 { "" } else { "s" }
+            ),
+        ));
+    }
     // A host with bash 3 is not known to the tool; `--ir` is refused there, so with it no program of this kind ran.
     let may: Vec<&str> = HOST_PROGRAMS
         .iter()
@@ -179,7 +206,18 @@ fn visible(f: &Facts) -> Vec<Line> {
         ));
     }
     if let Some(name) = &f.modes.tmux {
-        out.push(line("", format!("tmux session {}: not checked", one(name))));
+        let name = one(name);
+        out.push(if f.up {
+            line(
+                "",
+                format!("tmux session {name}: asked for (--tmux), whether it started is not known"),
+            )
+        } else {
+            line(
+                "",
+                format!("tmux session {name}: not started, the session is a plain one"),
+            )
+        });
     }
     out
 }
@@ -188,7 +226,17 @@ fn visible(f: &Facts) -> Vec<Line> {
 fn timeline(f: &Facts) -> Option<Line> {
     match f.coverage {
         Coverage::Full => None,
-        Coverage::Gap { since, enters } => Some(warning(
+        Coverage::Gap {
+            cause: Some(cause), ..
+        } => Some(warning(
+            "",
+            format!("timeline: may be incomplete, {}", one(cause)),
+        )),
+        Coverage::Gap {
+            since,
+            enters,
+            cause: None,
+        } => Some(warning(
             "",
             format!(
                 "timeline: may be incomplete, no marks after {}, {} lines entered since",
@@ -275,7 +323,31 @@ mod tests {
                 coverage,
                 modes,
                 shsu,
+                up: true,
                 record,
+            },
+            color,
+        )
+    }
+
+    /// The receipt of a session in which the shell of the tool never came up.
+    fn not_up(modes: &Modes, shsu: usize) -> String {
+        not_up_in(modes, shsu, false)
+    }
+
+    fn not_up_in(modes: &Modes, shsu: usize, color: bool) -> String {
+        text(
+            &Facts {
+                host: "web01",
+                duration: Duration::from_secs(5),
+                commands: 0,
+                coverage: &Coverage::None {
+                    reason: "no marks came from the host".into(),
+                },
+                modes,
+                shsu,
+                up: false,
+                record: Some(&closed(Some([0xab; 32]), 0, 0)),
             },
             color,
         )
@@ -295,7 +367,7 @@ mod tests {
     fn a_normal_session_has_exactly_these_lines() {
         assert_eq!(
             plain(&Modes::default()),
-            "shld     web01  00:41:12  37 commands\n\
+            "shld     web01  00:41:12  37 commands (host report)\n\
              host     sshield files: none written by design\n\
              \x20        sshield processes: not checked\n\
              visible  to the system owner: login records, shell history (kept as the host keeps it)\n\
@@ -323,14 +395,16 @@ mod tests {
         });
         assert!(ir.contains("head, env (--ir)\n"), "{ir}");
         assert!(!ir.contains("sleep") && !ir.contains("may also"), "{ir}");
-        // `tmux` only with `--tmux`, and the session is not checked.
+        // `tmux` only with `--tmux`, and it is asked for, not claimed: the host does not say that it started.
         let tmux = plain(&Modes {
             tmux: Some("work".into()),
             ..Modes::default()
         });
-        assert!(tmux.contains("head, tmux (--tmux)\n"), "{tmux}");
+        assert!(!tmux.contains("tmux (--tmux)"), "{tmux}");
         assert!(
-            tmux.contains("         tmux session work: not checked\n"),
+            tmux.contains(
+                "         tmux session work: asked for (--tmux), whether it started is not known\n"
+            ),
             "{tmux}"
         );
         // `sudo` only after `shsu`.
@@ -341,10 +415,141 @@ mod tests {
             Some(&closed(Some([1; 32]), 0, 0)),
             false,
         );
-        assert!(shsu.contains("head, sudo (shsu)\n"), "{shsu}");
+        assert!(!shsu.contains("sudo (shsu)\n"), "{shsu}");
+        assert!(
+            shsu.contains(
+                "the host reported 2 requests for a shell with sudo (shsu); not checked\n"
+            ),
+            "{shsu}"
+        );
         // Null control: the bash 3 program is never a plain claim.
         assert!(text.contains("may also have been started: sleep"), "{text}");
         assert!(!text.contains("head, sleep"), "{text}");
+    }
+
+    #[test]
+    fn the_programs_are_said_to_have_started_only_when_the_shell_came_up() {
+        let ir = Modes {
+            ir: true,
+            ..Modes::default()
+        };
+        // Up: started. Not up: asked for, and it is not known that they ran.
+        let up = plain(&ir);
+        assert!(
+            up.contains("         programs shld started on the host: sh, bash, base64, stty, head, env (--ir)\n"),
+            "{up}"
+        );
+        assert!(!up.contains("asked the host"), "{up}");
+        let down = not_up(&ir, 0);
+        assert!(
+            down.contains("         shld asked the host to start: sh, bash, base64, stty, head, env (--ir); whether they ran is not known\n"),
+            "{down}"
+        );
+        assert!(
+            !down.contains("started on the host") && !down.contains("programs shld"),
+            "{down}"
+        );
+        // Without `--ir` the bash 3 line stays, it is a `may` in both.
+        let plain_down = not_up(&Modes::default(), 0);
+        assert!(
+            plain_down.contains("asked the host to start: sh, bash, base64, stty, head; whether"),
+            "{plain_down}"
+        );
+        assert!(
+            plain_down.contains("may also have been started: sleep"),
+            "{plain_down}"
+        );
+    }
+
+    #[test]
+    fn the_claims_of_the_receipt_for_every_combination_of_up_ir_shsu_and_tmux() {
+        for up in [true, false] {
+            for ir in [true, false] {
+                for shsu in [0, 2] {
+                    for tmux in [None, Some("w1".to_string())] {
+                        let modes = Modes {
+                            ir,
+                            tmux: tmux.clone(),
+                            ..Modes::default()
+                        };
+                        let text = receipt_of_up(&modes, shsu, up);
+                        let why = format!("up {up} ir {ir} shsu {shsu} tmux {tmux:?}\n{text}");
+                        // `started` is said with `UP` and never without it.
+                        assert_eq!(text.contains("started on the host:"), up, "{why}");
+                        assert_eq!(text.contains("asked the host to start:"), !up, "{why}");
+                        // `sudo` only for a request of `shsu` that the shell took, so only when it is up.
+                        assert!(
+                            !text.contains(
+                                "started on the host: sh, bash, base64, stty, head, sudo"
+                            ),
+                            "{why}"
+                        );
+                        assert_eq!(
+                            text.contains("the host reported 2 requests"),
+                            up && shsu > 0,
+                            "{why}"
+                        );
+                        // `env` is asked for with `--ir`, in both.
+                        assert_eq!(text.contains("env (--ir)"), ir, "{why}");
+                        // `tmux` is never among the programs that started.
+                        assert!(!text.contains("tmux (--tmux)"), "{why}");
+                        assert_eq!(
+                            text.contains("tmux session w1: asked for"),
+                            up && tmux.is_some(),
+                            "{why}"
+                        );
+                        assert_eq!(
+                            text.contains("tmux session w1: not started"),
+                            !up && tmux.is_some(),
+                            "{why}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A receipt with the given answer to: did the shell of the tool come up.
+    fn receipt_of_up(modes: &Modes, shsu: usize, up: bool) -> String {
+        if up {
+            receipt(
+                modes,
+                &Coverage::Full,
+                shsu,
+                Some(&closed(Some([0xab; 32]), 0, 0)),
+                false,
+            )
+        } else {
+            not_up(modes, shsu)
+        }
+    }
+
+    #[test]
+    fn a_shell_that_is_up_without_marks_has_its_programs_started_all_the_same() {
+        // `UP` and no marks (a read-only prompt variable): the timeline says none, the programs did run.
+        let text = text(
+            &Facts {
+                host: "web01",
+                duration: Duration::from_secs(5),
+                commands: 0,
+                coverage: &Coverage::None {
+                    reason: "PROMPT_COMMAND is read-only".into(),
+                },
+                modes: &Modes::default(),
+                shsu: 0,
+                up: true,
+                record: None,
+            },
+            false,
+        );
+        assert!(
+            text.contains("programs shld started on the host: sh, bash"),
+            "{text}"
+        );
+        assert!(
+            text.contains("timeline: none (PROMPT_COMMAND is read-only)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -390,7 +595,7 @@ mod tests {
             "{text}"
         );
         // the rest is the receipt of a recorded session
-        assert!(text.starts_with("shld     web01  00:41:12  37 commands\nhost     sshield files: none written by design\n"));
+        assert!(text.starts_with("shld     web01  00:41:12  37 commands (host report)\nhost     sshield files: none written by design\n"));
     }
 
     #[test]
@@ -398,7 +603,11 @@ mod tests {
         let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
         let gap = receipt(
             &Modes::default(),
-            &Coverage::Gap { since, enters: 3 },
+            &Coverage::Gap {
+                since,
+                enters: 3,
+                cause: None,
+            },
             0,
             None,
             false,
@@ -430,11 +639,36 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_with_a_cause_says_the_cause_and_not_a_count_of_lines_after_a_mark() {
+        let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
+        let gap = receipt(
+            &Modes::default(),
+            &Coverage::Gap {
+                since,
+                enters: 1,
+                cause: Some("lines typed before their prompt may be missing".into()),
+            },
+            0,
+            Some(&closed(Some([2; 32]), 0, 0)),
+            false,
+        );
+        assert!(
+            gap.contains("         timeline: may be incomplete, lines typed before their prompt may be missing\n"),
+            "{gap}"
+        );
+        assert!(!gap.contains("no marks after"), "{gap}");
+    }
+
+    #[test]
     fn the_timeline_is_named_when_it_may_be_incomplete_and_is_silent_when_it_is_whole() {
         let since = Stamp::from(UNIX_EPOCH + Duration::from_secs(1_798_804_800));
         let gap = receipt(
             &Modes::default(),
-            &Coverage::Gap { since, enters: 3 },
+            &Coverage::Gap {
+                since,
+                enters: 3,
+                cause: None,
+            },
             0,
             Some(&closed(Some([2; 32]), 0, 0)),
             false,
@@ -513,12 +747,13 @@ mod tests {
                 coverage: &Coverage::Full,
                 modes: &modes,
                 shsu: 0,
+                up: true,
                 record: None,
             },
             false,
         );
         assert!(
-            text.starts_with("shld     web01  00:00:00  1 command\n"),
+            text.starts_with("shld     web01  00:00:00  1 command (host report)\n"),
             "{text}"
         );
     }
@@ -644,6 +879,13 @@ mod tests {
             !lines[7].contains("\x1b[33m") && !lines[1].contains("\x1b[33m"),
             "{plain_session}"
         );
+        // what the tool only asked of the host is a warning: it is not known that it ran
+        let asked = not_up_in(&Modes::default(), 0, true);
+        assert!(
+            asked.lines().any(|line| line
+                == "         \x1b[33mshld asked the host to start: sh, bash, base64, stty, head; whether they ran is not known\x1b[0m"),
+            "{asked}"
+        );
         // a seal that was not written is a warning
         let unsealed = receipt(
             &Modes::default(),
@@ -691,13 +933,65 @@ mod tests {
                 coverage: &Coverage::Full,
                 modes: &modes,
                 shsu: 0,
+                up: true,
                 record: None,
             },
             false,
         );
         assert!(
-            text.starts_with("shld     we\\x1b[31mb\\n01  00:00:00  1 command\n"),
+            text.starts_with("shld     we\\x1b[31mb\\n01  00:00:00  1 command (host report)\n"),
             "{text}"
         );
+    }
+    #[test]
+    fn the_receipt_is_in_colour_only_on_a_terminal_and_not_against_no_color() {
+        let term = Some(OsStr::new("truecolor"));
+        let empty = Some(OsStr::new(""));
+        let set = Some(OsStr::new("1"));
+        // Null control: a terminal with nothing said against it.
+        assert!(in_color(true, None, None));
+        assert!(in_color(true, term, None));
+        // No terminal: no colour, whatever else is said.
+        assert!(!in_color(false, None, None));
+        assert!(!in_color(false, term, None));
+        // `NO_COLOR` that is set and not empty switches it off; an empty one does not.
+        assert!(!in_color(true, None, set));
+        assert!(!in_color(true, term, set));
+        assert!(in_color(true, None, empty));
+    }
+
+    #[test]
+    fn show_writes_the_receipt_once_on_stderr_and_without_colour_when_it_is_no_terminal() {
+        use crate::pty::support::{ok_child, test_child};
+        let dir = crate::testdir::fresh("shl-receipt-");
+        let file = dir.join("stderr");
+        let target = file.clone();
+        let pid = test_child(
+            move || {
+                if let Ok(out) = std::fs::File::create(&target) {
+                    let _ = crate::pty::sys::dup2(std::os::fd::AsRawFd::as_raw_fd(&out), 2);
+                }
+            },
+            || {
+                let modes = Modes::default();
+                show(&Facts {
+                    host: "web01",
+                    duration: Duration::from_secs(2472),
+                    commands: 37,
+                    coverage: &Coverage::Full,
+                    modes: &modes,
+                    shsu: 0,
+                    up: true,
+                    record: Some(&closed(Some([0xab; 32]), 0, 0)),
+                });
+                0
+            },
+        );
+        ok_child(pid);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            plain(&Modes::default())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

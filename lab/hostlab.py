@@ -382,10 +382,23 @@ def shld_binary() -> Path:
     return Path(given) if given else REPO / "target" / "debug" / "shld"
 
 
+def data_dir(config: Path) -> Path:
+    """Where the record of the sessions of the client of `config` goes: `data/` in the directory of the host."""
+    return config.parent / "data"
+
+
+def store_of(config: Path) -> Path:
+    """The folder with the sessions of the default case: `XDG_DATA_HOME/sshield/cases/default`."""
+    return data_dir(config) / "sshield" / "cases" / "default"
+
+
 def client_line(config: Path, tool: str, lang: str, options: tuple[str, ...] = (), binary: Path | None = None) -> str:
     """The shell line that starts the client: `tool` is `ssh` or `shld`. LANG and COLORTERM are those of a terminal on
-    a good day: the host then gets the locale of its system and the tool the 24-bit colours."""
-    env = f"env TERM=xterm-256color COLORTERM=truecolor LANG={lang or 'C'}"
+    a good day: the host then gets the locale of its system and the tool the 24-bit colours. The record of the tool
+    (every session is recorded) goes to `data/` next to the configuration, in the directory of this host, not into the
+    home of the user who runs the lab; `data_dir` gives the place."""
+    data = shlex.quote(str(data_dir(config)))
+    env = f"env TERM=xterm-256color COLORTERM=truecolor LANG={lang or 'C'} XDG_DATA_HOME={data}"
     if tool == "shld":
         return (
             f"{env} {shlex.quote(str(binary or shld_binary()))} -F {shlex.quote(str(config))} {' '.join(options)} lab"

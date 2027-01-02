@@ -945,6 +945,82 @@ mod tests {
     }
 
     #[test]
+    fn an_option_that_is_not_case_before_a_name_is_no_case_filter() {
+        let usage_text = "usage: shld ls [--case NAME]";
+        for words in [
+            vec!["ls", "--bogus", "x"],
+            vec!["ls", "--bogus", "acme"],
+            vec!["ls", "-case", "acme"],
+            vec!["ls", "--Case", "acme"],
+            vec!["ls", "--cas", "acme"],
+            vec!["ls", "--case-", "acme"],
+            vec!["ls", "--bogus"],
+        ] {
+            assert_eq!(plan(&words), usage(usage_text), "{words:?}");
+        }
+        // Null control: the same shape with the right option is a case filter.
+        assert_eq!(plan(&["ls", "--case", "x"]), list(Some("x")));
+    }
+
+    /// `--plain` is only what makes this command line no session: every other reason has its own row, the rest of the
+    /// line is as good as it gets (a host, a terminal, no command, no option that runs `ssh` itself).
+    #[test]
+    fn plain_only_is_true_only_when_the_option_is_the_one_reason_for_plain_ssh() {
+        let xterm = Some(OsStr::new("xterm"));
+        let only = |words: &[&str], tty: [bool; 3], term: Option<&OsStr>| {
+            plain_only(&os(words), tty, term)
+        };
+        assert!(only(&["--plain", "web01"], TTY, xterm));
+        assert!(only(&["-p", "22", "--plain", "user@web01"], TTY, xterm));
+        // the terminal
+        for term in [Some(OsStr::new("dumb")), Some(OsStr::new("")), None] {
+            assert!(!only(&["--plain", "web01"], TTY, term), "{term:?}");
+        }
+        for tty in [
+            [false, true, true],
+            [true, false, true],
+            [true, true, false],
+            [false; 3],
+        ] {
+            assert!(!only(&["--plain", "web01"], tty, xterm), "{tty:?}");
+        }
+        // the command line
+        for (why, words) in [
+            ("no --plain", vec!["web01"]),
+            ("no --plain, with an option", vec!["-p", "22", "web01"]),
+            (
+                "an option that is not known",
+                vec!["--plain", "--bogus", "web01"],
+            ),
+            ("a command for the host", vec!["--plain", "web01", "ls"]),
+            (
+                "what follows the host is a command",
+                vec!["web01", "--plain"],
+            ),
+            (
+                "an option that runs ssh itself",
+                vec!["--plain", "-N", "web01"],
+            ),
+            (
+                "an option that runs ssh itself",
+                vec!["--plain", "-W", "x:1", "web01"],
+            ),
+            (
+                "an option of ours that is not there yet",
+                vec!["--plain", "--facts", "web01"],
+            ),
+            ("no host", vec!["--plain"]),
+            ("a host that is not one", vec!["--plain", "we$b01"]),
+            (
+                "a host that starts with a dash",
+                vec!["--plain", "--", "-web01"],
+            ),
+        ] {
+            assert!(!only(&words, TTY, xterm), "{why}: {words:?}");
+        }
+    }
+
+    #[test]
     fn verify_takes_one_word_and_does_not_read_it() {
         assert_eq!(plan(&["verify", "last"]), verify("last"));
         assert_eq!(
