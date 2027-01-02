@@ -387,6 +387,12 @@ impl Cases {
             .filter(|name| name != except.as_str() && name != CaseName::DEFAULT)
             .collect();
         names.sort();
+        self.read_named(&names, out)
+    }
+
+    /// The cases of these folders, added to `out`. A folder that is gone by now (another session, a clean-up) is not
+    /// a case any more and says nothing.
+    fn read_named(&self, names: &[String], mut out: Others) -> Others {
         let mut total = 0u64;
         for (at, name) in names.iter().enumerate() {
             if at >= OTHERS_MAX {
@@ -532,6 +538,8 @@ impl Cases {
 /// sessions of one case never lose an entry. The file is opened without following a link and without waiting for a pipe.
 /// A lock that another session holds is waited for `wait`, then it is `Busy`.
 fn lock(folder: &Path, uid: u32, wait: Duration) -> Result<Option<File>, Cause> {
+    // Separate bits: `|` and `^` of the two flags below give the same value.
+    const _: () = assert!(libc::O_NOFOLLOW & libc::O_NONBLOCK == 0);
     if skip_lock() {
         return Ok(None);
     }

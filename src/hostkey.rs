@@ -33,6 +33,11 @@ const SSH_PORT: u16 = 22;
 const CERTIFICATE: &str = "-cert-v01@openssh.com";
 /// A file is opened without following a link and without waiting for a writer or a reader of a pipe.
 const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+// The three flags are separate bits, so `|` and `^` give the same value (this is the proof that no test has to tell them apart).
+const _: () = assert!(
+    libc::O_NOFOLLOW & libc::O_NONBLOCK == 0
+        && (libc::O_NOFOLLOW | libc::O_NONBLOCK) & libc::O_CLOEXEC == 0
+);
 
 /// The key that `ssh` was offered: the key type (a certificate counts as its base type) and the fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
