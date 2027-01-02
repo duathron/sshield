@@ -818,3 +818,37 @@ fn a_key_that_was_read_but_has_no_store_to_be_compared_with_says_so_in_the_recei
     let done = rig.run("acme", None, true, &mut Fake::saying(&[]));
     assert_eq!(done.note, None);
 }
+
+#[test]
+fn the_same_key_stored_meanwhile_is_a_refresh_and_asks_nothing_again() {
+    let rig = Rig::new();
+    rig.remembered("acme", "web09", &key("ssh-ed25519", FP1));
+    rig.folder("beta");
+    offer(&rig, "ssh-ed25519", FP1, "web01");
+    let mut recorder = rig.recorder("beta");
+    let mut console = Fake::saying(&[true]);
+    console.meanwhile = Some(other_session(&rig, "beta", FP1));
+    let done = rig.run("beta", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, None);
+    assert_eq!(console.asked.len(), 1, "{:?}", console.asked);
+    assert!(
+        console.told.iter().all(|t| !t.contains("changed while")),
+        "{:?}",
+        console.told
+    );
+    assert_eq!(events(&recorder).len(), 1);
+    assert_eq!(stored(&rig, "beta"), FP1);
+}
+
+#[test]
+fn a_host_name_with_capitals_is_compared_and_learned_under_its_lower_case_name() {
+    let rig = Rig::with(b"user lab\nhostname WEB01\nport 22\nknownhostscommand none\n");
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "WEB01");
+    let mut recorder = rig.recorder("acme");
+    let mut console = Fake::saying(&[true]);
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, None, "{:?} {:?}", console.asked, console.told);
+    assert_eq!(console.asked.len(), 1);
+    assert_eq!(stored(&rig, "acme"), FP2);
+}
