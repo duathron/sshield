@@ -395,11 +395,12 @@ After a successful login the tool compares the key with the keys that the case h
 - **unknown**: no key was read, or the case file is broken. Nothing is asked and nothing is learned.
 
 A case binds by the key, whatever the host is called: a key that the case already knows for another name asks
-`Continue in case NAME? [y/N]` before it is bound to the new name. Only `y` or `yes` is yes; Enter, end of input, Ctrl-C
-and an over-long line are no. A no ends the connection with status 255 and the record says `host key not confirmed` or
-`case not confirmed`; nothing is learned. Ctrl-C, SIGTERM or SIGHUP during the question is not an answer: the tool
-ends as for any signal, and the record does not say that you refused. The question reads from the terminal, and Ctrl-Z stops the tool there as in
-any program. With `--no-record` nothing is learned and nothing is written, and a failed login never asks.
+`Continue in case NAME? [y/N]` before it is bound to the new name. Only `y` or `yes` is yes; Enter, end of input and an
+over-long line are a no. A no ends the connection with status 255, the record says `host key not confirmed` or
+`case not confirmed`, and nothing is learned. Ctrl-C, SIGTERM and SIGHUP during the question are no answer: they end the
+tool as they end it at any other time, and the record does not say that you refused. The question reads from the
+terminal, and Ctrl-Z stops the tool there as in any program. With `--no-record` nothing is learned and nothing is
+written, and a failed login never asks.
 
 Each session with a key has a `hostkey` event in its timeline with the key type, the fingerprint and the state.
 
