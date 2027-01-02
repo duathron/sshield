@@ -459,14 +459,6 @@ fn check_raw(
     seal: Option<&SealFields>,
 ) -> io::Result<Result<(), String>> {
     let cap = seal.map_or(RAW_CAP, |s| s.stream_bytes).min(RAW_CAP);
-    // A write that failed on a full disk can leave a part of its block in the file when the cut back fails too. The
-    // seal then counts the write error and the bytes that were dropped: no more than those bytes may be after the ones
-    // that the seal covers. That is the disk's doing and the record says so (incomplete); any other extra byte is altered.
-    let slack = seal
-        .filter(|s| s.write_errors > 0)
-        .map_or(0, |s| s.dropped_bytes);
-    let reach = cap.saturating_add(slack);
-    let mut covered: Option<[u8; 32]> = None;
     let mut hasher = Sha256::new();
     let mut pos: u64 = 0;
     let mut next = 0;
@@ -495,25 +487,16 @@ fn check_raw(
         if let Err(place) = check_due(&hasher, pos, &mut next) {
             return Ok(Err(place));
         }
-        if pos == cap && covered.is_none() {
-            covered = Some(hasher.clone().finalize().into());
-        }
-        // Up to the end of what the seal covers, then up to one byte more than the disk may have left behind.
-        let end = if pos < cap {
-            cap
-        } else {
-            reach.saturating_add(1)
-        };
         let limit = streams
             .get(next)
             .map_or(u64::MAX, |(_, off, _)| *off)
-            .min(end);
+            .min(cap.saturating_add(1));
         let want = usize::try_from(limit.saturating_sub(pos))
             .unwrap_or(usize::MAX)
             .min(buf.len());
         if want == 0 {
-            // At the next stream offset or past what the file may hold.
-            if pos > reach {
+            // At the next stream offset or past the cap.
+            if pos > cap {
                 break;
             }
             return Ok(Err(
@@ -533,13 +516,13 @@ fn check_raw(
         )));
     }
     if let Some(seal) = seal {
-        if pos < cap || pos > reach {
+        if pos != seal.stream_bytes {
             return Ok(Err(format!(
                 "stream.raw has {pos} bytes or more, the seal says {}",
                 seal.stream_bytes
             )));
         }
-        if covered.is_none_or(|digest| hex(&digest) != seal.stream_sha256) {
+        if hex(&hasher.finalize()) != seal.stream_sha256 {
             return Ok(Err("stream.raw: the hash differs from the seal".into()));
         }
     }

@@ -332,6 +332,10 @@ pub struct Recorder {
     events_full: bool,
     /// A write failed for lack of space: the room that was held back is for a warning, the end and the seal only.
     no_space: bool,
+    /// A cut back of `stream.raw` or `stream.idx` after a failed write failed too: a part of a block may stand after the
+    /// bytes that the seal covers. `seal` tries the cut once more and writes no seal when it fails again.
+    raw_dirty: bool,
+    idx_dirty: bool,
     n: u64,
     prev: [u8; 32],
     warns: u32,
@@ -409,6 +413,8 @@ impl Recorder {
             events_dead: false,
             events_full: false,
             no_space: false,
+            raw_dirty: false,
+            idx_dirty: false,
             n: 0,
             prev: [0; 32],
             warns: 0,
@@ -451,7 +457,17 @@ impl Recorder {
         self.started_at + now.saturating_duration_since(self.started)
     }
 
+    /// The one place that decides whether a file may be written now. After a lack of space the room that was held back is
+    /// for the last lines of `events.jsonl` (a warning, the end, the seal): the output and its index write nothing more,
+    /// and what they would have written is counted as dropped.
+    fn may_write(&self, kind: Kind) -> bool {
+        kind == Kind::Events || !self.no_space
+    }
+
     fn write(&mut self, kind: Kind, bytes: &[u8]) -> io::Result<()> {
+        if !self.may_write(kind) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         if injected(kind) {
             // What a full disk does: part of the bytes are written, then the call fails.
             self.file(kind).write_all(&bytes[..bytes.len() / 2])?;
@@ -549,8 +565,9 @@ impl Recorder {
                 Err(e) => {
                     self.errors += 1;
                     self.failed(&e);
-                    // A cut back that fails too leaves a partial block; `verify` then reports the size.
-                    let _ = self.cut_back(Kind::Raw, self.raw_written);
+                    // A cut back that fails too leaves a partial block: `seal` tries again and, if it still fails, writes
+                    // no seal (a seal that the files do not fit is never written).
+                    self.raw_dirty |= !self.cut_back(Kind::Raw, self.raw_written);
                     stop = Some(format!("stream.raw stopped: write failed ({e})"));
                 }
             }
@@ -590,7 +607,7 @@ impl Recorder {
             Err(e) => {
                 self.errors += 1;
                 self.failed(&e);
-                let _ = self.cut_back(Kind::Idx, self.idx_written);
+                self.idx_dirty |= !self.cut_back(Kind::Idx, self.idx_written);
                 self.idx_stopped = true;
                 self.warn(
                     format!("stream.idx stopped: write failed ({e})"),
@@ -726,6 +743,13 @@ impl Recorder {
         self.release_reserve();
         let at = self.wall(now);
         self.event(Event::End(end), at);
+        let mut unfit = None;
+        if self.raw_dirty && !self.cut_back(Kind::Raw, self.raw_written) {
+            unfit = Some("stream.raw could not be cut back to the last good place");
+        }
+        if self.idx_dirty && !self.cut_back(Kind::Idx, self.idx_written) {
+            unfit = Some("stream.idx could not be cut back to the last good place");
+        }
         for file in [&self.raw, &self.idx] {
             if file.sync_all().is_err() {
                 self.errors += 1;
@@ -740,8 +764,12 @@ impl Recorder {
             dropped_bytes: self.dropped,
             write_errors: self.errors,
         });
-        // The seal line is built once and written once; what went wrong before is in its counters.
-        let written = self.append(&seal, self.wall(Instant::now()));
+        // The seal line is built once and written once; what went wrong before is in its counters. Files that the seal
+        // would not fit get no seal: the session is unsealed and the reason says why, never altered.
+        let written = match unfit {
+            Some(reason) => Err(io::Error::other(reason)),
+            None => self.append(&seal, self.wall(Instant::now())),
+        };
         let _ = self.events.sync_all();
         let _ = fs::remove_file(self.dir.join(RESERVE));
         match written {
