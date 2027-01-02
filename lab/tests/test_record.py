@@ -232,10 +232,12 @@ def test_a_failed_login_is_sealed_as_login_failed_with_no_bytes(tmp_path):
             assert s.end(20) == ("exited", 255), s.received
     directory = the_session(tmp_path)
     events = read_events(directory)
-    assert kinds(events) == ["start", "end", "seal"], kinds(events)
-    assert events[1]["reason"] == LOGIN_FAILED and events[1]["status"] == 255, events[1]
-    assert events[1]["timeline"]["state"] == "none"
-    assert events[2]["stream_bytes"] == 0
+    # the host key was offered before the login failed, so the record has it (state `new`: no case knew it)
+    assert kinds(events) == ["start", "hostkey", "end", "seal"], kinds(events)
+    assert events[1]["state"] == "new" and events[1]["fingerprint"].startswith("SHA256:"), events[1]
+    assert events[2]["reason"] == LOGIN_FAILED and events[2]["status"] == 255, events[2]
+    assert events[2]["timeline"]["state"] == "none"
+    assert events[3]["stream_bytes"] == 0
     seal_of(directory)
     assert not (directory / "reserve").exists()
 

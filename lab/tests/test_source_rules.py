@@ -32,6 +32,10 @@ def strip_cfg_test(text: str) -> str:
     brace of the item."""
     while (start := text.find("#[cfg(test)]")) >= 0:
         open_at = text.find("{", start)
+        semi = text.find(";", start)
+        if open_at < 0 or 0 <= semi < open_at:  # `#[cfg(test)] mod name;`: the item ends at the semicolon
+            text = text[:start] + text[semi + 1 :] if semi >= 0 else text[:start]
+            continue
         depth, i = 0, open_at
         while i < len(text):
             depth += (text[i] == "{") - (text[i] == "}")
@@ -99,6 +103,9 @@ def test_null_control_the_scan_finds_what_it_must_and_leaves_the_rest():
     in_tests = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { x.unwrap(); panic!(); }\n}\nfn b() { y.expect(1); }"
     assert forbidden_calls(strip_comments(strip_cfg_test(in_tests))) == [".expect("]
     assert forbidden_calls(strip_comments("// x.unwrap()\nlet a = 1;")) == []
+    declared = "fn a() {}\n#[cfg(test)]\nmod tests;\n"
+    assert strip_cfg_test(declared) == "fn a() {}\n\n"
+    assert forbidden_calls(strip_cfg_test("#[cfg(test)]\nmod t;\nfn b() { y.expect(1); }")) == [".expect("]
 
 
 def unsafe_problems(name: str, text: str) -> list[str]:
