@@ -20,6 +20,9 @@ use crate::record::{Recorder, store_dir};
 pub const KEY_DECLINED: &str = "host key not confirmed";
 /// `end.reason` of a session that stopped at the question about a key that belongs to another case.
 pub const CASE_DECLINED: &str = "case not confirmed";
+/// The end reason when the case changed under the question in every round: nothing was decided again, and the yes of the
+/// user covered what was shown, not what was there then.
+pub const KEY_MOVED: &str = "case changed during the question, host key not accepted";
 /// The longest answer that is read; a longer line is a no.
 const ANSWER_MAX: usize = 256;
 /// How often the decision is made again when the case changed under an open question.
@@ -180,7 +183,7 @@ pub fn after(
     // The decision is made again, from the fresh file, when another session changed the case while a question was
     // open (`Moved`); after `ROUNDS` such rounds the key counts as not confirmed, so that no session opens on a key that
     // the user did not say yes to.
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let (this, others) = match (&cases, &offered) {
             (Some(cases), Some(_)) => compare_with(cases, case, console),
             _ => (None, Default::default()),
@@ -240,6 +243,11 @@ pub fn after(
         let shown = case::shown(&this, &name);
         match cases.learn_as(case, &name, offered, SystemTime::now(), differs, &shown) {
             Ok(_) => return done,
+            Err(error) if error.cause == Cause::Moved && round + 1 == ROUNDS => {
+                console.tell(&format!(
+                    "shld: case {case} changed again while the question was open; the key is not accepted"
+                ));
+            }
             Err(error) => {
                 console.tell(&error.to_string());
                 if error.cause != Cause::Moved {
@@ -248,7 +256,7 @@ pub fn after(
             }
         }
     }
-    done.stop = Some(KEY_DECLINED);
+    done.stop = Some(KEY_MOVED);
     done
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -626,6 +626,10 @@ fn a_line_that_is_too_long_is_read_to_its_end_and_the_next_line_stays() {
 fn the_texts_of_the_end_say_what_was_declined() {
     assert_eq!(KEY_DECLINED, "host key not confirmed");
     assert_eq!(CASE_DECLINED, "case not confirmed");
+    assert_eq!(
+        KEY_MOVED,
+        "case changed during the question, host key not accepted"
+    );
 }
 
 // --- a case that another session changes while a question is open
@@ -738,9 +742,30 @@ fn a_case_that_keeps_changing_under_the_question_counts_as_no_after_three_rounds
             .unwrap();
     }));
     let done = rig.run("acme", Some(&mut recorder), true, &mut console);
-    assert_eq!(done.stop, Some(KEY_DECLINED));
+    assert_eq!(done.stop, Some(KEY_MOVED));
     assert_eq!(console.asked.len(), 3, "{:?}", console.asked);
     assert_eq!(events(&recorder).len(), 3);
+    // the last round says what happens; the rounds before say that the key is decided again
+    let told = console
+        .told
+        .iter()
+        .filter(|t| t.contains("changed"))
+        .collect::<Vec<_>>();
+    assert!(
+        told[told.len() - 1]
+            .contains("changed again while the question was open; the key is not accepted"),
+        "{told:?}"
+    );
+    assert_eq!(
+        console
+            .told
+            .iter()
+            .filter(|t| t.contains("decided again"))
+            .count(),
+        2,
+        "{:?}",
+        console.told
+    );
     assert_eq!(
         stored(&rig, "acme"),
         FP1,
@@ -851,4 +876,36 @@ fn a_host_name_with_capitals_is_compared_and_learned_under_its_lower_case_name()
     assert_eq!(done.stop, None, "{:?} {:?}", console.asked, console.told);
     assert_eq!(console.asked.len(), 1);
     assert_eq!(stored(&rig, "acme"), FP2);
+}
+
+#[test]
+fn a_learn_error_that_is_not_a_moved_case_is_said_and_the_session_opens_and_nothing_is_asked_again()
+{
+    let rig = Rig::new();
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "web01");
+    let mut recorder = rig.recorder("acme");
+    // another session holds the lock of the case for longer than the wait
+    let lock = rig.folder("acme").join("case.lock");
+    let holder = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&lock)
+        .unwrap();
+    holder.lock().unwrap();
+    let mut console = Fake::saying(&[true, true, true]);
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, None, "{:?}", console.told);
+    assert_eq!(console.asked.len(), 1, "{:?}", console.asked);
+    assert_eq!(events(&recorder).len(), 1);
+    assert!(
+        console
+            .told
+            .iter()
+            .any(|t| t.contains("in use by another session")),
+        "{:?}",
+        console.told
+    );
+    assert_eq!(stored(&rig, "acme"), FP1, "nothing was written");
 }

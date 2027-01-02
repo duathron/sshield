@@ -395,18 +395,20 @@ After a successful login the tool compares the key with the keys that the case h
   and asks `Continue? [y/N]`; after a yes the key is remembered next to the other one.
 - **unknown**: no key was read, or the case file is broken. Nothing is asked and nothing is learned.
 
-A case binds by the key, whatever the host is called: a key that the case already knows for another name asks
-`Continue in case NAME? [y/N]` before it is bound to the new name. Only `y` or `yes` is yes; Enter, end of input and an
-over-long line (the rest of that line is thrown away, so it never reaches the shell) are a no. A yes counts only for
-what the question showed: when another session changes the case while the question is open, the key is decided again
-from the file as it is then, with a second `hostkey` event, and a new question when one is due; after three such rounds
-it counts as no, so no session opens on a changed key without a yes. A no ends the connection with status 255, the record says `host key not confirmed` or
-`case not confirmed`, and nothing is learned. Ctrl-C, SIGTERM and SIGHUP during the question are no answer: they end the
-tool as they end it at any other time, and the record does not say that you refused. The question reads from the
+A case binds by the key, whatever the host is called: a key that the case already knows for another name asks `Continue
+in case NAME? [y/N]` before it is bound to the new name. Only `y` or `yes` is yes; Enter, end of input and an over-long
+line (the rest of that line is thrown away, so it never reaches the shell) are a no. A yes counts only for what the
+question showed: when another session changes the case while the question is open, the key is decided again from the
+file as it is then, with a second `hostkey` event, and a new question when one is due. After three such rounds the key
+is not accepted (status 255, the record says `case changed during the question, host key not accepted`), so no session
+opens on a changed key without a yes. A no ends the connection with status 255, the record says `host key not confirmed`
+or `case not confirmed`, and nothing is learned. Ctrl-C, SIGTERM and SIGHUP during the question are no answer: they end
+the tool as they end it at any other time, and the record does not say that you refused. The question reads from the
 terminal, and Ctrl-Z stops the tool there as in any program. With `--no-record` nothing is learned and nothing is
 written, and a failed login never asks.
 
-Each session with a key has a `hostkey` event in its timeline with the key type, the fingerprint and the state, and one more for each time the decision was made again.
+Each session with a key has a `hostkey` event in its timeline with the key type, the fingerprint and the state, and one
+more for each time the decision was made again.
 
 Limit: the question comes after the login, as in `ssh` with `StrictHostKeyChecking no`, where the login is sent before
 you see the key. With `StrictHostKeyChecking yes` or `ask`, OpenSSH itself refuses or asks before the login.
