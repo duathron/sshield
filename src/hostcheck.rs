@@ -67,9 +67,20 @@ impl Login {
         let not_read = |why: &str| format!("host key not read: {why}, the key counts as unknown");
         let parsed =
             parsed.ok_or_else(|| not_read("the configuration of ssh has no host or port"))?;
+        // `%f` is the fingerprint in the form of this hash; the tool reads only SHA256.
+        if parsed.md5 {
+            return Err(not_read("FingerprintHash md5 gives no SHA256 fingerprint"));
+        }
         // Before OpenSSH 8.5 the option is unknown, and the login would fail with it.
+        if version.is_none() {
+            return Err(not_read(
+                "the version of ssh could not be read, so it is not known whether it has KnownHostsCommand",
+            ));
+        }
         if !has_known_hosts_command(version) {
-            return Err(not_read("this ssh has no KnownHostsCommand"));
+            return Err(not_read(
+                "this ssh is not OpenSSH 8.5 or later, it has no KnownHostsCommand",
+            ));
         }
         let binary = binary.ok_or_else(|| not_read("the path of this program is not known"))?;
         let file = hostkey::prepare_file(dir)
@@ -159,6 +170,12 @@ pub fn after(
         );
     }
     done.note = done.note.or_else(|| login.notice.clone());
+    if offered.is_some() && store.is_none() {
+        done.note = Some(
+            "host key read but not compared: the home directory is not known, so there is no case"
+                .to_string(),
+        );
+    }
     let cases = store.map(Cases::new);
     // The decision is made again, from the fresh file, when another session changed the case while a question was
     // open (`Moved`); after `ROUNDS` such rounds the key counts as not confirmed, so that no session opens on a key that

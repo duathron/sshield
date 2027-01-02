@@ -179,21 +179,23 @@ fn the_helper_is_given_to_ssh_unless_something_speaks_against_it() {
     assert!(plain.notice.is_none() && dir.join("hostkey").exists());
     // each of these gives no option, and a line for the receipt that says why
     type Case<'a> = (&'a str, Option<&'a [u8]>, Option<&'a str>, Option<&'a Path>);
-    let cases: [Case; 8] = [
+    let md5 = b"hostname web01\nport 22\nfingerprinthash MD5\n";
+    let cases: [Case; 9] = [
         ("of your own", Some(own_command), Some(VERSION), bin),
         (
-            "no KnownHostsCommand",
+            "not OpenSSH 8.5 or later",
             Some(CONFIG),
             Some("OpenSSH_8.4p1"),
             bin,
         ),
         (
-            "no KnownHostsCommand",
+            "not OpenSSH 8.5 or later",
             Some(CONFIG),
             Some("Dropbear v2022"),
             bin,
         ),
-        ("no KnownHostsCommand", Some(CONFIG), None, bin),
+        ("could not be read", Some(CONFIG), None, bin),
+        ("FingerprintHash md5", Some(md5), Some(VERSION), bin),
         ("path of this program", Some(CONFIG), Some(VERSION), None),
         (
             "quote",
@@ -601,7 +603,7 @@ fn an_input_that_ends_or_runs_on_is_no_answer() {
 
 #[test]
 fn a_line_that_is_too_long_is_read_to_its_end_and_the_next_line_stays() {
-    for end in [b'\n', b'\r'] {
+    for end in *b"\n\r" {
         let mut input = std::iter::repeat_n(b'a', ANSWER_MAX + 50)
             .chain([end])
             .chain(*b"ls\n");
@@ -801,4 +803,18 @@ fn no_key_offered_means_no_case_file_is_read_and_no_message_about_one() {
         "{:?}",
         console.told
     );
+}
+
+#[test]
+fn a_key_that_was_read_but_has_no_store_to_be_compared_with_says_so_in_the_receipt_line() {
+    let rig = Rig::new();
+    offer(&rig, "ssh-ed25519", FP1, "web01");
+    let mut console = Fake::saying(&[]);
+    let done = after(&rig.login, &case("acme"), None, None, true, &mut console);
+    assert_eq!(done.stop, None);
+    let note = done.note.unwrap();
+    assert!(note.contains("not compared"), "{note}");
+    // null control: with a store the key is compared and there is no such line
+    let done = rig.run("acme", None, true, &mut Fake::saying(&[]));
+    assert_eq!(done.note, None);
 }

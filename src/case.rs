@@ -203,6 +203,13 @@ pub fn decide(
 /// The keys of a host as a decision sees them: key type and fingerprint. What a yes of the user covers.
 pub type Shown = BTreeMap<String, String>;
 
+/// The yes of the user (or none) and what it covers: `None` is no comparison with what was shown.
+#[derive(Clone, Copy)]
+struct Answer<'a> {
+    confirmed: bool,
+    shown: Option<&'a Shown>,
+}
+
 pub fn shown(file: &CaseFile, host: &str) -> Shown {
     file.hosts
         .get(&host.to_ascii_lowercase())
@@ -474,7 +481,17 @@ impl Cases {
         confirmed: bool,
         shown: &Shown,
     ) -> Result<Learned, CaseError> {
-        self.learn_in(case, host, key, now, confirmed, Some(shown), LOCK_WAIT)
+        self.learn_in(
+            case,
+            host,
+            key,
+            now,
+            Answer {
+                confirmed,
+                shown: Some(shown),
+            },
+            LOCK_WAIT,
+        )
     }
 
     /// `learn_as` for a file that nobody else writes to (tests): no comparison with what was shown.
@@ -487,7 +504,17 @@ impl Cases {
         now: SystemTime,
         confirmed: bool,
     ) -> Result<Learned, CaseError> {
-        self.learn_in(case, host, key, now, confirmed, None, LOCK_WAIT)
+        self.learn_in(
+            case,
+            host,
+            key,
+            now,
+            Answer {
+                confirmed,
+                shown: None,
+            },
+            LOCK_WAIT,
+        )
     }
 
     fn learn_in(
@@ -496,10 +523,10 @@ impl Cases {
         host: &str,
         key: &Offered,
         now: SystemTime,
-        confirmed: bool,
-        shown: Option<&Shown>,
+        answer: Answer<'_>,
         wait: Duration,
     ) -> Result<Learned, CaseError> {
+        let Answer { confirmed, shown } = answer;
         let fail = |cause: Cause| CaseError {
             case: case.to_string(),
             cause,

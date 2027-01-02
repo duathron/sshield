@@ -121,6 +121,8 @@ pub struct Config {
     pub target: Target,
     /// The user has a `KnownHostsCommand` of his own (`none` is none).
     pub own_command: bool,
+    /// `FingerprintHash md5`: `%f` is then not a SHA256 fingerprint.
+    pub md5: bool,
 }
 
 /// Reads the output of `ssh -G` (for the arguments of the user, without the options of the tool). `None` when the
@@ -131,9 +133,12 @@ pub fn parse_config(output: &[u8]) -> Option<Config> {
     let target = Target::new(text(b"hostname")?, port, text(b"hostkeyalias"));
     let own_command = value_of(output, b"knownhostscommand")
         .is_some_and(|value| !value.eq_ignore_ascii_case(b"none"));
+    let md5 = value_of(output, b"fingerprinthash")
+        .is_some_and(|value| value.eq_ignore_ascii_case(b"md5"));
     Some(Config {
         target,
         own_command,
+        md5,
     })
 }
 

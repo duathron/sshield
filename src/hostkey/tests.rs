@@ -865,6 +865,7 @@ fn config(own: bool) -> Config {
     Config {
         target: Target::new("web01", 22, None),
         own_command: own,
+        md5: false,
     }
 }
 
@@ -1042,4 +1043,15 @@ fn a_target_matches_the_whole_name_and_not_its_beginning() {
     .unwrap();
     assert_eq!(offered_as(&rt.file, &plain, uid()), None);
     assert_eq!(offered_as(&rt.file, &port, uid()), None);
+}
+
+#[test]
+fn the_hash_of_the_fingerprint_is_read_from_the_configuration() {
+    let with = |hash: &str| {
+        let text = format!("hostname web01\nport 22\nfingerprinthash {hash}\n");
+        parse_config(text.as_bytes()).unwrap().md5
+    };
+    assert!(with("MD5") && with("md5"));
+    assert!(!with("SHA256") && !with("sha256"));
+    assert!(!parse_config(b"hostname web01\nport 22\n").unwrap().md5);
 }

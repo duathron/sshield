@@ -1243,8 +1243,7 @@ fn a_lock_that_another_session_holds_gives_busy_after_the_wait_and_never_a_lost_
             "web01",
             &key("ssh-ed25519", 'A'),
             at(0),
-            false,
-            None,
+            no_answer(),
             Duration::from_millis(300),
         )
         .unwrap_err();
@@ -1260,8 +1259,7 @@ fn a_lock_that_another_session_holds_gives_busy_after_the_wait_and_never_a_lost_
             "web01",
             &key("ssh-ed25519", 'A'),
             at(0),
-            false,
-            None,
+            no_answer(),
             Duration::from_millis(300)
         ),
         Ok(Learned::Added)
@@ -1279,8 +1277,7 @@ fn a_lock_that_another_session_holds_gives_busy_after_the_wait_and_never_a_lost_
         "web02",
         &key("ssh-ed25519", 'B'),
         at(0),
-        false,
-        None,
+        no_answer(),
         Duration::from_secs(10),
     );
     release.join().unwrap();
@@ -1524,4 +1521,11 @@ fn a_folder_of_cases_that_cannot_be_read_is_said_and_a_folder_that_is_gone_is_no
         .cases()
         .read_named(&["broken".to_string()], Others::default());
     assert_eq!(said.notes.len(), 1, "{:?}", said.notes);
+}
+
+fn no_answer() -> Answer<'static> {
+    Answer {
+        confirmed: false,
+        shown: None,
+    }
 }
