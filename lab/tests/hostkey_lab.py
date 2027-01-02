@@ -19,9 +19,9 @@ from test_session import Session, shld
 
 # Ends at once with a status that plain `ssh` and the tool must both pass on; the lab asks `ssh host true` to see that
 # `sshd` is up, so `true` must still work.
-QUICK = f"{READY} echo UP; exit 3"
+QUICK = f"{READY} echo @UP@; exit 3"
 # Stays: the tests that answer a question and then look at the session.
-STAY = f"{READY} echo UP; exec sleep 300"
+STAY = f"{READY} echo @UP@; exec sleep 300"
 OLD_TIME = "2026-12-27T10:15:00.000Z"
 OLD_TEXT = "2026-12-27 10:15 UTC"
 QUESTION = b"Continue? [y/N]"

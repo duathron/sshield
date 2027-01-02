@@ -102,7 +102,7 @@ def test_null_control_a_key_that_did_not_change_is_no_question_and_the_session_o
     with real_run(tmp_path, STAY) as lb:
         seed_case(tmp_path, "default", "lab", host_print(lb))
         with client(tmp_path, lb, good_config(lb, tmp_path)) as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
             shown = screen(s)
         assert "Continue?" not in shown and "changed" not in shown, shown
         assert [e["state"] for e in hostkey_events(tmp_path)] == ["known"]
@@ -118,7 +118,7 @@ def test_every_answer_but_a_clear_yes_ends_the_connection_and_remembers_nothing(
             assert s.expect(QUESTION, WAIT), screen(s)
             s.type(answer)
             assert s.end(WAIT) == ("exited", 255), screen(s)
-            assert "UP" not in screen(s)
+            assert "@UP@" not in screen(s)
         assert seeded.read_bytes() == before
         assert sessions(lb) == 0
         assert end_of(tmp_path)["reason"] == KEY_DECLINED and end_of(tmp_path)["status"] == 255
@@ -137,7 +137,7 @@ def test_a_signal_during_the_question_is_no_answer_and_the_record_does_not_say_n
             else:
                 s.send(signal.SIGTERM if how == "sigterm" else signal.SIGHUP)
             assert s.end(WAIT) is not None, screen(s)
-            assert "UP" not in screen(s)
+            assert "@UP@" not in screen(s)
         assert seeded.read_bytes() == before
         assert sessions(lb) == 0
         assert end_of(tmp_path)["reason"] not in (KEY_DECLINED, CASE_DECLINED), end_of(tmp_path)
@@ -152,7 +152,7 @@ def test_a_yes_opens_the_session_and_only_then_remembers_the_new_key(tmp_path, a
             assert s.expect(QUESTION, WAIT), screen(s)
             assert json.loads(seeded.read_text())["hosts"]["lab"]["ssh-ed25519"]["fingerprint"] == old
             s.type(answer)
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
         entry = json.loads(seeded.read_text())["hosts"]["lab"]["ssh-ed25519"]
         assert entry["fingerprint"] == host_print(lb)
         assert entry["first_seen"] == "2026-12-27T10:15:00.000Z" or entry["first_seen"] >= "2027", entry
@@ -169,7 +169,7 @@ def test_ctrl_z_at_the_question_stops_the_tool_like_any_program_and_the_answer_g
             assert s.status(WAIT) == ("stopped", 0), screen(s)
             s.fg()
             s.type(b"y\r")
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
 
 
 def test_what_was_typed_before_the_question_is_not_the_answer(tmp_path):
@@ -182,7 +182,7 @@ def test_what_was_typed_before_the_question_is_not_the_answer(tmp_path):
             assert s.expect(QUESTION, WAIT), screen(s)
             # null control of the wait: a typed yes after the question opens the session at once (test above), so a
             # session that is not there within this time was not answered
-            assert not s.expect(b"UP", 2), screen(s)
+            assert not s.expect(b"@UP@", 2), screen(s)
             s.type(b"n\r")
             assert s.end(WAIT) == ("exited", 255)
         assert seeded.read_bytes() == before
@@ -231,7 +231,7 @@ def test_a_key_of_another_case_asks_and_a_no_opens_no_session_and_remembers_noth
         with client(tmp_path, lb, good_config(lb, tmp_path, "d"), "--case", "beta") as s:
             assert s.expect(b"Continue in case beta? [y/N]", WAIT)
             s.type(b"y\r")
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
         assert json.loads(case_file(tmp_path, "beta").read_text())["hosts"]["lab"]["ssh-ed25519"]
         assert case_bytes(tmp_path, "acme-0142") is not None
 
@@ -251,7 +251,7 @@ def test_default_an_unknown_key_and_another_key_never_bind(tmp_path):
         seed_case(tmp_path, "default", "lab", host_print(lb))  # `default` holds this very key
         seed_case(tmp_path, "acme-0142", "lab", other)  # another case holds another key under the same name
         with client(tmp_path, lb, good_config(lb, tmp_path), "--case", "beta") as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
             assert "Continue" not in screen(s)
         assert json.loads(case_file(tmp_path, "beta").read_text())["hosts"]["lab"]["ssh-ed25519"]
         # no key was read (a command of his own): nothing binds and nothing is remembered
@@ -265,7 +265,7 @@ def test_default_an_unknown_key_and_another_key_never_bind(tmp_path):
         with Session(
             home, "", argv=[shld(), "--case", "beta", "-o", f"KnownHostsCommand={script}", "-F", str(cfg), lb.host]
         ) as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
             assert "Continue" not in screen(s)
         assert case_bytes(home, "beta") is None
 
@@ -282,7 +282,7 @@ def test_no_record_asks_and_explains_but_keeps_no_event_and_no_entry(tmp_path):
             assert s.expect(QUESTION, WAIT), screen(s)
             assert "the host key of lab changed" in screen(s)
             s.type(b"y\r")
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
         assert seeded.read_bytes() == before, "the key was not remembered"
         assert session_dirs(tmp_path) == [], "no record was made"
 
@@ -298,7 +298,7 @@ def test_a_case_file_that_cannot_be_used_is_said_and_never_overwritten_and_the_s
         target.write_text("{}")
         (folder / "case.json").symlink_to(target)
         with client(tmp_path, lb, cfg) as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
             shown = screen(s)
         assert "case.json" in shown and "symbolic link" in shown, shown
         assert (folder / "case.json").is_symlink() and target.read_text() == "{}"
@@ -307,13 +307,13 @@ def test_a_case_file_that_cannot_be_used_is_said_and_never_overwritten_and_the_s
         (folder / "case.json").write_bytes(b" " * ((1 << 20) + 1))
         (folder / "case.json").chmod(0o600)
         with client(tmp_path, lb, cfg) as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
             assert "1 MiB" in screen(s), screen(s)
         assert (folder / "case.json").stat().st_size == (1 << 20) + 1
         assert [e["state"] for e in hostkey_events(tmp_path)] == ["unknown"]
         (folder / "case.json").unlink()
         with client(tmp_path, lb, cfg) as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
         assert json.loads((folder / "case.json").read_text())["hosts"]["lab"]
 
 
@@ -323,7 +323,7 @@ def test_a_broken_file_of_another_case_is_a_note_and_the_session_opens(tmp_path)
         seed_case(tmp_path, "other", "lab", "SHA256:" + "A" * 43)
         (folder / "case.json").write_text("{not json")
         with client(tmp_path, lb, good_config(lb, tmp_path)) as s:
-            assert s.expect(b"UP", WAIT), screen(s)
+            assert s.expect(b"@UP@", WAIT), screen(s)
             assert "case.json of case other is skipped" in screen(s), screen(s)
         assert (folder / "case.json").read_text() == "{not json"
         assert json.loads(case_file(tmp_path).read_text())["hosts"]["lab"]
@@ -420,8 +420,8 @@ def test_two_sessions_at_the_same_time_in_one_case_lose_no_entry(tmp_path):
             client(folders[0], lb, configs[0], env=env) as a,
             client(folders[1], lb, configs[1], env=env) as b,
         ):
-            assert a.expect(b"UP", WAIT), screen(a)
-            assert b.expect(b"UP", WAIT), screen(b)
+            assert a.expect(b"@UP@", WAIT), screen(a)
+            assert b.expect(b"@UP@", WAIT), screen(b)
         remembered = json.loads((shared / "sshield" / "cases" / "default" / "case.json").read_text())
         assert sorted(remembered["hosts"]) == ["first", "second"]
 
