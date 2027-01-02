@@ -10,8 +10,9 @@ record of what you did, and no files of ours on the host.
 
 Work in progress. There is no release. Names, options and behaviour may still change.
 
-Built: the session, the prompt and the start of the shell on the host, `--ir`, `--no-history`, `--tmux` and `shsu`.
-Planned and not built: the record, the receipt and file transfer.
+Built: the session, the prompt and the start of the shell on the host, `--ir`, `--no-history`, `--tmux`, `shsu`, the
+record of each session with its receipt at the end, and `shld ls` and `shld verify`. Planned and not built: the filter
+for control sequences of the host, notes, reports, the clock check, the host key check and file transfer.
 
 ## Install from source
 
@@ -40,6 +41,10 @@ the session. `shsu` gives you a shell as root. `shld --plain user@host` runs `ss
 | `--ir` | Incident response: changes as little as possible on the host. |
 | `--no-history` | The shell history of the host stays untouched. |
 | `--tmux NAME` | Starts or attaches a `tmux` session on the host. |
+| `--case NAME` | Puts the record of this session into the case NAME (default: `default`). |
+| `--no-record` | Records nothing. The receipt says so. |
+| `ls [--case NAME]` | Lists the recorded sessions. Only as the first word. |
+| `verify SESSION` | Checks a record against its seal. Only as the first word. |
 | `shsu` | Not an option: a function in the shell on the host, a root shell through `sudo`. |
 
 `--ir`, `--no-history` and `--tmux NAME` need an interactive session. A command line that goes to plain `ssh` ends
@@ -283,16 +288,104 @@ The shell on the host:
 On macOS, `ssh host &`, then `fg`, then typing the passphrase shows the passphrase in clear text, with plain `ssh` as
 well as with `shld`. Do not start a connection that asks for a passphrase with `&`.
 
+## The record
+
+Every session is recorded, unless you start it with `--no-record`. The record is a folder on your machine:
+
+    $XDG_DATA_HOME/sshield/cases/CASE/SESSION/      (without XDG_DATA_HOME: ~/.local/share/sshield/...)
+
+CASE is `default` or the name from `--case`. SESSION is the time of the start, the host and four hex digits. The folder
+holds `stream.raw` (the exact bytes that the host sent to your terminal), `stream.idx` (when each block arrived) and
+`events.jsonl` (the timeline: the start, each command with its text, status, directory, start and end, warnings, the
+end and the seal). Folders are 0700 and files 0600. A store inside iCloud Drive, `~/Library/CloudStorage`, `~/Dropbox*`
+or `~/OneDrive*` is refused; that list is checked by name and is not complete, so keep the store on a local disk
+yourself.
+
+**What may be in it.** Everything that the screen showed, secrets too: a password that the host echoed, a key that you
+printed, the output of `env`. `stream.raw` keeps everything as the host sent it, including the echo of each command
+line. The text of each command in the timeline comes from the shell history of the host and is kept as the history has
+it, except for these shapes, which are replaced by `[redacted:RULE]`: private keys, AWS, GitHub, Slack and Google keys,
+JWT, the line after `Authorization:`, the password in a URL, the value after a name that ends in `password=`,
+`passwd=`, `token=` or `secret=` (any case), and `-p<value>` after `mysql` (so `mysql -psecret` is in the timeline as
+`mysql -p[redacted:mysql-password]`). The list can miss secrets. A password that you type at a prompt without echo is
+not in the record, unless the host prints it back. Treat a record as you treat the customer data it came from.
+
+**Deleting is your job.** The tool never deletes a record. A case is a folder. Remove it with your own tools when the
+work is over and the customer's rules say so.
+
+**Reading it.**
+
+    shld ls [--case NAME]      one line per session: ID START DURATION HOST CASE COMMANDS STATE
+    shld verify SESSION        checks the record; SESSION is the ID, a unique beginning of it (4 characters or more), or `last`
+
+`STATE` is `running` (the session is open), `sealed`, `login failed`, `unsealed` (the tool ended without sealing, for
+example after a kill) or `incomplete` (sealed, but bytes were dropped or a write failed). `verify` prints the verdict
+on the first line, then `session ID` (the record that it checked: `last` and a beginning of a name are written out)
+and, when it has one, `seal HASH`. It ends with status 0 for `sealed, intact`, 1 for `altered: PLACE`, 3 for
+`unsealed (ended abruptly), chain intact`, 4 for `sealed, incomplete: ...` and 2 when it cannot check (a session that
+is still running, or a name that does not fit).
+
+**What the seal proves and what it does not.** Each line of `events.jsonl` holds the hash of the line before it, and the
+last line (`seal`) holds the hashes of `stream.raw` and `stream.idx`. `verify` finds a changed, removed or added byte
+in them. It does not prove that the record is true, and it does not prove the date. Whoever controls your machine can
+change the record and write a new seal. The seal helps only if you gave it to someone else before (the receipt prints
+it: keep it separately).
+
+**Known limits of the record.**
+
+- The timeline comes from marks that the shell on the host sends. Root on the host can forge them, and so can a program
+  of your user that reads the output of the session (`script`, `tmux`) and learns the current mark. The raw bytes and the
+  local times stay. The mark carries an identifier that is in `stream.raw`: it is worth nothing after the session.
+- The receipt states what the tool did itself (what it sent, what it asked the host to start). Numbers that come from the
+  host are named so: `N commands (host report)` and `the host reported N requests for a shell with sudo (shsu)`. A host
+  that knows the mark word can make these numbers larger; the receipt never says that `sudo` ran.
+- A store on a full disk can leave an empty session folder: the folder is made before the first write.
+- A change inside the seal line itself (the last line of `events.jsonl`) is noticed only when you compare the seal value
+  that the receipt printed at the end of the session with the one you noted.
+- A command line that the shell keeps out of its history (`HISTCONTROL=ignoreboth`: a leading space or a repeat) is in
+  the timeline with the text `null`. On bash 4.2 (CentOS 7) the start of a command comes from the Enter key, not from a
+  mark.
+- Lines that you paste in one go into bash 5.1 or later (bracketed paste is on there) run one after the other with no
+  prompt between them. Each is a command of its own with its own text from the history. Only the last one has a status;
+  the others ended when the next began, their status is `null` (the shell says it at the prompt only). If the history
+  keeps a line out (a repeat with `HISTCONTROL=ignoredups`), that command has no text; if it holds the whole paste as one
+  entry, only the first command has that text and the others have none. If a mark of such a paste is
+  lost, the number shows it and the timeline says `gap` with the cause `a command may be missing`; the timeline goes on
+  with the numbers of the shell, and a copy of old output (a lower or equal number) changes nothing.
+- `timeline: full` is given only when the tool knows of no way in which a command could be missing. Lines that you type
+  before their prompt (a paste, a fast hand) are one such way on a host without `C` marks (bash before 4.4): the shell
+  reads them from its input and nothing announces them. The record then has `timeline: gap` with a `cause`, and the receipt
+  says `timeline: may be incomplete`. A line that was typed ahead and whose prompt comes is a command with its text and
+  `start_source: ahead`: its start is the end of the prompt before it, so it is not exact. An Enter that came while a command
+  ran is counted as typed ahead in such a shell even when it answered a program (a password). The first key that you press
+  after the next prompt tells the two apart: when the shell had found a line in its input it writes it to the screen again
+  with a line feed right after the prompt, so your key counts as one more line typed ahead; when no line feed came, nothing
+  was waiting and the Enters settle (Ctrl-D and every other key do the same). Nothing is guessed at the end of the session:
+  if it ends while lines that were typed ahead are still counted (an `exit` that waited, a cut connection, or a prompt
+  where you pressed no key), no command is made up for them and the record says `gap` with their number. What
+  is not seen: a key of yours that arrives between the prompt and that line feed; in a shell with `C` marks, lines typed
+  during a command whose marks then stop for good (`PS1` changed in the same paste); a mark that is lost on the way (the
+  reader does not lose marks, a broken or forged stream does).
+- Control sequences of the host are not filtered yet: they act on your terminal as they do with plain `ssh`. The filter
+  comes with T3b.
+- If the disk under the store hangs (a network drive), the session hangs with it. Keep the store on a local disk.
+- `stream.raw` stops growing when less than 1 GB is free on the disk or it reaches 2 GB. The session goes on; a warning
+  in the record and the receipt (`incomplete`) say so.
+
+**A host named like a command.** `ls` and `verify` are commands only as the very first word. `shld -- ls` (or
+`shld -p 22 ls`: any option before the name works) opens a session to a host named `ls`. The same holds for `get`, `put`, `facts`,
+`diff`, `note`, `out`, `play` and `report`: `shld -- note` connects to a host named `note`.
+
 ## Not built yet
 
-Record, receipt and file transfer are planned. The options and subcommands that belong to them (`--case`,
-`--no-record`, `--facts`, `--no-facts`, `--no-filter`, `get`, `put`, `facts`, `diff`, `note`, `out`, `ls`, `play`,
-`report`, `verify`) end with `shld: NAME is not available yet` and status 2, before anything is started.
+The subcommands `get`, `put`, `facts`, `diff`, `note`, `out`, `play`, `report` and the options `--facts`, `--no-facts`
+and `--no-filter` end with `shld: NAME is not available yet` and status 2, before anything is started.
 
 ## Promises
 
-What the finished tool will do. The first line already holds for the code that exists: `shld` has no dependency but
-`libc` and opens no network connection of its own.
+What the finished tool will do. The first line already holds for the code that exists: `shld` uses four crates
+(`libc`, `serde`, `serde_json`, `sha2`) and no other, and opens no network connection of its own (the lab checks that `shld`, `shld ls` and `shld verify` make no
+socket call except on a Unix socket).
 
 - No telemetry, no account, no update check, no network except through `ssh`.
 - SSHield does not hide the session from the system operator and does not suppress the operator's logs (login, audit).
@@ -304,7 +397,7 @@ What the finished tool will do. The first line already holds for the code that e
 
 Needs Rust 1.101.0 (`rust-toolchain.toml`), `cargo-deny` and `uv`. The lab in `lab/` compares Ctrl-C, Ctrl-Z, `fg`, a job
 in the background, window resize and the terminal modes after the session with plain `ssh`, on macOS and in a Linux
-container, and runs the tool on real Linux systems in containers (`lab/hosts.py`, `lab/residue.py`, `lab/latency.py`).
+container, and runs the tool on real Linux systems in containers (`lab/hosts.py`, `lab/residue.py`, `lab/latency.py`, `lab/throughput.py`).
 How to run it: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Process: see [CONTRIBUTING.md](CONTRIBUTING.md). Agents: [AGENTS.md](AGENTS.md). License: MIT.

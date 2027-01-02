@@ -25,7 +25,10 @@ shard)
     # The file list of the shard is made inside the container; a failed list stops the step before pytest could run
     # something else. The junit count turns a test module that ends the process with exit 0 into a red step. The null
     # control of lab/tests/test_session_killed.py is the second binary.
+    # /small is a tmpfs of 3 MB for the tests of a full disk (lab/tests/test_record.py); with SHLD_REQUIRE_SMALL_DISK a
+    # test that finds none is red, not skipped.
     docker run --rm --network none -v "$PWD":/work:ro -w /work -e PYTHONDONTWRITEBYTECODE=1 \
+        --tmpfs /small:size=3m -e SHLD_SMALL_DISK=/small -e SHLD_REQUIRE_SMALL_DISK=1 \
         -e SHLD_BIN=/work/target/linux/shld -e SHARD="$spec" -e PYTEST_ARGS="${PYTEST_ARGS:-}" \
         -e SHLD_NULL_BIN=/work/target/linux-null/shld sshield-lab sh -c '
         set -eu

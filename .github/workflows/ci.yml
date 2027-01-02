@@ -48,6 +48,16 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
+      # The unit tests of a full disk need a file system of their own that is small (src/record/tests.rs, SmallDisk). On
+      # this system it is a tmpfs of 3 MB. SHLD_REQUIRE_SMALL_DISK makes a test that finds no small disk red instead of
+      # a skip that nobody reads.
+      - name: small disk
+        run: |
+          set -eu
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=3m,mode=1777 tmpfs /mnt/small
+          echo "SHLD_SMALL_DISK=/mnt/small" >> "$GITHUB_ENV"
+          echo "SHLD_REQUIRE_SMALL_DISK=1" >> "$GITHUB_ENV"
       - name: check.sh
         run: sh scripts/check.sh
 

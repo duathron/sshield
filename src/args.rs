@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
 use crate::bootstrap::{Modes, tmux_name};
+use crate::record::event::CaseName;
 
 /// What to do with a command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub enum Plan {
     PassThrough,
     /// An interactive session of our own.
     Session(Request),
+    /// `shld ls [--case NAME]`: the sessions of the store, oldest first.
+    List { case: Option<CaseName> },
+    /// `shld verify SESSION`: check one record. The word is not looked at here (a name, a beginning of one, `last`).
+    Verify { session: OsString },
 }
 
 /// The arguments of a session.
@@ -30,9 +35,14 @@ pub struct Request {
     pub host: OsString,
     /// The own options `--ir`, `--no-history` and `--tmux`.
     pub modes: Modes,
+    /// Whether the session is recorded (not with `--no-record`).
+    pub record: bool,
+    /// The case the record belongs to (`--case`, else `default`).
+    pub case: CaseName,
 }
 
-/// What the output of `ssh -G` says about a session.
+/// What the output of `ssh -G` says about a session (the tests read it; the session reads `config_verdict`).
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     PassThrough,
@@ -50,20 +60,12 @@ pub const WITHOUT_VALUE: &str = "46AaCfGgKkMNnqsTtVvXxYy";
 /// Options that make `ssh` run as it is: no session of our own can follow them.
 const PASS_THROUGH_OPTIONS: &str = "fGMNnOQSsTVW";
 /// Own options that are not built yet.
-const NOT_YET_OPTIONS: [&str; 5] = [
-    "--case",
-    "--no-record",
-    "--facts",
-    "--no-facts",
-    "--no-filter",
-];
-/// The own options of the list above that take a value.
-const OWN_WITH_VALUE: [&str; 1] = ["--case"];
+const NOT_YET_OPTIONS: [&str; 3] = ["--facts", "--no-facts", "--no-filter"];
 /// What these own options ask of the host: a session that stays with the user, which `ssh` run as it is cannot give.
 const NEEDS_SESSION: &str =
     "an interactive session on a terminal, and this command line runs plain ssh";
-const SUBCOMMANDS: [&str; 10] = [
-    "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+const SUBCOMMANDS: [&str; 8] = [
+    "get", "put", "facts", "diff", "note", "out", "play", "report",
 ];
 
 const USAGE: &str = "usage: shld [options] [user@]host [command]";
@@ -88,6 +90,9 @@ struct Scan {
     /// The word after `--tmux`; `None` when there was none (`tmux_given` says that the option was there).
     tmux: Option<OsString>,
     tmux_given: bool,
+    /// The word after each `--case`; `None` when there was none.
+    case: Vec<Option<OsString>>,
+    no_record: bool,
 }
 
 fn scan(args: &[OsString]) -> Scan {
@@ -149,9 +154,13 @@ fn long_option(s: &mut Scan, at: usize, bytes: &[u8], next: Option<&OsString>) -
         s.tmux_given = true;
         s.tmux = next.cloned();
         return usize::from(next.is_some());
+    } else if bytes == b"--no-record" {
+        s.no_record = true;
+    } else if bytes == b"--case" {
+        s.case.push(next.cloned());
+        return usize::from(next.is_some());
     } else if let Some(name) = NOT_YET_OPTIONS.iter().find(|n| n.as_bytes() == bytes) {
         s.not_yet.get_or_insert(name);
-        return usize::from(OWN_WITH_VALUE.contains(name));
     } else {
         s.unknown = true;
     }
@@ -180,6 +189,12 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
     if args.is_empty() {
         return Plan::Usage(USAGE.to_string());
     }
+    // `ls` and `verify` are commands only as the very first word; anywhere else they are a host or a command for it.
+    match args.first().and_then(|first| first.to_str()) {
+        Some("ls") => return read_list(&args[1..]),
+        Some("verify") => return read_verify(&args[1..]),
+        _ => {}
+    }
     let s = scan(args);
     if let Some(name) = s.not_yet {
         return Plan::Usage(format!("shld: {name} is not available yet"));
@@ -190,6 +205,10 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
     let no_terminal = tty.contains(&false) || term.is_none_or(|t| t.is_empty() || t == "dumb");
     let modes = match read_modes(&s) {
         Ok(modes) => modes,
+        Err(message) => return Plan::Usage(message),
+    };
+    let case = match read_case(&s) {
+        Ok(case) => case,
         Err(message) => return Plan::Usage(message),
     };
     let Some(host) = s.host else {
@@ -205,7 +224,56 @@ pub fn parse(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> Plan {
         ssh_args: s.ssh_args,
         host,
         modes,
+        record: !s.no_record,
+        case,
     })
+}
+
+const LIST_USAGE: &str = "usage: shld ls [--case NAME]";
+const VERIFY_USAGE: &str = "usage: shld verify SESSION";
+
+/// The words after `ls`: nothing, or `--case NAME`.
+fn read_list(rest: &[OsString]) -> Plan {
+    let case = |name: Option<&OsString>| match read_case_name(name.map(OsString::as_os_str)) {
+        Ok(case) => Plan::List { case: Some(case) },
+        Err(message) => Plan::Usage(message),
+    };
+    match rest {
+        [] => Plan::List { case: None },
+        [option] if option == "--case" => case(None),
+        [option, name] if option == "--case" => case(Some(name)),
+        _ => Plan::Usage(LIST_USAGE.to_string()),
+    }
+}
+
+/// The words after `verify`: exactly one, the session.
+fn read_verify(rest: &[OsString]) -> Plan {
+    match rest {
+        [session] => Plan::Verify {
+            session: session.clone(),
+        },
+        _ => Plan::Usage(VERIFY_USAGE.to_string()),
+    }
+}
+
+/// The case of the record: `--case NAME`, else `default`; or the message that refuses it.
+fn read_case(s: &Scan) -> Result<CaseName, String> {
+    match s.case.as_slice() {
+        [] => Ok(CaseName::default_case()),
+        [name] => read_case_name(name.as_deref()),
+        _ => Err("shld: --case was given twice".to_string()),
+    }
+}
+
+/// The name after `--case`, or the message that refuses it.
+fn read_case_name(name: Option<&OsStr>) -> Result<CaseName, String> {
+    match name {
+        None => Err("shld: --case needs a name".to_string()),
+        Some(name) => name.to_str().and_then(CaseName::new).ok_or_else(|| {
+            "shld: --case needs a name of letters a-z, digits, . _ and -, at most 64 characters, not starting with . _ or -"
+                .to_string()
+        }),
+    }
 }
 
 /// The own options `--ir`, `--no-history` and `--tmux` of the arguments, or the message that refuses them.
@@ -275,23 +343,56 @@ fn valid_host(name: &[u8]) -> bool {
 }
 
 /// Group 2: what the output of `ssh -G` says. A key that is not printed has its default.
+#[cfg(test)]
 pub fn read_config(output: &[u8]) -> Outcome {
-    let is =
-        |key: &[u8], values: &[&[u8]]| value_of(output, key).is_some_and(|v| values.contains(&v));
-    let stays = value_of(output, b"remotecommand").is_none_or(|v| v == b"none")
-        && value_of(output, b"sessiontype").is_none_or(|v| v == b"default")
-        && !is(b"forkafterauthentication", &[b"yes"])
-        && !is(b"stdinnull", &[b"yes"])
-        && !is(b"requesttty", &[b"no", b"false"]);
-    let escape = value_of(output, b"escapechar").map_or(Some(Some(b'~')), escape_char);
-    match (stays, escape) {
-        (true, Some(escape)) => Outcome::Session { escape },
-        _ => Outcome::PassThrough,
+    match config_verdict(output) {
+        Ok(escape) => Outcome::Session { escape },
+        Err(_) => Outcome::PassThrough,
     }
 }
 
+/// The one decision of group 2: the escape character of the session, or the reason why `ssh` runs as it is.
+pub fn config_verdict(output: &[u8]) -> Result<Option<u8>, &'static str> {
+    let is =
+        |key: &[u8], values: &[&[u8]]| value_of(output, key).is_some_and(|v| values.contains(&v));
+    if !value_of(output, b"remotecommand").is_none_or(|v| v == b"none") {
+        return Err("the configuration of ssh has a remote command");
+    }
+    if !value_of(output, b"sessiontype").is_none_or(|v| v == b"default") {
+        return Err("the configuration of ssh has another session type");
+    }
+    if is(b"forkafterauthentication", &[b"yes"]) {
+        return Err("the configuration of ssh forks after the login");
+    }
+    if is(b"stdinnull", &[b"yes"]) {
+        return Err("the configuration of ssh closes the input");
+    }
+    if is(b"requesttty", &[b"no", b"false"]) {
+        return Err("the configuration of ssh asks for no terminal");
+    }
+    value_of(output, b"escapechar")
+        .map_or(Some(Some(b'~')), escape_char)
+        .ok_or("the escape character of ssh is not understood")
+}
+
+/// What the tool says when `ssh -G` failed and the session is not made.
+pub const CONFIG_FAILED: &str = "ssh could not read its configuration";
+
+/// For `--plain`: whether this command line would have been a session without it (the only reason it is not).
+pub fn plain_only(args: &[OsString], tty: [bool; 3], term: Option<&OsStr>) -> bool {
+    let s = scan(args);
+    let no_terminal = tty.contains(&false) || term.is_none_or(|t| t.is_empty() || t == "dumb");
+    s.not_yet.is_none()
+        && !s.plain_at.is_empty()
+        && !s.unknown
+        && !s.command
+        && !s.group_1
+        && !no_terminal
+        && s.host.as_deref().is_some_and(|h| valid_host(h.as_bytes()))
+}
+
 /// The value of the first line `key value` (or `key` alone, with an empty value).
-fn value_of<'a>(output: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+pub fn value_of<'a>(output: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     output.split(|b| *b == b'\n').find_map(|line| {
         let rest = line.strip_prefix(key)?;
         if rest.is_empty() {
@@ -371,6 +472,8 @@ mod tests {
             ssh_args: os(ssh_args),
             host: OsString::from(host),
             modes: Modes::default(),
+            record: true,
+            case: CaseName::default_case(),
         })
     }
 
@@ -660,7 +763,7 @@ mod tests {
 
     #[test]
     fn an_option_that_is_not_built_yet_ends_with_a_message_before_anything_is_started() {
-        for name in ["--no-record", "--facts", "--no-facts", "--no-filter"] {
+        for name in ["--facts", "--no-facts", "--no-filter"] {
             let message = format!("shld: {name} is not available yet");
             assert_eq!(plan(&[name, "web01"]), usage(&message), "{name}");
             assert_eq!(
@@ -673,17 +776,86 @@ mod tests {
             assert_eq!(plan(&["-N", name, "web01"]), usage(&message), "{name}");
             assert_eq!(plan(&["--version", name]), usage(&message), "{name}");
         }
-        {
-            let name = "--case";
-            let message = format!("shld: {name} is not available yet");
-            assert_eq!(plan(&[name, "acme", "web01"]), usage(&message), "{name}");
-            assert_eq!(plan(&[name]), usage(&message), "{name}");
+    }
+
+    fn recorded(case: &str, record: bool) -> Plan {
+        Plan::Session(Request {
+            ssh_args: vec![],
+            host: OsString::from("web01"),
+            modes: Modes::default(),
+            record,
+            case: CaseName::new(case).unwrap(),
+        })
+    }
+
+    #[test]
+    fn case_and_no_record_are_read_before_the_host() {
+        assert_eq!(plan(&["web01"]), recorded("default", true));
+        assert_eq!(
+            plan(&["--case", "acme-0142", "web01"]),
+            recorded("acme-0142", true)
+        );
+        assert_eq!(plan(&["--no-record", "web01"]), recorded("default", false));
+        assert_eq!(
+            plan(&["--no-record", "--case", "x", "web01"]),
+            recorded("x", false)
+        );
+        // The value is the next word, whatever it looks like: a name that does not fit is refused, not skipped.
+        assert_eq!(plan(&["--case", "--plain", "web01"]), usage(CASE_RULE));
+        // Null control: after the host they belong to the command or to `ssh`.
+        assert_eq!(plan(&["web01", "--no-record"]), Plan::PassThrough);
+        assert_eq!(plan(&["web01", "--case", "x"]), Plan::PassThrough);
+    }
+
+    const CASE_RULE: &str = "shld: --case needs a name of letters a-z, digits, . _ and -, at most 64 characters, not starting with . _ or -";
+
+    #[test]
+    fn a_case_name_that_does_not_fit_is_refused_before_anything_is_started() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "A",
+            "a/b",
+            "..",
+            ".x",
+            "-x",
+            "_x",
+            "a b",
+            "ä",
+            long.as_str(),
+        ] {
+            assert_eq!(plan(&["--case", bad, "web01"]), usage(CASE_RULE), "{bad:?}");
             assert_eq!(
-                plan(&["--plain", name, "x", "web01", "ls"]),
-                usage(&message),
-                "{name}"
+                plan(&["--plain", "--case", bad, "web01", "ls"]),
+                usage(CASE_RULE),
+                "{bad:?}"
             );
         }
+        assert_eq!(plan(&["--case"]), usage("shld: --case needs a name"));
+        assert_eq!(
+            plan(&["--case", "a", "--case", "b", "web01"]),
+            usage("shld: --case was given twice")
+        );
+        assert_eq!(
+            plan(&["--case", "a", "--case"]),
+            usage("shld: --case was given twice")
+        );
+        // A name with a byte that is not UTF-8 does not fit either.
+        let raw = vec![
+            OsString::from("--case"),
+            OsString::from_vec(vec![0xff]),
+            OsString::from("web01"),
+        ];
+        assert_eq!(
+            parse(&raw, TTY, Some(OsStr::new("xterm"))),
+            usage(CASE_RULE)
+        );
+        // Null control: the longest good name is taken.
+        let longest = "a".repeat(64);
+        assert_eq!(
+            plan(&["--case", &longest, "web01"]),
+            recorded(&longest, true)
+        );
     }
 
     #[test]
@@ -704,7 +876,7 @@ mod tests {
     #[test]
     fn a_subcommand_counts_only_as_the_very_first_argument() {
         for name in [
-            "get", "put", "facts", "diff", "note", "out", "ls", "play", "report", "verify",
+            "get", "put", "facts", "diff", "note", "out", "play", "report",
         ] {
             let message = format!("shld: {name} is not available yet");
             assert_eq!(plan(&[name]), usage(&message), "{name}");
@@ -721,6 +893,202 @@ mod tests {
         assert_eq!(plan(&["GET"]), session(&[], "GET"));
     }
 
+    fn list(case: Option<&str>) -> Plan {
+        Plan::List {
+            case: case.map(|name| CaseName::new(name).unwrap()),
+        }
+    }
+
+    fn verify(session: &str) -> Plan {
+        Plan::Verify {
+            session: OsString::from(session),
+        }
+    }
+
+    #[test]
+    fn ls_lists_all_cases_or_one() {
+        assert_eq!(plan(&["ls"]), list(None));
+        assert_eq!(
+            plan(&["ls", "--case", "acme-0142"]),
+            list(Some("acme-0142"))
+        );
+        // Null control: a name that fits is taken as it is, one that does not is refused with the reason of `--case`.
+        let bad = "shld: --case needs a name of letters a-z, digits, . _ and -, at most 64 characters, not starting with . _ or -";
+        for name in ["Acme", "a/b", "", "-x", ".x", "a b", &"a".repeat(65)] {
+            assert_eq!(plan(&["ls", "--case", name]), usage(bad), "{name:?}");
+        }
+        assert_eq!(plan(&["ls", "--case"]), usage("shld: --case needs a name"));
+        assert_eq!(
+            plan(&["ls", "--case", "a", "b"]),
+            usage("usage: shld ls [--case NAME]")
+        );
+        for words in [
+            vec!["ls", "acme"],
+            vec!["ls", "--case=acme"],
+            vec!["ls", "--plain"],
+            vec!["ls", "-v"],
+            vec!["ls", "web01"],
+            vec!["ls", "--", "--case", "a"],
+        ] {
+            assert_eq!(
+                plan(&words),
+                usage("usage: shld ls [--case NAME]"),
+                "{words:?}"
+            );
+        }
+        // The same name in the case of a session is the same rule.
+        assert_eq!(
+            plan(&["--case", "Acme", "web01"]),
+            usage(bad),
+            "one rule for `ls --case` and a session"
+        );
+    }
+
+    #[test]
+    fn an_option_that_is_not_case_before_a_name_is_no_case_filter() {
+        let usage_text = "usage: shld ls [--case NAME]";
+        for words in [
+            vec!["ls", "--bogus", "x"],
+            vec!["ls", "--bogus", "acme"],
+            vec!["ls", "-case", "acme"],
+            vec!["ls", "--Case", "acme"],
+            vec!["ls", "--cas", "acme"],
+            vec!["ls", "--case-", "acme"],
+            vec!["ls", "--bogus"],
+        ] {
+            assert_eq!(plan(&words), usage(usage_text), "{words:?}");
+        }
+        // Null control: the same shape with the right option is a case filter.
+        assert_eq!(plan(&["ls", "--case", "x"]), list(Some("x")));
+    }
+
+    /// `--plain` is only what makes this command line no session: every other reason has its own row, the rest of the
+    /// line is as good as it gets (a host, a terminal, no command, no option that runs `ssh` itself).
+    #[test]
+    fn plain_only_is_true_only_when_the_option_is_the_one_reason_for_plain_ssh() {
+        let xterm = Some(OsStr::new("xterm"));
+        let only = |words: &[&str], tty: [bool; 3], term: Option<&OsStr>| {
+            plain_only(&os(words), tty, term)
+        };
+        assert!(only(&["--plain", "web01"], TTY, xterm));
+        assert!(only(&["-p", "22", "--plain", "user@web01"], TTY, xterm));
+        // the terminal
+        for term in [Some(OsStr::new("dumb")), Some(OsStr::new("")), None] {
+            assert!(!only(&["--plain", "web01"], TTY, term), "{term:?}");
+        }
+        for tty in [
+            [false, true, true],
+            [true, false, true],
+            [true, true, false],
+            [false; 3],
+        ] {
+            assert!(!only(&["--plain", "web01"], tty, xterm), "{tty:?}");
+        }
+        // the command line
+        for (why, words) in [
+            ("no --plain", vec!["web01"]),
+            ("no --plain, with an option", vec!["-p", "22", "web01"]),
+            (
+                "an option that is not known",
+                vec!["--plain", "--bogus", "web01"],
+            ),
+            ("a command for the host", vec!["--plain", "web01", "ls"]),
+            (
+                "what follows the host is a command",
+                vec!["web01", "--plain"],
+            ),
+            (
+                "an option that runs ssh itself",
+                vec!["--plain", "-N", "web01"],
+            ),
+            (
+                "an option that runs ssh itself",
+                vec!["--plain", "-W", "x:1", "web01"],
+            ),
+            (
+                "an option of ours that is not there yet",
+                vec!["--plain", "--facts", "web01"],
+            ),
+            ("no host", vec!["--plain"]),
+            ("a host that is not one", vec!["--plain", "we$b01"]),
+            (
+                "a host that starts with a dash",
+                vec!["--plain", "--", "-web01"],
+            ),
+        ] {
+            assert!(!only(&words, TTY, xterm), "{why}: {words:?}");
+        }
+    }
+
+    #[test]
+    fn verify_takes_one_word_and_does_not_read_it() {
+        assert_eq!(plan(&["verify", "last"]), verify("last"));
+        assert_eq!(
+            plan(&["verify", "20270101T101500Z-web01-7f3a"]),
+            verify("20270101T101500Z-web01-7f3a")
+        );
+        // What the word is, is the business of the code that looks for the session.
+        assert_eq!(plan(&["verify", "../x"]), verify("../x"));
+        assert_eq!(plan(&["verify", "-x"]), verify("-x"));
+        assert_eq!(plan(&["verify", ""]), verify(""));
+        assert_eq!(plan(&["verify"]), usage("usage: shld verify SESSION"));
+        assert_eq!(
+            plan(&["verify", "a", "b"]),
+            usage("usage: shld verify SESSION")
+        );
+    }
+
+    #[test]
+    fn ls_and_verify_are_a_host_anywhere_but_the_first_word() {
+        for name in ["ls", "verify"] {
+            assert_eq!(plan(&["--", name]), session(&[], name), "{name}");
+            assert_eq!(
+                plan(&["-p", "22", name]),
+                session(&["-p", "22"], name),
+                "{name}"
+            );
+            assert_eq!(
+                plan(&["-l", "x", name]),
+                session(&["-l", "x"], name),
+                "{name}"
+            );
+            assert_eq!(plan(&["web01", name]), Plan::PassThrough, "{name}");
+            assert_eq!(plan(&["--plain", name]), Plan::PassThrough, "{name}");
+            assert_eq!(
+                plan(&["--no-record", name]),
+                recorded_on(name, false),
+                "{name}"
+            );
+            // Other case and other spelling: a host.
+            let upper = name.to_uppercase();
+            assert_eq!(plan(&[&upper]), session(&[], &upper), "{upper}");
+            assert_eq!(
+                plan(&[&format!("{name}x")]),
+                session(&[], &format!("{name}x"))
+            );
+        }
+        assert_eq!(
+            plan(&["--case", "acme", "ls"]),
+            Plan::Session(Request {
+                ssh_args: vec![],
+                host: OsString::from("ls"),
+                modes: Modes::default(),
+                record: true,
+                case: CaseName::new("acme").unwrap(),
+            })
+        );
+    }
+
+    fn recorded_on(host: &str, record: bool) -> Plan {
+        Plan::Session(Request {
+            ssh_args: vec![],
+            host: OsString::from(host),
+            modes: Modes::default(),
+            record,
+            case: CaseName::default_case(),
+        })
+    }
+
     #[test]
     fn any_other_long_option_passes_through() {
         assert_eq!(plan(&["--frobnicate", "web01"]), Plan::PassThrough);
@@ -729,9 +1097,10 @@ mod tests {
         assert_eq!(plan(&["--help"]), Plan::PassThrough);
         // Own options are checked first, wherever the unknown one is.
         assert_eq!(
-            plan(&["--frobnicate", "--case", "x"]),
-            usage("shld: --case is not available yet")
+            plan(&["--frobnicate", "--facts"]),
+            usage("shld: --facts is not available yet")
         );
+        assert_eq!(plan(&["--frobnicate", "--case", "x"]), Plan::PassThrough);
     }
 
     #[test]
@@ -896,10 +1265,12 @@ mod tests {
 
     #[test]
     fn own_options_win_over_the_terminal_check() {
-        let words = os(&["--case", "x", "web01"]);
+        let words = os(&["--case", "X", "web01"]);
+        assert_eq!(parse(&words, [false; 3], None), usage(CASE_RULE));
+        let words = os(&["--facts", "web01"]);
         assert_eq!(
             parse(&words, [false; 3], None),
-            usage("shld: --case is not available yet")
+            usage("shld: --facts is not available yet")
         );
         assert_eq!(parse(&os(&["--version"]), [false; 3], None), Plan::Version);
     }
@@ -918,6 +1289,8 @@ mod tests {
                 no_history,
                 tmux: tmux.map(str::to_string),
             },
+            record: true,
+            case: CaseName::default_case(),
         })
     }
 
@@ -945,6 +1318,8 @@ mod tests {
                     no_history: true,
                     tmux: None
                 },
+                record: true,
+                case: CaseName::default_case(),
             })
         );
         // Null control: without them the modes are all off.

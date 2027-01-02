@@ -48,6 +48,9 @@ pub enum Ending {
 /// all its output is on the terminal; the terminal is back in the mode it was in before. If the tool was asked to end
 /// by SIGTERM, SIGHUP, SIGINT or SIGQUIT, the result is that signal, whatever `ssh` did.
 ///
+/// `record` are descriptors of the caller that the monitor (a copy of this process that never executes anything) must
+/// not keep: it closes them first thing, so that the last copy of each is in the main process and dies with it.
+///
 /// `on_death` is a program to run (`argv[0]` as it stands, standard streams on `/dev/null`, at most `DEATH_LIMIT` seconds)
 /// if this process is gone without having said goodbye. `None`: nothing is run.
 pub fn run(
@@ -55,6 +58,7 @@ pub fn run(
     term_name: &str,
     escape: Option<u8>,
     on_death: Option<&[CString]>,
+    record: &[sys::Fd],
     hook: &mut dyn Hook,
 ) -> io::Result<Ending> {
     let mut env = environment();
@@ -121,6 +125,7 @@ pub fn run(
             slave: slave.as_raw_fd(),
             ev_w: ev_w.as_raw_fd(),
             ack_r: ack_r.as_raw_fd(),
+            record,
             exec: &exec,
             death: death.as_ref().map(|(exec, null)| (exec, null.as_raw_fd())),
             original: &wiring.original,
@@ -177,6 +182,8 @@ struct Child<'a> {
     slave: sys::Fd,
     ev_w: sys::Fd,
     ack_r: sys::Fd,
+    /// Files of the caller that the monitor closes at once (the lock on the record dies with the last copy).
+    record: &'a [sys::Fd],
     exec: &'a sys::Exec,
     /// What to run if the main process is gone without goodbye, and `/dev/null` for its standard streams.
     death: Option<(&'a sys::Exec, sys::Fd)>,
@@ -269,6 +276,12 @@ fn monitor_body(c: &Child) -> i32 {
     for fd in [c.master, c.ev_r, c.ack_w, c.wake_r, c.wake_w] {
         sys::close(fd);
     }
+    // The record of the session is the main process's alone. The lock on `events.jsonl` ends with the last copy of its
+    // descriptor: a monitor that kept one would show a killed tool as "running" for as long as it lives. (The lock in
+    // the runtime directory it keeps on purpose.)
+    for fd in c.record {
+        sys::close(*fd);
+    }
     for sig in CAUGHT {
         let _ = sys::set_default(sig);
     }
@@ -360,6 +373,7 @@ fn ssh_process(c: &Child) -> ! {
     c.original.restore_all();
     let _ = sys::restore(sys::SIGTTOU, &c.original.ttou);
     let _ = sys::set_default(sys::SIGPIPE);
+    sys::give_back_sigchld();
     // The mask of the caller, but a hang-up must reach this `ssh` (see `without_sighup`).
     if sys::set_mask(&sys::without_sighup(c.mask)).is_err() {
         sys::exit_now(126);
@@ -1295,7 +1309,7 @@ mod tests {
             }
             KILLED.store(sys::SIGTERM, Ordering::SeqCst);
             let argv = [CString::new("/bin/true").unwrap_or_default()];
-            let ended = run(&argv, "xterm", None, None, &mut Passthrough);
+            let ended = run(&argv, "xterm", None, None, &[], &mut Passthrough);
             let back = |sig| sys::disposition(sig).is_ok_and(|d| d.is_default());
             matches!(ended, Ok(Ending::Signal(sys::SIGTERM)))
                 && WAKE_FD.load(Ordering::SeqCst) == -1
@@ -2061,7 +2075,7 @@ mod tests {
                 return false;
             }
             let argv = [CString::new("/bin/true").unwrap_or_default()];
-            run(&argv, "xterm", None, None, &mut Passthrough)
+            run(&argv, "xterm", None, None, &[], &mut Passthrough)
                 .err()
                 .is_some_and(|e| e.to_string() == "standard input is not a terminal")
         }));

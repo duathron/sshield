@@ -83,7 +83,7 @@ def run_on_terminal(args: list[str], env: dict[str, str]) -> tuple[int, bytes]:
 
 def kind(call: str) -> str:
     words = f" {call} "
-    for flag, name in ((" -G ", "config"), (" -M ", "master"), (" -O ", "control")):
+    for flag, name in ((" -G ", "config"), (" -V ", "version"), (" -M ", "master"), (" -O ", "control")):
         if flag in words:
             return name
     return "session"
@@ -95,11 +95,12 @@ def test_session_through_entry_point(tmp_path: Path) -> None:
     code, out = run_on_terminal(["web01"], env)
     calls = log.read_text().splitlines()
     assert (code, b"STAND-IN-SESSION" in out) == (SESSION_STATUS, True), (code, out, calls)
-    assert [kind(c) for c in calls] == ["config", "master", "control", "session", "control"], calls
-    assert calls[0] == "-G -- web01"
-    assert " -O check -- shld" in calls[2] and " -O exit -- shld" in calls[4]
-    assert calls[3].startswith("-S ") and " -t -- web01 exec sh -c '" in calls[3] and "-o ControlMaster=no" in calls[3]
-    socket = Path(calls[1].split(" -S ")[1].split()[0])
+    # `-V` is the record asking for the version of `ssh`, once, before the login
+    assert [kind(c) for c in calls] == ["config", "version", "master", "control", "session", "control"], calls
+    assert calls[0] == "-G -- web01" and calls[1] == "-V"
+    assert " -O check -- shld" in calls[3] and " -O exit -- shld" in calls[5]
+    assert calls[4].startswith("-S ") and " -t -- web01 exec sh -c '" in calls[4] and "-o ControlMaster=no" in calls[4]
+    socket = Path(calls[2].split(" -S ")[1].split()[0])
     assert not socket.exists() and not socket.parent.exists(), "the shared connection and its directory are gone"
 
 

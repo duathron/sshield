@@ -48,7 +48,9 @@ def typed(tmp_path: Path) -> list[str]:
 
 def started(s: Session, tmp_path: Path) -> None:
     """The tool has run the login and started the session: from here on the keyboard is read by the tool."""
-    assert wait_for(lambda: (tmp_path / "session-command").exists(), 10), s.received
+    # The terminal is read meanwhile: the tool writes a line first and then sets the terminal "after the output is
+    # written", which on macOS waits for a reader.
+    assert wait_for(lambda: (s.pump(0.02), (tmp_path / "session-command").exists())[1], 10), s.received
 
 
 def hexed(data: bytes) -> list[str]:

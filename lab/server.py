@@ -314,7 +314,7 @@ def lab(
     owned = _Owned()
     try:
         with _signals_deferred():
-            owned.dir = Path(tempfile.mkdtemp(prefix="shl-", dir="/tmp"))  # noqa: S108  # short path: control sockets have a limit
+            owned.dir = Path(tempfile.mkdtemp(prefix=os.environ.get("SHL_LAB_PREFIX", "shl-"), dir="/tmp"))  # noqa: S108  # short path: control sockets have a limit
         owned.dir.chmod(0o700)
         passphrase = secrets.token_hex(8)
         _make_keys(owned.dir, passphrase)

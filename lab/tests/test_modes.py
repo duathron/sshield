@@ -1028,8 +1028,9 @@ def test_with_ir_and_no_history_together_the_file_stays_untouched_and_the_lines_
 
 def test_with_no_history_no_variable_of_the_start_file_of_the_tool_is_left_when_the_session_is_up():
     with session(case_for("--no-history"), files={".bash_history": HISTORY}, env=NO_HISTFILE) as s:
-        # `part` and `ph` stay: the function `shsu` builds the part of the second shell from them.
-        kept = "__shld_(u|h|sp|bad|m|ir|nh|tmux|part|ph)"
+        # `part` and `ph` stay: the function `shsu` builds the part of the second shell from them. `nr` is the number of
+        # the last prompt, for the mark of the start of a command.
+        kept = "__shld_(u|h|sp|bad|m|ir|nh|nr|tmux|part|ph)"
         assert rc.value(s.host, f"$(compgen -v __shld | grep -v -x -E '{kept}' | head -n 1)") == ""
         leave(s.host)
 

@@ -29,7 +29,18 @@ RC = Path(__file__).resolve().parents[2] / "src" / "bootstrap" / "rc.bash"
 
 # The names that bash or the host defines and that the rc assigns on purpose. IFS only for the `read` of the motd,
 # before any start file of the host runs; an assignment after them is caught by the rows `readonly-IFS-...` below.
-EXCEPTIONS = {"PS1", "PROMPT_COMMAND", "HISTFILE", "HISTSIZE", "HISTFILESIZE", "IFS", "LC_ALL"}
+EXCEPTIONS = {
+    "PS1",
+    "PS0",
+    "PS2",
+    "PROMPT_COMMAND",
+    "HISTFILE",
+    "HISTSIZE",
+    "HISTFILESIZE",
+    "HISTTIMEFORMAT",
+    "IFS",
+    "LC_ALL",
+}
 
 _ASSIGN = re.compile(r"(?<![\w$\-\[{/.~])([A-Za-z_]\w*)\+?=(?![=~])")
 _ALIAS = re.compile(r"\balias\s+[\w.-]+=")
@@ -141,6 +152,12 @@ ROWS: dict[str, tuple[str, bool]] = {
 }
 
 
+def unmarked(raw: bytes) -> bytes:
+    """`raw` without the marks (OSC 133, OSC 7711): they show nothing, and the mark `D` holds the directory as the
+    host wrote it (`printf %q`); what the user sees is the prompt."""
+    return re.sub(rb"\x1b\](?:133|7711);[^\x07]*\x07", b"", raw)
+
+
 def bytewise(name: str) -> str:
     """What a host in the C locale shows for a name: a `?` for each byte that is not ASCII."""
     return "".join(c if c.isascii() else "?" * len(c.encode()) for c in name)
@@ -161,7 +178,7 @@ def check_row(s, why: str, umlaut_kept: bool, signs: str = "╭─╰─❯", c_
     assert b"readonly" not in out, (why, out)
     assert b"HOST" not in out, (why, out)
     for raw_bad in (b"\xe2\x80\xae", b"\xe2\x81\xa0", b"\xef\xbb\xbf"):
-        assert raw_bad not in out, (why, raw_bad, out)
+        assert raw_bad not in unmarked(out), (why, raw_bad, out)
     path = f"{real(s.run)}/names/bad-{bytewise(BAD) if c_locale else BAD_SHOWN}"
     assert prompt_of(out)[0][-1] == (path, TRUE["path"]), (why, prompt_of(out))
     out = ask_raw(s.host, f"cd {s.run}/names/umlaut-*")
@@ -235,7 +252,7 @@ def test_a_host_that_has_no_user_and_no_host_name_shows_a_question_mark_for_each
 
 # What stays in the shell of the user when the start is over: the prompt reads these (`__shld_bad`, `__shld_u`,
 # `__shld_h`, `__shld_sp`), the rest are the values of the payload.
-LEFT = "__shld_bad __shld_h __shld_ir __shld_m __shld_nh __shld_part __shld_ph __shld_sp __shld_tmux __shld_u"
+LEFT = "__shld_bad __shld_h __shld_ir __shld_m __shld_nh __shld_nr __shld_part __shld_ph __shld_sp __shld_tmux __shld_u"
 
 
 def names_left(s) -> str:
@@ -297,7 +314,7 @@ def test_a_file_in_the_directory_named_like_a_listed_character_does_not_turn_the
                 assert sys.platform == "darwin", char
         out = ask_raw(s.host, f"cd {s.run}/names/hold-*")
         for raw_bad in (b"\xe2\x80\xae", b"\xe2\x81\xa0", b"\xef\xbb\xbf"):
-            assert raw_bad not in out, (raw_bad, out)
+            assert raw_bad not in unmarked(out), (raw_bad, out)
         assert prompt_of(out)[0][-1] == (f"{real(s.run)}/names/hold-{BAD_SHOWN}", TRUE["path"]), prompt_of(out)
         leave(s.host)
 

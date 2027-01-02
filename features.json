@@ -22,10 +22,10 @@
   },
   {
     "id": "F004",
-    "title": "T3: record: raw data, timeline, clock, notices, receipt, seal, ls, verify, note, changed-host-key notice",
+    "title": "T3a: record: raw data, timeline, receipt, seal, ls, verify",
     "tier": "HIGH",
     "status": "failing",
-    "smoke_test": null
+    "smoke_test": "tests/test_smoke_record.py::test_a_session_ends_with_a_receipt_and_its_record_is_listed_and_verified"
   },
   {
     "id": "F005",
@@ -58,6 +58,41 @@
   {
     "id": "F009",
     "title": "T8: README, manual, Homebrew tap, .deb, first release",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F010",
+    "title": "T3b: filter for control sequences of the host, terminal modes",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F011",
+    "title": "T3c: helper channel, clock check, leftover processes",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F012",
+    "title": "T3d: host key and cases: changed-host-key notice, binding of a case to host keys",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F013",
+    "title": "T3e: note: notes in the timeline",
+    "tier": "HIGH",
+    "status": "failing",
+    "smoke_test": null
+  },
+  {
+    "id": "F014",
+    "title": "T3f: screen text, messages in the session, configuration file",
     "tier": "HIGH",
     "status": "failing",
     "smoke_test": null
