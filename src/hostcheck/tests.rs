@@ -8,6 +8,8 @@ use serde_json::Value;
 
 const FP1: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const FP2: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+const FP3: &str = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+const FP4: &str = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
 const VERSION: &str = "OpenSSH_9.9p1, OpenSSL 3.0.0";
 const CONFIG: &[u8] = b"user lab\nhostname web01\nport 22\nknownhostscommand none\n";
 
@@ -17,6 +19,8 @@ struct Fake {
     told: Vec<String>,
     asked: Vec<String>,
     answers: VecDeque<bool>,
+    /// What another session does while a question is open: called with the number of the question (from 1).
+    meanwhile: Option<Box<dyn FnMut(usize)>>,
 }
 
 impl Fake {
@@ -35,6 +39,10 @@ impl Console for Fake {
 
     fn ask(&mut self, question: &str) -> bool {
         self.asked.push(question.to_string());
+        let number = self.asked.len();
+        if let Some(meanwhile) = self.meanwhile.as_mut() {
+            meanwhile(number);
+        }
         self.answers.pop_front().unwrap_or(false)
     }
 }
@@ -595,4 +603,150 @@ fn an_input_that_ends_or_runs_on_is_no_answer() {
 fn the_texts_of_the_end_say_what_was_declined() {
     assert_eq!(KEY_DECLINED, "host key not confirmed");
     assert_eq!(CASE_DECLINED, "case not confirmed");
+}
+
+// --- a case that another session changes while a question is open
+
+/// A second session of the same store: it writes `print` for web01, confirmed (it has its own yes).
+fn other_session(rig: &Rig, name: &str, print: &'static str) -> Box<dyn FnMut(usize)> {
+    let store = rig.store.clone();
+    let name = name.to_string();
+    Box::new(move |_| {
+        Cases::new(&store)
+            .learn(
+                &case(&name),
+                "web01",
+                &key("ssh-ed25519", print),
+                at(2_000),
+                true,
+            )
+            .unwrap();
+    })
+}
+
+fn stored(rig: &Rig, name: &str) -> String {
+    let file = Cases::new(&rig.store).read(&case(name)).unwrap().unwrap();
+    file.hosts["web01"]["ssh-ed25519"].fingerprint.clone()
+}
+
+#[test]
+fn a_yes_to_the_question_about_another_case_does_not_cover_a_key_that_another_session_stored_meanwhile()
+ {
+    let rig = Rig::new();
+    rig.remembered("acme", "web09", &key("ssh-ed25519", FP1));
+    rig.folder("beta");
+    offer(&rig, "ssh-ed25519", FP1, "web01");
+    let mut recorder = rig.recorder("beta");
+    let mut console = Fake::saying(&[true, false]);
+    console.meanwhile = Some(other_session(&rig, "beta", FP3));
+    let done = rig.run("beta", Some(&mut recorder), true, &mut console);
+    // the first question was about the other case; then the decision was made again: K3 became K1, and the answer is no
+    assert_eq!(done.stop, Some(KEY_DECLINED), "{:?}", console.asked);
+    assert_eq!(console.asked.len(), 2, "{:?}", console.asked);
+    assert!(
+        console.asked[1].starts_with("Continue?"),
+        "{:?}",
+        console.asked
+    );
+    assert_eq!(
+        stored(&rig, "beta"),
+        FP3,
+        "what the session wrote is not replaced"
+    );
+    let states: Vec<String> = events(&recorder)
+        .iter()
+        .map(|e| e["state"].to_string())
+        .collect();
+    assert_eq!(states, ["\"new\"", "\"changed\""]);
+    assert!(
+        console
+            .told
+            .iter()
+            .any(|t| t.contains("changed while the question was open")),
+        "{:?}",
+        console.told
+    );
+}
+
+#[test]
+fn a_yes_to_a_changed_key_does_not_replace_a_third_key_that_appeared_meanwhile() {
+    let rig = Rig::new();
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "web01");
+    // no: the file keeps what the other session wrote
+    let mut recorder = rig.recorder("acme");
+    let mut console = Fake::saying(&[true, false]);
+    console.meanwhile = Some(other_session(&rig, "acme", FP3));
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, Some(KEY_DECLINED));
+    assert_eq!(console.asked.len(), 2);
+    assert_eq!(stored(&rig, "acme"), FP3);
+    // null control: the yes to the second question is a yes to what was shown, and the key is stored
+    let rig = Rig::new();
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "web01");
+    let mut recorder = rig.recorder("acme");
+    let mut console = Fake::saying(&[true, true]);
+    console.meanwhile = Some(other_session(&rig, "acme", FP3));
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, None);
+    assert_eq!(stored(&rig, "acme"), FP2);
+    assert_eq!(events(&recorder).len(), 2);
+}
+
+#[test]
+fn a_case_that_keeps_changing_under_the_question_counts_as_no_after_three_rounds() {
+    let rig = Rig::new();
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "web01");
+    let mut recorder = rig.recorder("acme");
+    let mut console = Fake::saying(&[true, true, true, true]);
+    let store = rig.store.clone();
+    let prints = [FP3, FP4, FP1, FP3];
+    console.meanwhile = Some(Box::new(move |n| {
+        Cases::new(&store)
+            .learn(
+                &case("acme"),
+                "web01",
+                &key("ssh-ed25519", prints[n - 1]),
+                at(2_000 + n as u64),
+                true,
+            )
+            .unwrap();
+    }));
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, Some(KEY_DECLINED));
+    assert_eq!(console.asked.len(), 3, "{:?}", console.asked);
+    assert_eq!(events(&recorder).len(), 3);
+    assert_eq!(
+        stored(&rig, "acme"),
+        FP1,
+        "the last write of the other session, nothing of ours"
+    );
+}
+
+#[test]
+fn without_a_record_nothing_is_stored_and_there_is_only_one_round() {
+    let rig = Rig::new();
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "web01");
+    let mut console = Fake::saying(&[true, true]);
+    console.meanwhile = Some(other_session(&rig, "acme", FP3));
+    let done = rig.run("acme", None, true, &mut console);
+    assert_eq!(done.stop, None);
+    assert_eq!(console.asked.len(), 1);
+    assert_eq!(stored(&rig, "acme"), FP3);
+}
+
+#[test]
+fn a_changed_case_gives_a_second_host_key_event_with_the_new_state() {
+    let rig = Rig::new();
+    rig.remembered("acme", "web01", &key("ssh-ed25519", FP1));
+    offer(&rig, "ssh-ed25519", FP2, "web01");
+    let mut recorder = rig.recorder("acme");
+    let mut console = Fake::saying(&[true, true]);
+    console.meanwhile = Some(other_session(&rig, "acme", FP3));
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, None);
+    assert_eq!(events(&recorder).len(), 2);
 }

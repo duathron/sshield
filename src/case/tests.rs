@@ -1244,6 +1244,7 @@ fn a_lock_that_another_session_holds_gives_busy_after_the_wait_and_never_a_lost_
             &key("ssh-ed25519", 'A'),
             at(0),
             false,
+            None,
             Duration::from_millis(300),
         )
         .unwrap_err();
@@ -1260,6 +1261,7 @@ fn a_lock_that_another_session_holds_gives_busy_after_the_wait_and_never_a_lost_
             &key("ssh-ed25519", 'A'),
             at(0),
             false,
+            None,
             Duration::from_millis(300)
         ),
         Ok(Learned::Added)
@@ -1278,6 +1280,7 @@ fn a_lock_that_another_session_holds_gives_busy_after_the_wait_and_never_a_lost_
         &key("ssh-ed25519", 'B'),
         at(0),
         false,
+        None,
         Duration::from_secs(10),
     );
     release.join().unwrap();

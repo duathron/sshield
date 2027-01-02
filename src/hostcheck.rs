@@ -10,7 +10,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::case::{self, CaseFile, Cases, Decision, State};
+use crate::case::{self, CaseFile, Cases, Cause, Decision, State};
 use crate::hostkey::{self, Config, Offered};
 use crate::pty::{self, sys};
 use crate::record::event::{CaseName, Event, HostKey};
@@ -22,6 +22,8 @@ pub const KEY_DECLINED: &str = "host key not confirmed";
 pub const CASE_DECLINED: &str = "case not confirmed";
 /// The longest answer that is read; a longer line is a no.
 const ANSWER_MAX: usize = 256;
+/// How often the decision is made again when the case changed under an open question.
+const ROUNDS: usize = 3;
 
 /// What the login is given, made before it starts.
 pub struct Login {
@@ -158,65 +160,78 @@ pub fn after(
     }
     done.note = done.note.or_else(|| login.notice.clone());
     let cases = store.map(Cases::new);
-    let (this, others) = match (&cases, &offered) {
-        (Some(cases), Some(_)) => compare_with(cases, case, console),
-        _ => (None, Default::default()),
-    };
-    // A case file that cannot be used means no comparison: the key counts as unknown, and nothing is remembered.
-    let decision = match (&this, &offered) {
-        (Some(file), Some(_)) => case::decide(file, &others, &name, offered.as_ref()),
-        _ => Decision {
-            state: State::Unknown,
-            elsewhere: Vec::new(),
-        },
-    };
-    // A login that failed and showed no key has nothing to record.
-    if let Some(recorder) = recorder.as_deref_mut()
-        && (succeeded || offered.is_some())
-    {
-        let at = recorder.now();
-        recorder.event(
-            Event::HostKey(HostKey {
-                key_type: offered.as_ref().map(|o| o.key_type.clone()),
-                fingerprint: offered.as_ref().map(|o| o.fingerprint.clone()),
-                state: decision.state.as_str().to_string(),
-            }),
-            at,
+    // The decision is made again, from the fresh file, when another session changed the case while a question was
+    // open (`Moved`); after `ROUNDS` such rounds the key counts as not confirmed, so that no session opens on a key that
+    // the user did not say yes to.
+    for _ in 0..ROUNDS {
+        let (this, others) = match (&cases, &offered) {
+            (Some(cases), Some(_)) => compare_with(cases, case, console),
+            _ => (None, Default::default()),
+        };
+        // A case file that cannot be used means no comparison: the key counts as unknown, and nothing is remembered.
+        let decision = match (&this, &offered) {
+            (Some(file), Some(_)) => case::decide(file, &others, &name, offered.as_ref()),
+            _ => Decision {
+                state: State::Unknown,
+                elsewhere: Vec::new(),
+            },
+        };
+        // A login that failed and showed no key has nothing to record.
+        if let Some(recorder) = recorder.as_deref_mut()
+            && (succeeded || offered.is_some())
+        {
+            let at = recorder.now();
+            recorder.event(
+                Event::HostKey(HostKey {
+                    key_type: offered.as_ref().map(|o| o.key_type.clone()),
+                    fingerprint: offered.as_ref().map(|o| o.fingerprint.clone()),
+                    state: decision.state.as_str().to_string(),
+                }),
+                at,
+            );
+        }
+        let Some(offered) = offered.as_ref() else {
+            return done;
+        };
+        if let Some(text) = case::explanation(&name, &decision, offered) {
+            console.tell(&text);
+        }
+        let Some(this) = this.filter(|_| succeeded) else {
+            return done;
+        };
+        let differs = matches!(
+            decision.state,
+            State::Changed { .. } | State::OtherType { .. }
         );
-    }
-    let Some(offered) = offered else {
-        return done;
-    };
-    if let Some(text) = case::explanation(&name, &decision, &offered) {
-        console.tell(&text);
-    }
-    if !succeeded || this.is_none() {
-        return done;
-    }
-    let differs = matches!(
-        decision.state,
-        State::Changed { .. } | State::OtherType { .. }
-    );
-    if differs {
-        done.asked = true;
-        if !console.ask("Continue? [y/N] ") {
-            done.stop = Some(KEY_DECLINED);
+        if differs {
+            done.asked = true;
+            if !console.ask("Continue? [y/N] ") {
+                done.stop = Some(KEY_DECLINED);
+                return done;
+            }
+        }
+        if let Some(question) = case::binding_question(&name, &decision, case) {
+            done.asked = true;
+            if !console.ask(&format!("{question} ")) {
+                done.stop = Some(CASE_DECLINED);
+                return done;
+            }
+        }
+        let (true, Some(cases)) = (recorder.is_some(), &cases) else {
             return done;
+        };
+        let shown = case::shown(&this, &name);
+        match cases.learn_as(case, &name, offered, SystemTime::now(), differs, &shown) {
+            Ok(_) => return done,
+            Err(error) => {
+                console.tell(&error.to_string());
+                if error.cause != Cause::Moved {
+                    return done;
+                }
+            }
         }
     }
-    if let Some(question) = case::binding_question(&name, &decision, case) {
-        done.asked = true;
-        if !console.ask(&format!("{question} ")) {
-            done.stop = Some(CASE_DECLINED);
-            return done;
-        }
-    }
-    if recorder.is_some()
-        && let Some(cases) = &cases
-        && let Err(error) = cases.learn(case, &name, &offered, SystemTime::now(), differs)
-    {
-        console.tell(&error.to_string());
-    }
+    done.stop = Some(KEY_DECLINED);
     done
 }
 

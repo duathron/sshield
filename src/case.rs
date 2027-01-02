@@ -200,6 +200,21 @@ pub fn decide(
     Decision { state, elsewhere }
 }
 
+/// The keys of a host as a decision sees them: key type and fingerprint. What a yes of the user covers.
+pub type Shown = BTreeMap<String, String>;
+
+pub fn shown(file: &CaseFile, host: &str) -> Shown {
+    file.hosts
+        .get(&host.to_ascii_lowercase())
+        .map(|types| {
+            types
+                .iter()
+                .map(|(key_type, seen)| (key_type.clone(), seen.fingerprint.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The name under which the case holds this key (same type, same fingerprint): `host` if the case holds it under that
 /// name, else the first name in order. The key belongs to the case whatever the host is called.
 fn holder<'a>(file: &'a CaseFile, host: &str, offered: &Offered) -> Option<&'a str> {
@@ -222,6 +237,9 @@ pub enum Cause {
     Broken(String),
     /// A key that differs from the remembered one, and no yes.
     NotConfirmed,
+    /// The file holds something else than what the user was shown (another session wrote meanwhile): the yes does not
+    /// cover it, and the key is decided again.
+    Moved,
     /// Another session holds the lock for longer than the wait.
     Busy,
     /// The file would pass its size limit.
@@ -248,6 +266,9 @@ impl fmt::Display for CaseError {
             }
             Cause::NotConfirmed => format!(
                 "shld: a changed key is not stored in case {case} without a yes ({FILE_NAME} is not changed)"
+            ),
+            Cause::Moved => format!(
+                "shld: case {case} changed while the question was open; the key is decided again"
             ),
             Cause::Busy => format!(
                 "shld: {FILE_NAME} of case {case} is in use by another session; the key is not stored"
@@ -440,7 +461,24 @@ impl Cases {
 
     /// Remember the key of a host. Call it only after a login that succeeded. `confirmed` is the yes of the user to
     /// the question about a key that differs from the remembered one (a changed key, a key of another type): without
-    /// it such a key is refused and nothing is written. A file that cannot be used is never overwritten.
+    /// it such a key is refused and nothing is written. `shown` is what the decision saw of this host: a yes covers
+    /// only that. When the file holds something else under the lock (another session wrote meanwhile), nothing is
+    /// written and the answer is `Moved`; the same key already there is only refreshed. A file that cannot be used is
+    /// never overwritten.
+    pub fn learn_as(
+        &self,
+        case: &CaseName,
+        host: &str,
+        key: &Offered,
+        now: SystemTime,
+        confirmed: bool,
+        shown: &Shown,
+    ) -> Result<Learned, CaseError> {
+        self.learn_in(case, host, key, now, confirmed, Some(shown), LOCK_WAIT)
+    }
+
+    /// `learn_as` for a file that nobody else writes to (tests): no comparison with what was shown.
+    #[cfg(test)]
     pub fn learn(
         &self,
         case: &CaseName,
@@ -449,7 +487,7 @@ impl Cases {
         now: SystemTime,
         confirmed: bool,
     ) -> Result<Learned, CaseError> {
-        self.learn_in(case, host, key, now, confirmed, LOCK_WAIT)
+        self.learn_in(case, host, key, now, confirmed, None, LOCK_WAIT)
     }
 
     fn learn_in(
@@ -459,6 +497,7 @@ impl Cases {
         key: &Offered,
         now: SystemTime,
         confirmed: bool,
+        shown: Option<&Shown>,
         wait: Duration,
     ) -> Result<Learned, CaseError> {
         let fail = |cause: Cause| CaseError {
@@ -490,6 +529,11 @@ impl Cases {
         let mut file = self
             .read_in(&dir, case)?
             .map_or_else(CaseFile::empty, |(file, _)| file);
+        let same_key = entry(&file, &host, &key.key_type)
+            .is_some_and(|seen| seen.fingerprint == key.fingerprint);
+        if !same_key && shown.is_some_and(|shown| *shown != self::shown(&file, &host)) {
+            return Err(fail(Cause::Moved));
+        }
         pause();
         let stamp = Stamp::from(now).text();
         let types = file.hosts.entry(host).or_default();
