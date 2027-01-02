@@ -199,6 +199,7 @@ def test_the_helper_ends_with_0_and_writes_its_line_when_the_descriptors_0_to_2_
     assert (inside / "hostkey").read_text() == f"ssh-ed25519 {FP} lab\n"
 
 
+@pytest.mark.skipif(KIND != "loopback", reason="the server of the container gets the limit of the client too")
 def test_a_file_size_limit_of_0_does_not_end_the_login_through_the_helper(tmp_path):
     """With `ulimit -f 0` the write of the helper fails, and the login goes on as with `ssh`."""
     with real_run(tmp_path, QUICK) as lb:
