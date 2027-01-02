@@ -126,3 +126,15 @@ def test_cat_with_three_lines_and_ctrl_d_and_then_ctrl_d_is_full(tmp_path: Path)
     ]
     events, end = run_steps(tmp_path, steps, 0)
     assert len(cmds(events)) == 1 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
+
+
+def test_a_completion_list_at_a_prompt_after_a_line_typed_ahead_never_makes_a_wrong_full(tmp_path: Path):
+    """`ec` and Tab Tab are typed while `B` runs: the list is written at the prompt with line feeds, and no line is
+    waiting in the input. The timeline may say gap; `full` must have the three commands that ran."""
+    steps = [
+        (b"sleep 1; echo A-$((6*7))\rsleep 2; echo B-$((6*8))\r", b"A-42"),
+        (b"ec\t\t", b"B-48"),
+        (b"\x15exit 3\r", b""),
+    ]
+    events, end = run_steps(tmp_path, steps, 3)
+    assert end["timeline"]["state"] != "full" or len(cmds(events)) == 3, (brief(cmds(events)), end["timeline"])

@@ -132,10 +132,10 @@ impl Level {
         }
     }
 
-    /// Whether the output is looked at for a line feed: only while the prompt waits for its first key and lines typed
-    /// ahead are counted.
+    /// Whether the output is looked at for a line feed: only at a prompt while lines typed ahead are counted. (The first
+    /// key without a line feed settles them, so `ahead` is 0 again; after a line feed the flag is set already.)
     fn wants_line_feed(&self) -> bool {
-        self.ahead > 0 && self.phase == Phase::Editing && !self.decided
+        self.ahead > 0 && self.phase == Phase::Editing
     }
 
     /// At the end of the shell: a line that the shell took from its input and runs. The first key after `B` decided it,
@@ -700,17 +700,19 @@ fn take_pending(level: &mut Level) -> Option<Pending> {
 /// says it), that line is the open command. Without a key and without a line feed since `B` nothing was waiting: the
 /// Enters that were counted were answers to a program.
 fn end_of_shell(level: &mut Level, off: u64, now: SystemTime) -> Option<Pending> {
-    let mut pending = take_pending(level);
-    if pending.is_none() && level.took_a_line() {
+    let pending = take_pending(level).or_else(|| {
+        if !level.took_a_line() {
+            return None;
+        }
         level.settle_one_ahead();
         let (off, time) = level.input_at.unwrap_or((off, now));
-        pending = Some(Pending {
+        Some(Pending {
             off,
             time,
             source: StartSource::Ahead,
             text: level.text.take(),
-        });
-    }
+        })
+    });
     if level.phase == Phase::Editing && !level.decided && !level.echoed {
         level.ahead = 0;
         level.ahead_since = None;
@@ -1433,6 +1435,57 @@ mod tests {
         let (events, coverage) = s.tl.finish(s.off, t(400));
         assert_eq!(cmd_list(&events).len(), 1);
         assert_eq!(coverage, Coverage::Full);
+    }
+
+    #[test]
+    fn the_output_is_only_looked_at_for_a_line_feed_while_the_first_key_after_a_prompt_is_awaited()
+    {
+        let mut s = old_shell();
+        // No line typed ahead: nothing to tell apart.
+        assert!(!s.tl.wants_line_feed());
+        s.tl.enter(s.off, t(300));
+        assert!(!s.tl.wants_line_feed());
+        // A line typed ahead is counted, and the next prompt awaits its first key.
+        s.tl.enter(s.off, t(300));
+        old_prompt(&mut s, 1, "one");
+        assert!(s.tl.wants_line_feed());
+        // The first key (no Enter) decides; after it the output is not looked at any more.
+        s.tl.key(false, s.off, t(310));
+        assert!(!s.tl.wants_line_feed());
+    }
+
+    #[test]
+    fn a_key_that_is_no_enter_decides_and_a_later_line_feed_is_a_completion_list_not_a_line_taken()
+    {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "one");
+        s.tl.key(false, s.off, t(310));
+        echo(&mut s);
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        assert!(cmd_list(&events).is_empty());
+        assert_eq!(s.tl.commands(), 1);
+        assert_eq!(coverage, Coverage::Full);
+    }
+
+    #[test]
+    fn the_enter_after_a_line_feed_is_one_more_line_typed_ahead_and_the_line_taken_starts_as_ahead()
+    {
+        let mut s = old_shell();
+        s.tl.enter(s.off, t(300));
+        s.tl.enter(s.off, t(301));
+        old_prompt(&mut s, 1, "one");
+        echo(&mut s);
+        s.tl.enter(s.off, t(310));
+        let (events, coverage) = s.tl.finish(s.off, t(400));
+        let last = cmd_list(&events);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].start_source, StartSource::Ahead);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
     }
 
     #[test]

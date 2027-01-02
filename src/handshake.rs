@@ -3776,6 +3776,51 @@ mod tests {
     }
 
     #[test]
+    fn a_line_feed_after_the_prompt_and_the_first_key_tell_a_line_taken_from_an_answer_to_a_program()
+     {
+        // Two Enters in one write, the first runs, its prompt comes (bash before 4.4: `T` with its text, then `D`, `A`, `B`).
+        let prompt_after_first = |r: &mut Rig| {
+            r.handshake();
+            r.out(&r.prompt(1, 1, 0, "/"), ms(300));
+            r.key(b"one\rtwo\r", ms(5));
+            let mut next = r.m('T', "2;1;one");
+            next.extend(r.prompt(2, 2, 0, "/"));
+            r.out(&next, ms(10));
+        };
+        let commands = |r: &mut Rig| {
+            let (_, coverage) = r.h.finish(0, r.at(ms(50)));
+            (r.h.timeline.commands(), coverage)
+        };
+        // A line feed (readline writes the line it found in its input again) and the session ends: `two` was taken.
+        let mut r = rig(None);
+        prompt_after_first(&mut r);
+        r.out(b"\n", ms(11));
+        let (found, coverage) = commands(&mut r);
+        assert_eq!((found, coverage), (2, Coverage::Full));
+        // No line feed (a carriage return is not one): nothing was waiting, the second Enter answered a program.
+        let mut r = rig(None);
+        prompt_after_first(&mut r);
+        r.out(b"\r", ms(11));
+        let (found, coverage) = commands(&mut r);
+        assert_eq!((found, coverage), (1, Coverage::Full));
+        // A key that is no Enter (Ctrl-D) after the prompt settles it in the same way, and a later line feed is the list
+        // of a completion, not a line taken.
+        let mut r = rig(None);
+        prompt_after_first(&mut r);
+        r.key(b"\x04", ms(12));
+        r.out(b"\r\nlist\r\n", ms(13));
+        let (found, coverage) = commands(&mut r);
+        assert_eq!((found, coverage), (1, Coverage::Full));
+        // With the line feed first, the key does not settle it: the line was taken.
+        let mut r = rig(None);
+        prompt_after_first(&mut r);
+        r.out(b"\n", ms(11));
+        r.key(b"\x04", ms(12));
+        let (found, coverage) = commands(&mut r);
+        assert_eq!((found, coverage), (2, Coverage::Full));
+    }
+
+    #[test]
     fn the_end_tells_how_far_the_marks_reach() {
         // Marks stop in the middle (the user changed `PS1`): lines entered after the last mark show in the coverage.
         let mut r = rig(None);
