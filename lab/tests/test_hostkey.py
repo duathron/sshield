@@ -111,6 +111,46 @@ def test_the_helper_writes_only_into_the_file_of_a_runtime_directory(tmp_path):
     assert (inside / "hostkey").read_text() == f"ssh-ed25519 {FP} lab\n", "a file that others can write to is refused"
 
 
+@pytest.mark.parametrize("limit", [0, 1, 20])
+def test_the_helper_ends_with_0_and_says_nothing_when_the_file_size_limit_stops_its_write(tmp_path, limit):
+    """`ssh` ends the login when the helper dies: a write past `ulimit -f` must not end it with SIGXFSZ."""
+    import resource
+
+    inside = tmp_path / f"sshield-{os.getuid()}-0badc0de"
+    inside.mkdir(mode=0o700)
+    (inside / "hostkey").touch(mode=0o600)
+    bin_dir, _ = stub_ssh(tmp_path)
+
+    def limited():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    done = subprocess.run(  # noqa: S603
+        [shld(), "__hostkey", str(inside / "hostkey"), "HOSTNAME", "lab", "ssh-ed25519", FP],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env={"PATH": str(bin_dir), "HOME": str(tmp_path)},
+        preexec_fn=limited,  # noqa: PLW1509
+        timeout=20,
+        check=False,
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+    written = (inside / "hostkey").read_text()
+    assert len(written) <= limit and not written.endswith("\n"), "a cut line has no line end, and is never read"
+    # null control: the limit that is not reached writes the line
+    big = 1 << 28
+    done = subprocess.run(  # noqa: S603
+        [shld(), "__hostkey", str(inside / "hostkey"), "HOSTNAME", "lab", "ssh-ed25519", FP],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env={"PATH": str(bin_dir), "HOME": str(tmp_path)},
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (big, big)),  # noqa: PLW1509
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0
+    assert FP in (inside / "hostkey").read_text()
+
+
 # --- the key that ssh was offered, in the forms of the name and for every answer of ssh
 
 
@@ -135,6 +175,40 @@ def test_the_key_is_read_under_the_name_that_ssh_uses_and_remembered_under_it(tm
             assert s.end(WAIT) == ("exited", 3)
         assert hostkey_events(tmp_path)[0]["state"] == "known"
         assert "host key not read" not in screen(s)
+
+
+def test_the_helper_ends_with_0_and_writes_its_line_when_the_descriptors_0_to_2_are_closed(tmp_path):
+    inside = tmp_path / f"sshield-{os.getuid()}-0badc0de"
+    inside.mkdir(mode=0o700)
+    (inside / "hostkey").touch(mode=0o600)
+
+    def closed():
+        for fd in (0, 1, 2):
+            os.close(fd)
+
+    done = subprocess.run(  # noqa: S603
+        [shld(), "__hostkey", str(inside / "hostkey"), "HOSTNAME", "lab", "ssh-ed25519", FP],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env={"HOME": str(tmp_path)},
+        preexec_fn=closed,  # noqa: PLW1509
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0
+    assert (inside / "hostkey").read_text() == f"ssh-ed25519 {FP} lab\n"
+
+
+def test_a_file_size_limit_of_0_does_not_end_the_login_through_the_helper(tmp_path):
+    """With `ulimit -f 0` the write of the helper fails, and the login goes on as with `ssh`."""
+    with real_run(tmp_path, QUICK) as lb:
+        cfg = config_for(lb, tmp_path, "c", known=known_hosts_line(lb, lb.config))
+        script = 'ulimit -f 0; exec "$0" --no-record -F "$1" "$2"'
+        argv = ["sh", "-c", script, shld(), str(cfg), lb.host]
+        with Session(tmp_path, "", argv=argv) as s:
+            status = s.end(WAIT)
+        assert status == ("exited", 3), (status, screen(s))
+        assert "Connection closed" not in screen(s) and "failed" not in screen(s).lower(), screen(s)
 
 
 def port_of(config: Path) -> str:

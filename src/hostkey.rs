@@ -219,6 +219,12 @@ enum Skip {
 /// What the hidden argument `__hostkey` does, with the values after it. Returns at once in every case; the caller ends
 /// the process with 0 (any other status makes `ssh` stop the login), and prints nothing.
 pub fn helper(args: &[OsString]) {
+    // `ssh` ends the login when the helper does not exit with 0. A write past `ulimit -f` raises SIGXFSZ, which ends a
+    // process that does not catch it; caught (or left ignored), the write fails with an error and nothing more. The
+    // other ways to end it: SIGPIPE is ignored by the runtime and nothing is written to a pipe; a panic is denied by
+    // the lints and the helper prints nothing, so closed descriptors 0 to 2 do not matter; a CPU limit or a signal of
+    // the terminal ends `ssh` with it.
+    let _ = sys::survive_size_limit();
     let _ = store(args, sys::geteuid());
 }
 
