@@ -342,7 +342,8 @@ it: keep it separately).
 - Lines that you paste in one go into bash 5.1 or later (bracketed paste is on there) run one after the other with no
   prompt between them. Each is a command of its own with its own text from the history. Only the last one has a status;
   the others ended when the next began, their status is `null` (the shell says it at the prompt only). If the history
-  keeps a line out (a repeat with `HISTCONTROL=ignoredups`), that command has no text. If a mark of such a paste is
+  keeps a line out (a repeat with `HISTCONTROL=ignoredups`), that command has no text; if it holds the whole paste as one
+  entry, only the first command has that text and the others have none. If a mark of such a paste is
   lost, the number shows it and the timeline says `gap` with the cause `a command may be missing`; the timeline goes on
   with the numbers of the shell, and a copy of old output (a lower or equal number) changes nothing.
 - `timeline: full` is given only when the tool knows of no way in which a command could be missing. Lines that you type
