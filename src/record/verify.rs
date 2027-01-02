@@ -85,7 +85,7 @@ pub(crate) fn open_dir(path: &Path, uid: u32) -> io::Result<File> {
 }
 
 /// A file of the session directory, opened relative to the directory that is held open.
-pub(super) fn open_file(dir: &File, name: &CStr, uid: u32) -> io::Result<File> {
+pub(crate) fn open_file(dir: &File, name: &CStr, uid: u32) -> io::Result<File> {
     let file = File::from(sys::open_at(dir.as_raw_fd(), name)?);
     let meta = file.metadata()?;
     if !meta.is_file() {

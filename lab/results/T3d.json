@@ -1,0 +1,111 @@
+{
+  "part": "T3d",
+  "tree": "1448510bac9a2c290f9f544250d3ba903f5150264ac2caf50cd3147000dee6ca",
+  "rows": [
+    {
+      "step": "mac-build",
+      "exit": 0,
+      "log_sha256": "ee1d3fffa2022e962e63e0dbe4d35c9c198450a20c29fc09030f635dbb38bfcd"
+    },
+    {
+      "step": "mac-run",
+      "exit": 0,
+      "log_sha256": "9c7f378b117c471623f9011e05d7c2fd2ad756ca3fba71e23074ea5036db39cd"
+    },
+    {
+      "step": "mac-forced",
+      "exit": 0,
+      "log_sha256": "1f90f5dd3cf5df9c25286443dd42dfa03a174553e358fe6b66c39b657a1b2f83"
+    },
+    {
+      "step": "mac-matrix",
+      "exit": 0,
+      "log_sha256": "838404bd052304cc0bd6726ead16eb837b5ca00cd43e733544b75965edc69a07"
+    },
+    {
+      "step": "mac-shld-run",
+      "exit": 0,
+      "log_sha256": "660f7c32fb666907e5162edfeb93357519bbc7696402de1b9c8e4587eb97a4a5"
+    },
+    {
+      "step": "mac-shld-repeat",
+      "exit": 0,
+      "log_sha256": "7e04268527442ec53e8186a3f3074c7a69527ef81fb9f268106f55857b0d6248"
+    },
+    {
+      "step": "mac-screens",
+      "exit": 0,
+      "log_sha256": "37d7c912815c5984e889f22a2e63fce85d5239ae8563fbe9fdfe89a9068f8766"
+    },
+    {
+      "step": "linux-build",
+      "exit": 0,
+      "log_sha256": "efd45fe5fe578553060bbc12c8b08611da4a511e9d8e91b6f7e114838bbb5aa2"
+    },
+    {
+      "step": "linux-shld-build",
+      "exit": 0,
+      "log_sha256": "9f6f8639c1b8e7a25b16fb9baaaa5877c60f14720df8994e8720d5f7b423553c"
+    },
+    {
+      "step": "linux-run",
+      "exit": 0,
+      "log_sha256": "8bf75c90fa971ed485d186b4f2b480823de261a6f8686614de7e70151b0224fb"
+    },
+    {
+      "step": "linux-forced",
+      "exit": 0,
+      "log_sha256": "92495601f72bee7fea4a3c28c17921c09097b36dd3e79ca385ffcd37ee5bf162"
+    },
+    {
+      "step": "linux-matrix",
+      "exit": 0,
+      "log_sha256": "838404bd052304cc0bd6726ead16eb837b5ca00cd43e733544b75965edc69a07"
+    },
+    {
+      "step": "linux-shld-run",
+      "exit": 0,
+      "log_sha256": "efbdd34935cf0f76c76aa4d81217888c0b1b8ae3d2958a69b604b6f56bd5fcbc"
+    },
+    {
+      "step": "linux-shld-repeat",
+      "exit": 0,
+      "log_sha256": "4b3b236c6d929e2b90639eb72066e16faf5ef63cb16f988b4bb3486562cf5fef"
+    },
+    {
+      "step": "linux-screens",
+      "exit": 0,
+      "log_sha256": "965857f410591ad7b0d2e16266a8014d92e1718e0895c161be5555b8259a80f2"
+    },
+    {
+      "step": "hosts-build",
+      "exit": 0,
+      "log_sha256": "5b7dcee97a5c5d068a183aff8885ecea59417adbc9f6026a4dddfd0ceb268b3d"
+    },
+    {
+      "step": "hosts",
+      "exit": 0,
+      "log_sha256": "3edd26fd9f12e59d0097de3298e4df110679ec470046670db3d708d1fba4835e"
+    },
+    {
+      "step": "residue",
+      "exit": 0,
+      "log_sha256": "98f053f0cdd08643fdd446d7b3073befbca31f0076e5d57abf96c700ae1c606a"
+    },
+    {
+      "step": "latency",
+      "exit": 0,
+      "log_sha256": "0ceb4b6d07fb0f77b87fd8dc064557774b1f6f2f78897dee4e3948be565a45a0"
+    },
+    {
+      "step": "network",
+      "exit": 0,
+      "log_sha256": "4a22c0e81143982960aa06ed902b0528b9dddd6f5e6e7439cf36be6f018fb451"
+    },
+    {
+      "step": "throughput",
+      "exit": 0,
+      "log_sha256": "b4221af930845fadbf6490b8b2e4b7abbf68f728439927e89dbe2f8afa40d971"
+    }
+  ]
+}

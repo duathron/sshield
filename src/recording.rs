@@ -338,12 +338,13 @@ mod tests {
     /// before the fix: it was made a little after the record, so it runs ahead of it by the time in between).
     fn rig_on_clock(args: &[OsString], host: &str, user: &str, skew: Option<Duration>) -> Rig {
         let base = crate::testdir::fresh("shl-rc4-");
-        let t0 = Instant::now();
         let mut recorder =
             Recorder::create(&base, &CaseName::default_case(), "web01", SystemTime::now()).unwrap();
         let start = start_event(&request(&[], host), args, user, None, (80, 24), None);
         let at = recorder.now();
         recorder.event(start, at);
+        // After the start event: the moments of a test are `t0 + n`, and none may be earlier than the start of the record.
+        let t0 = Instant::now();
         let bootstrap = Bootstrap {
             command: OsString::new(),
             payload: b"x".to_vec(),

@@ -13,9 +13,11 @@ use std::time::Duration;
 use crate::pty::sys;
 use crate::ssh;
 
-/// The two names the tool makes in its directory.
+/// The names the tool makes in its directory.
 const LOCK: &CStr = c"lock";
 const SOCKET: &CStr = c"s";
+/// The file of the host key helper (`hostkey::FILE_NAME`).
+const HOSTKEY: &CStr = c"hostkey";
 /// Younger directories are never touched: another instance may be about to take its lock.
 const LEFTOVER_AGE: Duration = Duration::from_secs(600);
 
@@ -68,6 +70,11 @@ impl RuntimeDir {
     pub fn socket(&self) -> &Path {
         &self.socket
     }
+
+    /// The directory itself.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl Drop for RuntimeDir {
@@ -97,7 +104,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 /// Exactly `sshield-<uid>-<8 hex digits>`, as this tool writes it.
-fn is_runtime_name(name: &str, uid: u32) -> bool {
+pub(crate) fn is_runtime_name(name: &str, uid: u32) -> bool {
     name.strip_prefix(&format!("sshield-{uid}-"))
         .is_some_and(|hex| {
             hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -111,15 +118,15 @@ fn is_temporary_socket_name(name: &str) -> bool {
         .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// The one decision about what belongs to the tool in its directory: the two names it makes, and temporary sockets of
-/// `ssh` (those are returned, the two names are not). `None` when the directory cannot be read or holds anything else:
+/// The one decision about what belongs to the tool in its directory: the three names it makes, and temporary sockets of
+/// `ssh` (those are returned, the three names are not). `None` when the directory cannot be read or holds anything else:
 /// then all of it stays.
 fn own_contents(path: &Path) -> Option<Vec<CString>> {
     let mut temporary = Vec::new();
     for entry in fs::read_dir(path).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name();
-        if [LOCK, SOCKET]
+        if [LOCK, SOCKET, HOSTKEY]
             .iter()
             .any(|k| name.as_encoded_bytes() == k.to_bytes())
         {
@@ -145,7 +152,7 @@ fn remove(path: &Path, dir: &File) {
     for name in temporary
         .iter()
         .map(CString::as_c_str)
-        .chain([SOCKET, LOCK])
+        .chain([SOCKET, HOSTKEY, LOCK])
     {
         match sys::unlink_at(dir.as_raw_fd(), name) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return,
@@ -501,6 +508,28 @@ mod tests {
         remove(&dir, &handle);
         assert!(dir.join("lock").exists(), "the lock goes last");
         assert!(dir.join("s").exists());
+    }
+
+    #[test]
+    fn the_file_of_the_host_key_helper_goes_with_the_directory_and_an_unknown_file_still_stays() {
+        assert_eq!(HOSTKEY.to_bytes(), crate::hostkey::FILE_NAME.as_bytes());
+        let base = Base::new();
+        let made = base.run();
+        let dir = made.socket().parent().unwrap().to_path_buf();
+        // null control: a file with another name keeps the directory (test above); the name of the helper does not
+        File::create(dir.join(crate::hostkey::FILE_NAME)).unwrap();
+        drop(made);
+        assert!(
+            !dir.exists(),
+            "the directory is taken off with the helper file in it"
+        );
+        // the same for a leftover of a killed run
+        let leftover = base.dir(&name("00000033"));
+        File::create(leftover.join("lock")).unwrap();
+        File::create(leftover.join(crate::hostkey::FILE_NAME)).unwrap();
+        let handle = open_directory(&leftover).unwrap();
+        remove(&leftover, &handle);
+        assert!(!leftover.exists());
     }
 
     #[test]

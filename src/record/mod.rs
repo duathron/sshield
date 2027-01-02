@@ -216,7 +216,7 @@ fn private_dir_as(path: &Path, uid: u32) -> io::Result<()> {
 
 /// A new file: exclusive, no symbolic link followed, mode 0600 regardless of the `umask`. `append` for the files that
 /// the recorder writes (a write always goes to the end, also after a cut back).
-fn new_file(path: &Path) -> io::Result<File> {
+pub(crate) fn new_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .append(true)
         .create_new(true)

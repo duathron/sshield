@@ -11,8 +11,9 @@ record of what you did, and no files of ours on the host.
 Work in progress. There is no release. Names, options and behaviour may still change.
 
 Built: the session, the prompt and the start of the shell on the host, `--ir`, `--no-history`, `--tmux`, `shsu`, the
-record of each session with its receipt at the end, and `shld ls` and `shld verify`. Planned and not built: the filter
-for control sequences of the host, notes, reports, the clock check, the host key check and file transfer.
+record of each session with its receipt at the end, and `shld ls` and `shld verify`. The host key notice and the
+binding of a case to host keys are built too, see "The host key and the case". Planned and not built: the filter for
+control sequences of the host, notes, reports, the clock check and file transfer.
 
 ## Install from source
 
@@ -375,6 +376,42 @@ it: keep it separately).
 **A host named like a command.** `ls` and `verify` are commands only as the very first word. `shld -- ls` (or
 `shld -p 22 ls`: any option before the name works) opens a session to a host named `ls`. The same holds for `get`, `put`, `facts`,
 `diff`, `note`, `out`, `play` and `report`: `shld -- note` connects to a host named `note`.
+
+## The host key and the case
+
+OpenSSH checks the host key and keeps `known_hosts`. `shld` only looks at the key that `ssh` was offered (it starts a
+small helper of itself through `KnownHostsCommand` for that, with `ssh` 8.5 or later) and never weakens or replaces the
+check: `StrictHostKeyChecking`, your `known_hosts` and your own `KnownHostsCommand` stay as they are. Without the helper
+(an older `ssh`, a `KnownHostsCommand` of your own, or `FingerprintHash md5`) the session runs as before and the receipt
+says why.
+
+After a successful login the tool compares the key with the keys that the case has seen:
+
+- **known**: the key is in the case already. Nothing is shown.
+- **new**: the case has not seen this host. The key is remembered in the case.
+- **changed**: the host is in the case with another key of the same type. The tool shows the old and the new
+  fingerprint, the date of the old one and a short note, then asks `Continue? [y/N]`.
+- **other type**: the host is in the case with a key of another type (a host has one key per type). The tool says so
+  and asks `Continue? [y/N]`; after a yes the key is remembered next to the other one.
+- **unknown**: no key was read, or the case file is broken. Nothing is asked and nothing is learned.
+
+A case binds by the key, whatever the host is called: a key that the case already knows for another name asks `Continue
+in case NAME? [y/N]` before it is bound to the new name. Only `y` or `yes` is yes; Enter, end of input and an over-long
+line (the rest of that line is thrown away, so it never reaches the shell) are a no. A yes counts only for what the
+question showed: when another session changes the case while the question is open, the key is decided again from the
+file as it is then, with a second `hostkey` event, and a new question when one is due. After three such rounds the key
+is not accepted (status 255, the record says `case changed during the question, host key not accepted`), so no session
+opens on a changed key without a yes. A no ends the connection with status 255, the record says `host key not confirmed`
+or `case not confirmed`, and nothing is learned. Ctrl-C, SIGTERM and SIGHUP during the question are no answer: they end
+the tool as they end it at any other time, and the record does not say that you refused. The question reads from the
+terminal, and Ctrl-Z stops the tool there as in any program. With `--no-record` nothing is learned and nothing is
+written, and a failed login never asks.
+
+Each session with a key has a `hostkey` event in its timeline with the key type, the fingerprint and the state, and one
+more for each time the decision was made again.
+
+Limit: the question comes after the login, as in `ssh` with `StrictHostKeyChecking no`, where the login is sent before
+you see the key. With `StrictHostKeyChecking yes` or `ask`, OpenSSH itself refuses or asks before the login.
 
 ## Not built yet
 

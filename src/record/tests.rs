@@ -2983,3 +2983,32 @@ fn what_a_seal_covers_is_taken_up_to_the_limit_of_the_reader_and_not_up_to_what_
     fs::write(&path, [b'a'; 100]).unwrap();
     assert_eq!(check(100, 100), Ok(()));
 }
+
+#[test]
+fn a_record_with_two_host_key_events_is_intact_and_one_with_a_cut_second_one_is_not() {
+    use super::event::HostKey;
+    let hostkey = |state: &str| {
+        Event::HostKey(HostKey {
+            key_type: Some("ssh-ed25519".into()),
+            fingerprint: Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
+            state: state.into(),
+        })
+    };
+    let base = Base::new();
+    let mut r = rec_with(&base, lim());
+    r.event(start_event(), SystemTime::now());
+    r.event(hostkey("new"), SystemTime::now());
+    r.event(hostkey("changed"), SystemTime::now());
+    let dir = r.dir().to_path_buf();
+    r.seal(end_event());
+    assert_eq!(report_of(&dir).verdict, Verdict::Intact);
+    assert_eq!(kinds(&dir), ["start", "hostkey", "hostkey", "end", "seal"]);
+    // null control: a changed byte in the second event is found
+    let text = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    fs::write(
+        dir.join("events.jsonl"),
+        text.replacen("changed", "chAnged", 1),
+    )
+    .unwrap();
+    assert!(matches!(report_of(&dir).verdict, Verdict::Altered(_)));
+}

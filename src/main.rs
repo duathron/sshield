@@ -1,7 +1,10 @@
 mod args;
 mod bootstrap;
+mod case;
 mod clock;
 mod handshake;
+mod hostcheck;
+mod hostkey;
 mod list;
 mod login;
 mod pty;
@@ -30,6 +33,8 @@ use pty::Ending;
 use recording::{Closed, Ran, Record, Tap};
 use runtime_dir::RuntimeDir;
 
+/// The text when the shared connection is gone before the session.
+const GONE: &str = "shld: the connection closed before the session started";
 /// The exit status of a failure of the tool itself, the one `ssh` uses for its own errors.
 const FAILED: u8 = 255;
 /// The exit status for a command line that this tool refuses.
@@ -37,6 +42,12 @@ const REFUSED: u8 = 2;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The helper that `ssh` starts for the host key. First of all: before any look at a terminal, and before the search
+    // for `ssh`, or the call would be taken for a host named `__hostkey`. It prints nothing and always ends with 0.
+    if args.first().is_some_and(|a| a == "__hostkey") {
+        hostkey::helper(&args[1..]);
+        return ExitCode::SUCCESS;
+    }
     let tty = [
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
@@ -187,6 +198,10 @@ struct Progress {
     started: Option<Instant>,
     /// Set when the output of the session was over.
     ran: Option<Ran>,
+    /// The user said no to a question before the session (`hostcheck`): why, for the end of the record.
+    declined: Option<&'static str>,
+    /// Why no host key was read, for the receipt.
+    hostkey_note: Option<String>,
 }
 
 fn shared_session(
@@ -212,6 +227,8 @@ fn shared_session(
         reached: Reached::Nothing,
         started: None,
         ran: None,
+        declined: None,
+        hostkey_note: None,
     };
     let result = run_recorded(
         args,
@@ -231,7 +248,11 @@ fn shared_session(
         let reason = if progress.reached == Reached::LoginFailed {
             Some(record::event::LOGIN_FAILED)
         } else {
-            refusal_reason(&result)
+            // A signal that ended the question is not an answer: the end has the reason of any end by a signal.
+            progress
+                .declined
+                .filter(|_| pty::killed().is_none())
+                .or_else(|| refusal_reason(&result))
         };
         record.seal(status, reason)
     });
@@ -247,6 +268,7 @@ fn shared_session(
                 modes: &request.modes,
                 shsu: ran.shsu,
                 up: ran.up,
+                hostkey: progress.hostkey_note.as_deref(),
                 record: closed.as_ref(),
             });
             true
@@ -290,12 +312,14 @@ fn run_recorded(
         std::env::var_os("COLORTERM").as_deref(),
         std::env::var_os("NO_COLOR").as_deref(),
     );
+    // Once: the record says it, and the host key helper needs it (the option is from OpenSSH 8.5).
+    let version = ssh::version(ssh);
     let built = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth);
     // The first line of the record, before anything that can fail: a record without it reads as changed, not as failed.
     if let Some(record) = record.as_mut() {
         let payload = built.as_ref().ok().map(|b| b.payload.as_slice());
         let user = recording::config_user(config);
-        record.start(request, args, &user, payload, ssh::version(ssh));
+        record.start(request, args, &user, payload, version.clone());
     }
     let bootstrap = built.map_err(own)?;
     let dir = RuntimeDir::create()
@@ -304,17 +328,35 @@ fn run_recorded(
         return Ok(Finished::Ending(Ending::Signal(sig)));
     }
     progress.reached = Reached::LoginFailed;
-    let result = match login::open(ssh, request, &dir) {
+    let kit = hostcheck::Login::prepare(
+        config,
+        version.as_deref(),
+        hostcheck::own_binary().as_deref(),
+        dir.path(),
+    );
+    let result = match login::open(ssh, request, &dir, kit.option()) {
         // Asked to end during the login: `run` starts nothing then, and returns that signal.
         Ok(Ending::Exit(0)) => {
             progress.reached = Reached::Connected;
-            session_over(ssh, request, &dir, escape, &bootstrap, record, progress).map_err(own)
+            match check_host_key(&kit, request, record, true, progress) {
+                // The user said no: no session, and the end is the one of a failed login.
+                Some(done) if done.stop.is_some() => {
+                    progress.declined = done.stop;
+                    Ok(Finished::Ending(Ending::Exit(FAILED.into())))
+                }
+                // The answer may have taken long: the shared connection is looked at again.
+                Some(done) if done.asked && !login::connected(ssh, &dir) => Err(GONE.to_string()),
+                _ => session_over(ssh, request, &dir, escape, &bootstrap, record, progress)
+                    .map_err(own),
+            }
         }
-        Ok(ending) => Ok(Finished::Ending(ending)),
+        Ok(ending) => {
+            // The explanation of a changed key is given also when `ssh` stopped at it.
+            check_host_key(&kit, request, record, false, progress);
+            Ok(Finished::Ending(ending))
+        }
         Err(LoginError::Run(e)) => Err(format!("shld: cannot run ssh: {e}")),
-        Err(LoginError::Gone) => {
-            Err("shld: the connection closed before the session started".to_string())
-        }
+        Err(LoginError::Gone) => Err(GONE.to_string()),
     };
     login::close(ssh, &dir);
     match result {
@@ -322,6 +364,32 @@ fn run_recorded(
         Ok(Finished::Ending(ending)) => ended_by(pty::killed(), Ok(ending)).map(Finished::Ending),
         Err(message) => ended_by(pty::killed(), Err(message)).map(Finished::Ending),
     }
+}
+
+/// What the tool does with the host key after the login: the check of `hostcheck` on the terminal of the user. `None`
+/// when the tool was asked to end (nothing is said or asked then).
+fn check_host_key(
+    kit: &hostcheck::Login,
+    request: &Request,
+    record: &mut Option<Record>,
+    succeeded: bool,
+    progress: &mut Progress,
+) -> Option<hostcheck::Done> {
+    if pty::killed().is_some() {
+        return None;
+    }
+    let store = hostcheck::store_from_env();
+    let recorder = record.as_mut().map(|r| &mut r.recorder);
+    let done = hostcheck::after(
+        kit,
+        &request.case,
+        store.as_deref(),
+        recorder,
+        succeeded,
+        &mut hostcheck::Terminal,
+    );
+    progress.hostkey_note.clone_from(&done.note);
+    Some(done)
 }
 
 /// A failed login ends the way `ssh` ended, also after Ctrl-C; the rest is decided in `pty::ending_after`. SIGTERM and
@@ -510,6 +578,41 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_tool_that_was_asked_to_end_checks_no_host_key_and_else_the_check_runs() {
+        let dir = testdir::fresh("shl-mck-");
+        let kit = hostcheck::Login::prepare(None, None, None, &dir);
+        let request = request_for("web01", false, "default");
+        let mut record = None;
+        let mut progress = Progress {
+            reached: Reached::Nothing,
+            started: None,
+            ran: None,
+            declined: None,
+            hostkey_note: None,
+        };
+        // null control: without the request to end, the check runs (and finds no key)
+        let pid = pty::support::in_child(|| {
+            let mut progress = Progress {
+                reached: Reached::Nothing,
+                started: None,
+                ran: None,
+                declined: None,
+                hostkey_note: None,
+            };
+            check_host_key(&kit, &request, &mut None, true, &mut progress).is_some()
+        });
+        pty::support::ok_child(pid);
+        // asked to end: nothing is checked, said or asked
+        let pid = pty::support::in_child(|| {
+            pty::support::ask_to_end();
+            check_host_key(&kit, &request, &mut record, true, &mut progress).is_none()
+                && progress.hostkey_note.is_none()
+        });
+        pty::support::ok_child(pid);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn request_for(host: &str, record: bool, case: &str) -> Request {
         Request {
             ssh_args: Vec::new(),

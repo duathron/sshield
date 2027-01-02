@@ -166,6 +166,7 @@ pub enum Event {
     Conn(Conn),
     Cmd(Cmd),
     Stream(StreamMark),
+    HostKey(HostKey),
     Warn(Warn),
     End(End),
     Seal(Seal),
@@ -247,6 +248,15 @@ pub struct Cmd {
 pub struct StreamMark {
     pub off: u64,
     pub sha256: String,
+}
+
+/// The host key that `ssh` was offered, written after the login (the `start` event is fixed before it). `state` is what
+/// the case knew: `known`, `new`, `changed`, `other_type` or `unknown`; the key is `null` when none was read.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct HostKey {
+    pub key_type: Option<String>,
+    pub fingerprint: Option<String>,
+    pub state: String,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -433,6 +443,22 @@ mod tests {
                     sha256: "ab".into(),
                 }),
                 json!({"type": "stream", "off": 5, "sha256": "ab"}),
+            ),
+            (
+                Event::HostKey(HostKey {
+                    key_type: Some("ssh-ed25519".into()),
+                    fingerprint: Some("SHA256:x".into()),
+                    state: "changed".into(),
+                }),
+                json!({"type": "hostkey", "key_type": "ssh-ed25519", "fingerprint": "SHA256:x", "state": "changed"}),
+            ),
+            (
+                Event::HostKey(HostKey {
+                    key_type: None,
+                    fingerprint: None,
+                    state: "unknown".into(),
+                }),
+                json!({"type": "hostkey", "key_type": null, "fingerprint": null, "state": "unknown"}),
             ),
             (
                 Event::Warn(Warn { text: "x".into() }),

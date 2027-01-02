@@ -70,7 +70,11 @@ def test_the_signal_does_nothing_when_it_was_ignored_at_the_start_as_with_plain_
 @pytest.mark.parametrize("client", ["ssh", "shld"])
 def test_null_control_the_same_signals_end_or_stop_the_session_when_they_were_not_ignored(tmp_path, client):
     for sig, expected in [(signal.SIGTERM, "ended"), (signal.SIGTSTP, "stopped")]:
-        with real_session(tmp_path, client, SLEEP) as s:
+        # A home of its own for each lab host: `shld` remembers the key of a host in the case of its home, and the next
+        # lab host has another key under the same name.
+        home = tmp_path / sig.name
+        home.mkdir()
+        with real_session(home, client, SLEEP) as s:
             assert s.expect(b"UP"), s.received
             s.send(sig)
             got = s.status()
