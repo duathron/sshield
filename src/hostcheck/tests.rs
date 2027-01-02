@@ -771,3 +771,34 @@ fn a_changed_case_gives_a_second_host_key_event_with_the_new_state() {
     assert_eq!(done.stop, None);
     assert_eq!(events(&recorder).len(), 2);
 }
+
+#[test]
+fn no_key_offered_means_no_case_file_is_read_and_no_message_about_one() {
+    let rig = Rig::new();
+    rig.folder("acme");
+    fs::write(rig.file_of("acme"), b"this is not json").unwrap();
+    fs::set_permissions(rig.file_of("acme"), fs::Permissions::from_mode(0o600)).unwrap();
+    let mut recorder = rig.recorder("acme");
+    let mut console = Fake::saying(&[]);
+    let done = rig.run("acme", Some(&mut recorder), true, &mut console);
+    assert_eq!(done.stop, None);
+    assert!(
+        console.told.is_empty() && console.asked.is_empty(),
+        "{:?}",
+        console.told
+    );
+    let states: Vec<String> = events(&recorder)
+        .iter()
+        .map(|e| e["state"].to_string())
+        .collect();
+    assert_eq!(states, ["\"unknown\""]);
+    // null control: with a key offered, the same file is said to be unusable
+    offer(&rig, "ssh-ed25519", FP1, "web01");
+    let mut console = Fake::saying(&[]);
+    rig.run("acme", None, true, &mut console);
+    assert!(
+        console.told.iter().any(|t| t.contains("cannot be used")),
+        "{:?}",
+        console.told
+    );
+}

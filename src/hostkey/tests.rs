@@ -378,6 +378,32 @@ fn only_the_file_of_a_runtime_directory_is_taken() {
 }
 
 #[test]
+fn a_relative_path_to_a_real_runtime_directory_is_refused_and_nothing_is_written() {
+    let rt = Runtime::new();
+    let me = uid();
+    let name = format!("sshield-{me}-0badc0de");
+    let folder = rt.base.join(&name);
+    DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    let file = folder.join(FILE_NAME);
+    fs::write(&file, b"").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let relative = PathBuf::from(&name).join(FILE_NAME);
+    let base = rt.base.clone();
+    let args = five(&relative, "HOSTNAME", "web01", "ssh-ed25519", &fp('A'));
+    // Null control, in a process of its own (the working directory is the folder of the runtime directory): the same
+    // file by its absolute path is written.
+    let absolute = five(&file, "HOSTNAME", "web01", "ssh-ed25519", &fp('A'));
+    let pid = crate::pty::support::in_child(move || {
+        std::env::set_current_dir(&base).is_ok()
+            && store(&args, me) == Err(Skip::Path)
+            && fs::read(&relative).is_ok_and(|bytes| bytes.is_empty())
+            && store(&absolute, me) == Ok(())
+    });
+    crate::pty::support::ok_child(pid);
+    assert_eq!(fs::read_to_string(&file).unwrap(), good_line());
+}
+
+#[test]
 fn a_file_that_is_missing_a_link_a_directory_or_a_pipe_is_refused_and_nothing_is_made() {
     let rt = Runtime::new();
     let dir = &rt.dir;
@@ -928,4 +954,92 @@ fn the_limits_are_the_fixed_ones() {
     assert_eq!(FILE_MAX, 64 << 10);
     assert_eq!((HOST_MAX, TYPE_MAX, PRINT_LEN), (255, 64, 43));
     assert_eq!(FILE_NAME, "hostkey");
+}
+
+#[test]
+fn a_fingerprint_may_hold_a_plus_and_a_slash_and_nothing_else_of_base_64_padding_or_url_form() {
+    let print = |hash: &str| format!("SHA256:{hash}");
+    let base = "A".repeat(43);
+    for good in ["+", "/", "+/+", "a/b", "Z+9"] {
+        let hash = format!("{}{good}", &base[..43 - good.len()]);
+        assert!(is_fingerprint(&print(&hash)), "{hash}");
+        assert!(is_fingerprint(&print(&hash.replace('A', "+"))), "{hash}");
+        assert!(is_fingerprint(&print(&hash.replace('A', "/"))), "{hash}");
+    }
+    for bad in ["-", "_", "=", " ", ".", "\n"] {
+        let hash = format!("{}{bad}", &base[..42]);
+        assert!(!is_fingerprint(&print(&hash)), "{hash:?}");
+    }
+    // the same through the helper: a line with both characters is stored
+    let rt = Runtime::new();
+    let with_both = format!("{}+/{}", "A".repeat(20), "B".repeat(21));
+    let args = five(
+        &rt.file,
+        "HOSTNAME",
+        "web01",
+        "ssh-ed25519",
+        &print(&with_both),
+    );
+    assert_eq!(store(&args, uid()), Ok(()));
+    assert!(rt.text().contains(&with_both));
+}
+
+#[test]
+fn the_length_limits_of_the_host_and_the_type_are_inclusive() {
+    for (len, fits) in [(1, true), (255, true), (256, false), (0, false)] {
+        assert_eq!(is_host(&"h".repeat(len)), fits, "host of {len}");
+    }
+    for (len, fits) in [(1, true), (64, true), (65, false), (0, false)] {
+        assert_eq!(is_type(&"t".repeat(len)), fits, "type of {len}");
+    }
+    // the same through the helper
+    let rt = Runtime::new();
+    let host = "h".repeat(255);
+    let long = "h".repeat(256);
+    let run = |host: &str, key_type: &str| {
+        store(&five(&rt.file, "HOSTNAME", host, key_type, &fp('A')), uid())
+    };
+    assert_eq!(run(&long, "ssh-ed25519"), Err(Skip::Shape));
+    assert_eq!(run(&host, &"t".repeat(65)), Err(Skip::Shape));
+    assert_eq!(run(&host, &"t".repeat(64)), Ok(()));
+}
+
+#[test]
+fn a_target_matches_the_whole_name_and_not_its_beginning() {
+    let plain = Target::new("web01", 22, None);
+    assert!(plain.matches("web01") && plain.matches("WEB01"));
+    for other in [
+        "web010",
+        "web0",
+        "web01.example",
+        "xweb01",
+        "[web01]:22",
+        "web01 ",
+    ] {
+        assert!(!plain.matches(other), "{other}");
+    }
+    let port = Target::new("web01", 2222, None);
+    assert!(port.matches("[web01]:2222"));
+    for other in [
+        "[web01]:22",
+        "[web01]:22222",
+        "[web01]:222",
+        "web01",
+        "[web01]:2222x",
+    ] {
+        assert!(!port.matches(other), "{other}");
+    }
+    // the line of the file decides through the same function: a longer name is never taken for the target
+    let rt = Runtime::new();
+    fs::write(
+        &rt.file,
+        format!(
+            "ssh-ed25519 {} web010\nssh-ed25519 {} [web01]:22\n",
+            fp('B'),
+            fp('C')
+        ),
+    )
+    .unwrap();
+    assert_eq!(offered_as(&rt.file, &plain, uid()), None);
+    assert_eq!(offered_as(&rt.file, &port, uid()), None);
 }

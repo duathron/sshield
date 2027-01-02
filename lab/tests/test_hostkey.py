@@ -318,8 +318,9 @@ def test_a_host_certificate_counts_as_its_base_type(tmp_path):
         with client(tmp_path, lb, cfg) as s:
             assert s.end(WAIT) == ("exited", 3), screen(s)
         events = hostkey_events(tmp_path)
-        assert len(events) == 1 and events[0]["key_type"] in ("ssh-ed25519", None), events
-        assert events[0]["state"] in ("new", "unknown"), events
+        assert len(events) == 1, events
+        assert (events[0]["key_type"], events[0]["state"]) == ("ssh-ed25519", "new"), events
+        assert events[0]["fingerprint"] == host_print(lb), events
         # null control: with a certificate that the client does not trust, ssh itself says no
         bad = config_for(lb, tmp_path, "bad", known="")
         with client(tmp_path, lb, bad) as s:
@@ -370,6 +371,16 @@ def test_a_known_hosts_command_of_the_user_stays_and_the_helper_is_left_out(tmp_
         with Session(home, "", argv=[shld(), "-F", str(cfg), lb.host]) as s:
             assert s.end(WAIT) == ("exited", 3)
         assert hostkey_events(home)[0]["state"] == "new"
+
+
+def test_a_known_hosts_command_of_none_does_not_switch_the_helper_off(tmp_path):
+    with real_run(tmp_path, QUICK) as lb:
+        cfg = config_for(lb, tmp_path, "c", strict="no", known="")
+        with client(tmp_path, lb, cfg, "-o", "KnownHostsCommand=none") as s:
+            assert s.end(WAIT) == ("exited", 3), screen(s)
+        events = hostkey_events(tmp_path)
+        assert [(e["state"], e["key_type"]) for e in events] == [("new", "ssh-ed25519")], events
+        assert "KnownHostsCommand of your own" not in screen(s)
 
 
 @pytest.mark.skipif(KIND != "loopback", reason="needs a lab that listens on a port: a jump host is a connection to it")

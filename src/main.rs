@@ -578,6 +578,41 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_tool_that_was_asked_to_end_checks_no_host_key_and_else_the_check_runs() {
+        let dir = testdir::fresh("shl-mck-");
+        let kit = hostcheck::Login::prepare(None, None, None, &dir);
+        let request = request_for("web01", false, "default");
+        let mut record = None;
+        let mut progress = Progress {
+            reached: Reached::Nothing,
+            started: None,
+            ran: None,
+            declined: None,
+            hostkey_note: None,
+        };
+        // null control: without the request to end, the check runs (and finds no key)
+        let pid = pty::support::in_child(|| {
+            let mut progress = Progress {
+                reached: Reached::Nothing,
+                started: None,
+                ran: None,
+                declined: None,
+                hostkey_note: None,
+            };
+            check_host_key(&kit, &request, &mut None, true, &mut progress).is_some()
+        });
+        pty::support::ok_child(pid);
+        // asked to end: nothing is checked, said or asked
+        let pid = pty::support::in_child(|| {
+            pty::support::ask_to_end();
+            check_host_key(&kit, &request, &mut record, true, &mut progress).is_none()
+                && progress.hostkey_note.is_none()
+        });
+        pty::support::ok_child(pid);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn request_for(host: &str, record: bool, case: &str) -> Request {
         Request {
             ssh_args: Vec::new(),
