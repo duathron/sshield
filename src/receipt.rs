@@ -4,6 +4,7 @@
 //!
 //! Everything that comes from the record or the host goes through `sanitize` (one line) before it is printed.
 
+use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
@@ -94,14 +95,19 @@ pub fn text(facts: &Facts, color: bool) -> String {
 /// Print the receipt on stderr: once, in one write, in colour only when stderr is a terminal and `NO_COLOR` is not set.
 /// Nothing that goes wrong here reaches the user or changes the exit status of the session.
 pub fn show(facts: &Facts) {
-    let color = std::io::stderr().is_terminal()
-        && crate::theme::depth(
-            std::env::var_os("COLORTERM").as_deref(),
-            std::env::var_os("NO_COLOR").as_deref(),
-        ) != crate::theme::Depth::None;
+    let color = in_color(
+        std::io::stderr().is_terminal(),
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
     let _ = std::io::stderr()
         .lock()
         .write_all(text(facts, color).as_bytes());
+}
+
+/// Colour only on a terminal, and not when `NO_COLOR` says no.
+fn in_color(terminal: bool, colorterm: Option<&OsStr>, no_color: Option<&OsStr>) -> bool {
+    terminal && crate::theme::depth(colorterm, no_color) != crate::theme::Depth::None
 }
 
 fn lines(f: &Facts) -> Vec<Line> {
@@ -936,5 +942,56 @@ mod tests {
             text.starts_with("shld     we\\x1b[31mb\\n01  00:00:00  1 command (host report)\n"),
             "{text}"
         );
+    }
+    #[test]
+    fn the_receipt_is_in_colour_only_on_a_terminal_and_not_against_no_color() {
+        let term = Some(OsStr::new("truecolor"));
+        let empty = Some(OsStr::new(""));
+        let set = Some(OsStr::new("1"));
+        // Null control: a terminal with nothing said against it.
+        assert!(in_color(true, None, None));
+        assert!(in_color(true, term, None));
+        // No terminal: no colour, whatever else is said.
+        assert!(!in_color(false, None, None));
+        assert!(!in_color(false, term, None));
+        // `NO_COLOR` that is set and not empty switches it off; an empty one does not.
+        assert!(!in_color(true, None, set));
+        assert!(!in_color(true, term, set));
+        assert!(in_color(true, None, empty));
+    }
+
+    #[test]
+    fn show_writes_the_receipt_once_on_stderr_and_without_colour_when_it_is_no_terminal() {
+        use crate::pty::support::{ok_child, test_child};
+        let dir = crate::testdir::fresh("shl-receipt-");
+        let file = dir.join("stderr");
+        let target = file.clone();
+        let pid = test_child(
+            move || {
+                if let Ok(out) = std::fs::File::create(&target) {
+                    let _ = crate::pty::sys::dup2(std::os::fd::AsRawFd::as_raw_fd(&out), 2);
+                }
+            },
+            || {
+                let modes = Modes::default();
+                show(&Facts {
+                    host: "web01",
+                    duration: Duration::from_secs(2472),
+                    commands: 37,
+                    coverage: &Coverage::Full,
+                    modes: &modes,
+                    shsu: 0,
+                    up: true,
+                    record: Some(&closed(Some([0xab; 32]), 0, 0)),
+                });
+                0
+            },
+        );
+        ok_child(pid);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            plain(&Modes::default())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
