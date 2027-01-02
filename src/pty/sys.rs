@@ -1646,4 +1646,83 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_size_has_the_columns_first_and_the_rows_second() {
+        let size = Winsize(libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 7,
+            ws_ypixel: 9,
+        });
+        assert_eq!(size.size(), (100, 30));
+        assert_eq!(Winsize::unknown().size(), (0, 0));
+    }
+
+    #[test]
+    fn the_free_bytes_of_a_file_are_more_than_nothing_and_less_than_the_disk() {
+        let dir = crate::testdir::fresh("shl-free-");
+        let file = std::fs::File::create(dir.join("f")).unwrap();
+        let free = free_bytes(file.as_raw_fd()).unwrap();
+        // SAFETY: an all-zero `statvfs` is a valid value of the type (plain integers).
+        let mut stat: libc::statvfs = unsafe { zeroed() };
+        // SAFETY: `stat` is a live, writable `statvfs`.
+        assert_eq!(unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stat) }, 0);
+        #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+        let size = (stat.f_blocks as u64) * (stat.f_frsize as u64);
+        assert!(free > 0, "a disk with room for a test");
+        assert!(free <= size, "{free} of {size}");
+        #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+        let unit = stat.f_frsize as u64;
+        assert_eq!(free % unit, 0, "whole blocks of {unit} bytes");
+        assert!(size > 0);
+        // Null control: a file that is not a file of a disk (a closed descriptor) is an error, not a number.
+        assert!(free_bytes(-1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_offset_of_the_local_time_zone_follows_the_zone_and_the_season() {
+        const WINTER: i64 = 1_799_971_200; // 2027-01-15, midnight UTC
+        const SUMMER: i64 = 1_815_609_600; // 2027-07-15
+        let zone = |name: &'static CStr| {
+            move || {
+                // SAFETY: both strings are NUL-terminated; the child has one thread.
+                unsafe {
+                    libc::setenv(c"TZ".as_ptr(), name.as_ptr(), 1);
+                    libc::tzset();
+                }
+            }
+        };
+        let cases: [(&'static CStr, i32, i32); 3] = [
+            (c"UTC0", 0, 0),
+            (c"EST5EDT,M3.2.0,M11.1.0", -5 * 3600, -4 * 3600),
+            (c"IST-5:30", 19_800, 19_800),
+        ];
+        for (name, winter, summer) in cases {
+            let pid = test_child(zone(name), || {
+                // A time that no calendar holds: the system cannot tell, and the answer is 0 (not the zone).
+                i32::from(
+                    local_offset(WINTER) != winter
+                        || local_offset(SUMMER) != summer
+                        || local_offset(i64::MAX) != 0,
+                )
+            });
+            match peek_child(pid).unwrap() {
+                Peek::Ended(status) => assert_eq!(
+                    decode(status),
+                    Ended::Exit(0),
+                    "{name:?}: {winter} in winter, {summer} in summer"
+                ),
+                Peek::Stopped => panic!("the child was only expected to end"),
+            }
+            reap(pid).unwrap();
+        }
+        // Null control: the same check with a wrong expectation ends with 1.
+        let pid = test_child(zone(c"IST-5:30"), || i32::from(local_offset(WINTER) != 0));
+        match peek_child(pid).unwrap() {
+            Peek::Ended(status) => assert_eq!(decode(status), Ended::Exit(1)),
+            Peek::Stopped => panic!("the child was only expected to end"),
+        }
+        reap(pid).unwrap();
+    }
 }

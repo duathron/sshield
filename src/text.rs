@@ -1051,6 +1051,173 @@ mod tests {
         assert_eq!(redact("a=1 token=x password=y mysql -pZ").1, 3);
     }
 
+    /// A call that must end: a rule that loops on a text stops the test and does not hold the run up.
+    fn within<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("no result within 5 s"))
+    }
+
+    /// The bounds of each rule, one character below and above, with the secret at the end of the text and with text
+    /// behind it, and with the secret straight after the marker.
+    #[test]
+    fn the_bounds_of_the_rules_each_with_its_neighbour() {
+        let label40 = format!("{}PRIVATE KEY", "X".repeat(29));
+        let label41 = format!("{}PRIVATE KEY", "X".repeat(30));
+        let key = |label: &str| format!("-----BEGIN {label}-----\nabc\n-----END {label}-----");
+        let (k40, k41) = (key(&label40), key(&label41));
+        let cases: Vec<(String, String)> = vec![
+            // a private key: a label of 40 characters is one, of 41 is not
+            (k40.clone(), "[redacted:private-key]".into()),
+            (format!("{k40} x"), "[redacted:private-key] x".into()),
+            (k41.clone(), k41),
+            // a URL password of one character, at the end, and with text behind it
+            (
+                "https://u:p@host".into(),
+                "https://u:[redacted:url-password]@host".into(),
+            ),
+            (
+                "https://u:p@h/x".into(),
+                "https://u:[redacted:url-password]@h/x".into(),
+            ),
+            (
+                "https://u::p@h".into(),
+                "https://u:[redacted:url-password]@h".into(),
+            ),
+            // an AWS key: at the end, followed by a space, by a capital (too long) and by a small letter (not a key)
+            ("AKIAIOSFODNN7EXAMPLE".into(), "[redacted:aws-key]".into()),
+            (
+                "AKIAIOSFODNN7EXAMPLE x".into(),
+                "[redacted:aws-key] x".into(),
+            ),
+            (
+                "AKIAIOSFODNN7EXAMPLEX".into(),
+                "AKIAIOSFODNN7EXAMPLEX".into(),
+            ),
+            (
+                "AKIAIOSFODNN7EXAMPLEx".into(),
+                "AKIAIOSFODNN7EXAMPLEx".into(),
+            ),
+            // a Slack token: ten characters is the least, and the text behind it stays
+            ("xoxb-1234567890".into(), "[redacted:slack-token]".into()),
+            ("xoxb-123456789".into(), "xoxb-123456789".into()),
+            (
+                "xoxb-1234567890 x".into(),
+                "[redacted:slack-token] x".into(),
+            ),
+            (
+                "xoxb-1234567890-abcdefghij x".into(),
+                "[redacted:slack-token] x".into(),
+            ),
+            (
+                "xapp-1234567890 x".into(),
+                "[redacted:slack-token] x".into(),
+            ),
+            // a JWT needs a payload
+            ("eyJ..x".into(), "eyJ..x".into()),
+            ("eyJa.b.c x".into(), "[redacted:jwt] x".into()),
+            ("eyJa.b.".into(), "[redacted:jwt]".into()),
+            // the value of a name: one character, straight after the marker, at the end, and the end of a line
+            ("token=x".into(), "token=[redacted:token]".into()),
+            ("token=x y".into(), "token=[redacted:token] y".into()),
+            ("KEY_SECRET=x".into(), "KEY_SECRET=[redacted:secret]".into()),
+            ("token= x".into(), "token= x".into()),
+            ("token=".into(), "token=".into()),
+            ("token=;x".into(), "token=;x".into()),
+            // `Authorization:` with a line end of either kind, and at the end of the text
+            (
+                "Authorization: abc\r\nnext".into(),
+                "Authorization: [redacted:authorization]\r\nnext".into(),
+            ),
+            (
+                "Authorization: abc\r".into(),
+                "Authorization: [redacted:authorization]\r".into(),
+            ),
+            (
+                "Authorization: a".into(),
+                "Authorization: [redacted:authorization]".into(),
+            ),
+            ("Authorization:\r\nx".into(), "Authorization:\r\nx".into()),
+            // two secrets in one text: the second one is found after the first
+            (
+                "password=a token=b".into(),
+                "password=[redacted:password] token=[redacted:token]".into(),
+            ),
+            (
+                "https://u:p@h token=b AKIAIOSFODNN7EXAMPLE".into(),
+                "https://u:[redacted:url-password]@h token=[redacted:token] [redacted:aws-key]"
+                    .into(),
+            ),
+            // the end of a word with quotes and backslashes
+            (
+                "PASSWORD=\"a b\" next".into(),
+                "PASSWORD=[redacted:password] next".into(),
+            ),
+            (
+                "PASSWORD='a\\'b c' next".into(),
+                "PASSWORD=[redacted:password] c' next".into(),
+            ),
+            (
+                "PASSWORD=\"abc".into(),
+                "PASSWORD=[redacted:password]".into(),
+            ),
+            (
+                "PASSWORD=\"abc\nnext".into(),
+                "PASSWORD=[redacted:password]\nnext".into(),
+            ),
+            (
+                "TOKEN=a\\ b next".into(),
+                "TOKEN=[redacted:token] next".into(),
+            ),
+            (
+                "TOKEN=a\\;b next".into(),
+                "TOKEN=[redacted:token] next".into(),
+            ),
+        ];
+        for (text, want) in cases {
+            let shown = text.clone();
+            assert_eq!(within(move || red(&text)), want, "{shown:?}");
+        }
+    }
+
+    /// Rules that give a place with nothing in it (`redact` drops such a place): what the rule itself says.
+    #[test]
+    fn a_rule_that_finds_no_secret_gives_no_place() {
+        let mut mysql = false;
+        for text in [&b"password="[..], b"password= x", b"token=;x"] {
+            assert!(word(text, 0, &mut mysql).is_none(), "{text:?}");
+        }
+        // Null control: one character is a place, and its bounds are those of the value.
+        let hit = word(b"password=x", 0, &mut mysql).unwrap();
+        assert_eq!((hit.from, hit.to, hit.rule), (9, 10, "password"));
+        assert!(url_password(b"https://bob:@host", 5).is_none());
+        assert!(url_password(b"https://u:@h", 5).is_none());
+        let hit = url_password(b"https://u:p@h", 5).unwrap();
+        assert_eq!((hit.from, hit.to, hit.rule), (10, 11, "url-password"));
+    }
+
+    #[test]
+    fn a_number_of_digits_is_read_up_to_its_count() {
+        // The bound of an escape: two digits of hex, three of octal, and what follows is text.
+        for (word, want) in [
+            (&b"$'\\x41BC'"[..], &b"ABC"[..]),
+            (b"$'\\x4'", b"\x04"),
+            (b"$'\\x4g'", b"\x04g"),
+            (b"$'\\1011'", b"A1"),
+            (b"$'\\10'", b"\x08"),
+            (b"$'\\1'", b"\x01"),
+        ] {
+            assert_eq!(unquote(word).as_deref(), Some(want), "{word:?}");
+        }
+        // A `$` without a quote behind it is no start of a word.
+        for word in [&b"$a'b"[..], b"a$b", b"$"] {
+            assert_eq!(unquote(word), None, "{word:?}");
+        }
+    }
+
     #[test]
     fn a_secret_that_is_the_last_thing_and_unicode_around_it() {
         assert_eq!(red("äö token=\u{1f600}x ü"), "äö token=[redacted:token] ü");

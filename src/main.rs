@@ -510,4 +510,69 @@ mod tests {
             );
         }
     }
+    fn request_for(host: &str, record: bool, case: &str) -> Request {
+        Request {
+            ssh_args: Vec::new(),
+            host: OsString::from(host),
+            modes: bootstrap::Modes::default(),
+            record,
+            case: record::event::CaseName::new(case).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_host_is_what_stands_after_the_last_at_sign_and_nothing_else() {
+        for (typed, host) in [
+            ("web01", "web01"),
+            ("root@web01", "web01"),
+            ("a@b@web01", "web01"),
+            ("web01.example.org", "web01.example.org"),
+            ("user@", ""),
+            ("", ""),
+        ] {
+            assert_eq!(
+                host_of(&request_for(typed, true, "default")),
+                host,
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_before_the_session_names_the_host_the_case_and_whether_it_is_kept() {
+        assert_eq!(
+            status_line(&request_for("root@web01", true, "acme-0142")),
+            "shld  web01  case acme-0142  recording"
+        );
+        assert_eq!(
+            status_line(&request_for("web01", false, "default")),
+            "shld  web01  case default  not recorded (--no-record)"
+        );
+    }
+
+    #[test]
+    fn a_record_is_made_only_when_the_session_is_recorded() {
+        assert!(
+            record_of(&request_for("web01", false, "default"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_session_that_did_not_run_says_why_and_one_that_ran_says_nothing() {
+        assert_eq!(
+            refusal_reason(&Ok(Finished::Refused("x".into()))),
+            Some("no session was opened")
+        );
+        assert_eq!(
+            refusal_reason(&Err("shld: x".to_string())),
+            Some("the tool failed")
+        );
+        assert_eq!(refusal_reason(&Ok(Finished::Ending(Ending::Exit(0)))), None);
+        assert_eq!(
+            refusal_reason(&Ok(Finished::Ending(Ending::Signal(9)))),
+            None
+        );
+    }
 }

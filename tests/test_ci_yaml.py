@@ -251,6 +251,28 @@ def rule_cargo_deny(t: Tree) -> list[str]:
     return bad
 
 
+def rule_small_disk(t: Tree) -> list[str]:
+    """The unit tests of a full disk run in CI and are red, not skipped, when they find no small disk: the `rust` job
+    mounts a small tmpfs before check.sh and names it, and the Linux shard containers get one as well."""
+    bad = []
+    runs = job_runs(load(t.ci), "rust")
+    names = [name for name, _ in runs]
+    mount = [text for name, text in runs if name == "small disk"]
+    if len(mount) != 1 or "mount -t tmpfs" not in mount[0] or "size=3m" not in mount[0]:
+        bad.append("small-disk: the rust job has no step that mounts a small tmpfs")
+    else:
+        for var in ("SHLD_SMALL_DISK=/mnt/small", "SHLD_REQUIRE_SMALL_DISK=1"):
+            if f'echo "{var}" >> "$GITHUB_ENV"' not in mount[0]:
+                bad.append(f"small-disk: the rust job does not set {var}")
+    if "small disk" in names and "check.sh" in names and names.index("small disk") > names.index("check.sh"):
+        bad.append("small-disk: the small disk is made after check.sh")
+    body = shard_body(t.linux)
+    for part in ("--tmpfs /small:size=3m", "-e SHLD_SMALL_DISK=/small", "-e SHLD_REQUIRE_SMALL_DISK=1"):
+        if part not in body:
+            bad.append(f"small-disk: a shard container lacks {part}")
+    return bad
+
+
 def rule_lab_jobs(t: Tree) -> list[str]:
     """What each lab job runs. The container runs never have the network and mount the source read-only. The Linux lab
     runs are in scripts/ci-linux.sh; the workflow starts them (two containers at once), the macOS ones stay in steps."""
@@ -485,6 +507,7 @@ RULES = [
     rule_tier_workflow,
     rule_ci_does_not_read_the_text,
     rule_cargo_deny,
+    rule_small_disk,
     rule_lab_jobs,
     rule_no_install,
     rule_lab_count,
@@ -535,6 +558,13 @@ TIER_RUN = 'git -c core.fsmonitor=false show "origin/$BASE_REF:'
 CI_ENV = '      UV_PYTHON: "3.14"\n    steps:\n      - uses'
 
 NULL_CONTROLS = [
+    (rule_small_disk, "no mount", lambda: ci("sudo mount -t tmpfs -o size=3m,mode=1777 tmpfs /mnt/small", "true")),
+    (rule_small_disk, "not required", lambda: ci('echo "SHLD_REQUIRE_SMALL_DISK=1" >> "$GITHUB_ENV"', "true")),
+    (rule_small_disk, "not named", lambda: ci('echo "SHLD_SMALL_DISK=/mnt/small" >> "$GITHUB_ENV"', "true")),
+    (rule_small_disk, "no step", lambda: ci("- name: small disk", "- name: other disk")),
+    (rule_small_disk, "shard without tmpfs", lambda: linux("--tmpfs /small:size=3m ", "")),
+    (rule_small_disk, "shard without name", lambda: linux("-e SHLD_SMALL_DISK=/small ", "")),
+    (rule_small_disk, "shard without require", lambda: linux("-e SHLD_REQUIRE_SMALL_DISK=1 ", "")),
     (rule_pinned_actions, "tag instead of sha", lambda: SHIPPED._replace(ci=SHA_RE.sub(r"\1v7", TEXT, count=1))),
     (rule_pinned_actions, "short sha", lambda: SHIPPED._replace(ci=SHA_RE.sub(r"\g<1>3d3c42e", TEXT, count=1))),
     (rule_pinned_actions, "other action", lambda: ci("astral-sh/setup-uv@", "someone/else@")),
