@@ -153,8 +153,9 @@ impl Omitted {
 }
 
 /// A path for the command line of `ssh`: absolute, without `"`, `\` and control characters (`ssh` splits the command
-/// at blanks and quotes), every `%` doubled (`ssh` expands `%` in the command).
-fn quoted(path: &Path) -> Result<Vec<u8>, Omitted> {
+/// at blanks and quotes). `ssh` expands `%` in the arguments but not in the program (measured with OpenSSH 10.5): an
+/// argument has every `%` doubled, the program none.
+fn quoted(path: &Path, expanded: bool) -> Result<Vec<u8>, Omitted> {
     let bytes = path.as_os_str().as_bytes();
     let odd = |b: &u8| matches!(b, b'"' | b'\\') || *b < 0x20 || *b == 0x7f;
     if !path.is_absolute() || bytes.iter().any(odd) {
@@ -164,7 +165,7 @@ fn quoted(path: &Path) -> Result<Vec<u8>, Omitted> {
     out.push(b'"');
     for b in bytes {
         out.push(*b);
-        if *b == b'%' {
+        if expanded && *b == b'%' {
             out.push(b'%');
         }
     }
@@ -177,9 +178,9 @@ pub fn helper_option(binary: &Path, file: &Path, config: &Config) -> Result<OsSt
     if config.own_command {
         return Err(Omitted::OwnCommand);
     }
-    let mut out = quoted(binary)?;
+    let mut out = quoted(binary, false)?;
     out.extend_from_slice(b" __hostkey ");
-    out.extend(quoted(file)?);
+    out.extend(quoted(file, true)?);
     out.extend_from_slice(b" %I %H %t %f");
     Ok(OsString::from_vec(out))
 }

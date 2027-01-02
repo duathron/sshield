@@ -308,12 +308,14 @@ fn run_recorded(
         std::env::var_os("COLORTERM").as_deref(),
         std::env::var_os("NO_COLOR").as_deref(),
     );
+    // Once: the record says it, and the host key helper needs it (the option is from OpenSSH 8.5).
+    let version = ssh::version(ssh);
     let built = bootstrap::build(&request.modes, &theme::CATPPUCCIN, depth);
     // The first line of the record, before anything that can fail: a record without it reads as changed, not as failed.
     if let Some(record) = record.as_mut() {
         let payload = built.as_ref().ok().map(|b| b.payload.as_slice());
         let user = recording::config_user(config);
-        record.start(request, args, &user, payload, ssh::version(ssh));
+        record.start(request, args, &user, payload, version.clone());
     }
     let bootstrap = built.map_err(own)?;
     let dir = RuntimeDir::create()
@@ -322,7 +324,12 @@ fn run_recorded(
         return Ok(Finished::Ending(Ending::Signal(sig)));
     }
     progress.reached = Reached::LoginFailed;
-    let kit = hostcheck::Login::prepare(config, hostcheck::own_binary().as_deref(), dir.path());
+    let kit = hostcheck::Login::prepare(
+        config,
+        version.as_deref(),
+        hostcheck::own_binary().as_deref(),
+        dir.path(),
+    );
     let result = match login::open(ssh, request, &dir, kit.option()) {
         // Asked to end during the login: `run` starts nothing then, and returns that signal.
         Ok(Ending::Exit(0)) => {

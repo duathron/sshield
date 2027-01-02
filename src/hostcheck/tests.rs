@@ -8,6 +8,7 @@ use serde_json::Value;
 
 const FP1: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const FP2: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+const VERSION: &str = "OpenSSH_9.9p1, OpenSSL 3.0.0";
 const CONFIG: &[u8] = b"user lab\nhostname web01\nport 22\nknownhostscommand none\n";
 
 /// A console that answers from a list and remembers what it was told and asked.
@@ -75,7 +76,12 @@ impl Rig {
     fn with(config: &[u8]) -> Rig {
         let store = crate::testdir::fresh("shl-hc-");
         let run = crate::testdir::fresh("shl-hr-");
-        let login = Login::prepare(Some(config), Some(Path::new("/opt/shld")), &run);
+        let login = Login::prepare(
+            Some(config),
+            Some(VERSION),
+            Some(Path::new("/opt/shld")),
+            &run,
+        );
         Rig { store, run, login }
     }
 
@@ -145,9 +151,15 @@ fn events(recorder: &Recorder) -> Vec<Value> {
 
 #[test]
 fn the_helper_is_given_to_ssh_unless_something_speaks_against_it() {
-    let dir = crate::testdir::fresh("shl-hp-");
+    let bin = Some(Path::new("/opt/shld"));
+    let own_command = b"hostname web01\nport 22\nknownhostscommand /bin/true\n";
+    let run = |config: Option<&[u8]>, version: Option<&str>, bin: Option<&Path>| {
+        let dir = crate::testdir::fresh("shl-hp-");
+        let login = Login::prepare(config, version, bin, &dir);
+        (login, dir)
+    };
     // null control: the plain case gets the option, with the binary, the file and the four values of ssh
-    let plain = Login::prepare(Some(CONFIG), Some(Path::new("/opt/shld")), &dir);
+    let (plain, dir) = run(Some(CONFIG), Some(VERSION), bin);
     let option = plain.option().unwrap().to_string_lossy().into_owned();
     assert_eq!(
         option,
@@ -157,60 +169,79 @@ fn the_helper_is_given_to_ssh_unless_something_speaks_against_it() {
         )
     );
     assert!(plain.notice.is_none() && dir.join("hostkey").exists());
-    // a command of his own stays; no new file is made for a helper that is not used
-    let dir2 = crate::testdir::fresh("shl-hp-");
-    let own = Login::prepare(
-        Some(b"hostname web01\nport 22\nknownhostscommand /bin/true\n"),
-        Some(Path::new("/opt/shld")),
-        &dir2,
-    );
-    assert!(own.option().is_none());
-    assert!(
-        own.notice
-            .as_deref()
-            .unwrap()
-            .contains("KnownHostsCommand of your own")
-    );
-    // an ssh that does not know the option would fail with it
-    let old = Login::prepare(
-        Some(b"hostname web01\nport 22\n"),
-        Some(Path::new("/opt/shld")),
-        &dir2,
-    );
-    assert!(old.option().is_none());
-    assert!(
-        old.notice
-            .as_deref()
-            .unwrap()
-            .contains("no KnownHostsCommand")
-    );
-    // no binary, a binary with a quote, no configuration, a configuration without a port
-    let no_binary = Login::prepare(Some(CONFIG), None, &crate::testdir::fresh("shl-hp-"));
-    assert!(no_binary.option().is_none() && no_binary.notice.is_some());
-    let quote = Login::prepare(
-        Some(CONFIG),
-        Some(Path::new("/opt/a\"b/shld")),
-        &crate::testdir::fresh("shl-hp-"),
-    );
-    assert!(quote.option().is_none() && quote.notice.as_deref().unwrap().contains("quote"));
-    let none = Login::prepare(
-        None,
-        Some(Path::new("/opt/shld")),
-        &crate::testdir::fresh("shl-hp-"),
-    );
-    assert!(none.option().is_none() && none.notice.is_some());
-    let no_port = Login::prepare(
-        Some(b"hostname web01\n"),
-        Some(Path::new("/opt/shld")),
-        &crate::testdir::fresh("shl-hp-"),
-    );
-    assert!(no_port.option().is_none() && no_port.notice.is_some());
+    // each of these gives no option, and a line for the receipt that says why
+    type Case<'a> = (&'a str, Option<&'a [u8]>, Option<&'a str>, Option<&'a Path>);
+    let cases: [Case; 8] = [
+        ("of your own", Some(own_command), Some(VERSION), bin),
+        (
+            "no KnownHostsCommand",
+            Some(CONFIG),
+            Some("OpenSSH_8.4p1"),
+            bin,
+        ),
+        (
+            "no KnownHostsCommand",
+            Some(CONFIG),
+            Some("Dropbear v2022"),
+            bin,
+        ),
+        ("no KnownHostsCommand", Some(CONFIG), None, bin),
+        ("path of this program", Some(CONFIG), Some(VERSION), None),
+        (
+            "quote",
+            Some(CONFIG),
+            Some(VERSION),
+            Some(Path::new("/opt/a\"b/shld")),
+        ),
+        ("no host or port", None, Some(VERSION), bin),
+        (
+            "no host or port",
+            Some(b"hostname web01\n"),
+            Some(VERSION),
+            bin,
+        ),
+    ];
+    for (why, config, version, binary) in cases {
+        let (login, dir) = run(config, version, binary);
+        assert!(login.option().is_none(), "{why}");
+        assert!(
+            login.notice.as_deref().unwrap().contains(why),
+            "{why}: {:?}",
+            login.notice
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
     // a runtime directory that cannot hold the file
-    let missing = dir2.join("nothing-here");
-    let lost = Login::prepare(Some(CONFIG), Some(Path::new("/opt/shld")), &missing);
+    let lost = Login::prepare(Some(CONFIG), Some(VERSION), bin, &dir.join("nothing-here"));
     assert!(lost.option().is_none() && lost.notice.as_deref().unwrap().contains("cannot be made"));
     let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn the_option_exists_from_openssh_8_5_on() {
+    for yes in [
+        "OpenSSH_8.5p1, OpenSSL 1.1.1",
+        "OpenSSH_8.5",
+        "OpenSSH_8.9p1 Ubuntu-3",
+        "OpenSSH_9.0p1",
+        "OpenSSH_10.5p1, LibreSSL 3.3.6",
+        "OpenSSH_9.10p1",
+    ] {
+        assert!(has_known_hosts_command(Some(yes)), "{yes}");
+    }
+    for no in [
+        "OpenSSH_8.4p1",
+        "OpenSSH_7.9p1",
+        "OpenSSH_8",
+        "OpenSSH_",
+        "OpenSSH_x.y",
+        "Dropbear",
+        "",
+        " OpenSSH_9.0",
+    ] {
+        assert!(!has_known_hosts_command(Some(no)), "{no}");
+    }
+    assert!(!has_known_hosts_command(None));
 }
 
 // --- after the login: the states
@@ -256,6 +287,12 @@ fn a_new_host_is_remembered_after_the_login_and_asks_nothing() {
     other.run("beta", Some(&mut recorder), false, &mut Fake::default());
     assert!(other.bytes_of("beta").is_none());
     assert_eq!(events(&recorder)[0]["state"], "new");
+    // a login that failed and showed no key: no event (null control: the same with a key, above; a login that went
+    // through without a key writes one, in the test of the unknown key)
+    let silent = Rig::new();
+    let mut recorder = silent.recorder("beta");
+    silent.run("beta", Some(&mut recorder), false, &mut Fake::default());
+    assert!(events(&recorder).is_empty());
 }
 
 #[test]
@@ -478,6 +515,7 @@ fn the_receipt_line_is_the_reason_of_the_login_and_else_that_the_helper_gave_not
     let dir = crate::testdir::fresh("shl-hn-");
     let login = Login::prepare(
         Some(b"hostname web01\nport 22\nknownhostscommand /bin/true\n"),
+        Some(VERSION),
         Some(Path::new("/opt/shld")),
         &dir,
     );

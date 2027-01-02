@@ -843,7 +843,7 @@ fn config(own: bool) -> Config {
 }
 
 #[test]
-fn the_option_quotes_both_paths_and_doubles_every_percent() {
+fn the_option_quotes_both_paths_and_doubles_every_percent_of_the_file_and_none_of_the_program() {
     let good =
         |bin: &str, file: &str| helper_option(Path::new(bin), Path::new(file), &config(false));
     assert_eq!(
@@ -855,7 +855,7 @@ fn the_option_quotes_both_paths_and_doubles_every_percent() {
     assert_eq!(
         good("/opt/my tools/100%/shld", "/tmp/a b/%h/hostkey"),
         Ok(os(
-            "\"/opt/my tools/100%%/shld\" __hostkey \"/tmp/a b/%%h/hostkey\" %I %H %t %f"
+            "\"/opt/my tools/100%/shld\" __hostkey \"/tmp/a b/%%h/hostkey\" %I %H %t %f"
         ))
     );
     // Anything that the splitting of ssh would read in another way: the helper is left out.

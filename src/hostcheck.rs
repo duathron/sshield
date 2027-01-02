@@ -10,7 +10,6 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::args::value_of;
 use crate::case::{self, CaseFile, Cases, Decision, State};
 use crate::hostkey::{self, Config, Offered};
 use crate::pty::{self, sys};
@@ -37,9 +36,14 @@ pub struct Login {
 }
 
 impl Login {
-    /// `config` is the output of `ssh -G` for the arguments of the user, `binary` the absolute path of this program with
-    /// every link resolved, `dir` the runtime directory.
-    pub fn prepare(config: Option<&[u8]>, binary: Option<&Path>, dir: &Path) -> Login {
+    /// `config` is the output of `ssh -G` for the arguments of the user, `version` the line of `ssh -V`, `binary` the
+    /// absolute path of this program with every link resolved, `dir` the runtime directory.
+    pub fn prepare(
+        config: Option<&[u8]>,
+        version: Option<&str>,
+        binary: Option<&Path>,
+        dir: &Path,
+    ) -> Login {
         let parsed = config.and_then(hostkey::parse_config);
         let mut login = Login {
             option: None,
@@ -47,13 +51,13 @@ impl Login {
             config: parsed.clone(),
             notice: None,
         };
-        login.notice = login.arm(config, parsed.as_ref(), binary, dir).err();
+        login.notice = login.arm(version, parsed.as_ref(), binary, dir).err();
         login
     }
 
     fn arm(
         &mut self,
-        output: Option<&[u8]>,
+        version: Option<&str>,
         parsed: Option<&Config>,
         binary: Option<&Path>,
         dir: &Path,
@@ -61,11 +65,8 @@ impl Login {
         let not_read = |why: &str| format!("host key not read: {why}, the key counts as unknown");
         let parsed =
             parsed.ok_or_else(|| not_read("the configuration of ssh has no host or port"))?;
-        // Before OpenSSH 8.5 `ssh -G` does not know the option, and the login would fail with it.
-        if output
-            .and_then(|o| value_of(o, b"knownhostscommand"))
-            .is_none()
-        {
+        // Before OpenSSH 8.5 the option is unknown, and the login would fail with it.
+        if !has_known_hosts_command(version) {
             return Err(not_read("this ssh has no KnownHostsCommand"));
         }
         let binary = binary.ok_or_else(|| not_read("the path of this program is not known"))?;
@@ -85,6 +86,17 @@ impl Login {
     fn offered(&self) -> Option<Offered> {
         hostkey::offered(self.file.as_deref()?, &self.config.as_ref()?.target)
     }
+}
+
+/// Whether the `ssh` of this version line (`OpenSSH_9.9p1, ...`) has the option `KnownHostsCommand` (8.5 and later). A
+/// line that is not from OpenSSH, or not there, says no: the option is then not given.
+fn has_known_hosts_command(version: Option<&str>) -> bool {
+    let Some(numbers) = version.and_then(|line| line.strip_prefix("OpenSSH_")) else {
+        return false;
+    };
+    let mut parts = numbers.split(|c: char| !c.is_ascii_digit());
+    let mut next = || parts.next().and_then(|n| n.parse::<u32>().ok());
+    matches!((next(), next()), (Some(major), Some(minor)) if (major, minor) >= (8, 5))
 }
 
 /// This program, as a path that `ssh` can start: absolute, links resolved.
@@ -158,7 +170,10 @@ pub fn after(
             elsewhere: Vec::new(),
         },
     };
-    if let Some(recorder) = recorder.as_deref_mut() {
+    // A login that failed and showed no key has nothing to record.
+    if let Some(recorder) = recorder.as_deref_mut()
+        && (succeeded || offered.is_some())
+    {
         let at = recorder.now();
         recorder.event(
             Event::HostKey(HostKey {
@@ -254,8 +269,12 @@ impl Console for Terminal {
     }
 }
 
+/// How long the wait for the terminal lasts before the tool looks at its signals again.
+const LOOK_EVERY_MS: i32 = 100;
+
 /// One byte from the terminal, read alone so that nothing typed ahead is taken. `None` at the end of the input, at an
-/// error and when the tool was asked to end (Ctrl-C). A stop by Ctrl-Z and the continue after it go on with the read.
+/// error and when the tool was asked to end (Ctrl-C). A stop by Ctrl-Z and the continue after it go on with the read. A
+/// signal that comes between the look and the wait is seen at the next look, at most `LOOK_EVERY_MS` later.
 fn next_byte() -> Option<u8> {
     let mut byte = [0u8; 1];
     loop {
@@ -267,7 +286,7 @@ fn next_byte() -> Option<u8> {
             Ok(Some(_)) | Err(_) => return None,
             Ok(None) => {
                 let mut wait = [sys::interest(sys::STDIN, libc::POLLIN)];
-                if sys::poll(&mut wait, -1).is_err() {
+                if sys::poll(&mut wait, LOOK_EVERY_MS).is_err() {
                     return None;
                 }
             }
