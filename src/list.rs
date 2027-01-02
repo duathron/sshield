@@ -615,6 +615,65 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_a_session_from_its_shortest_length_on_and_never_below() {
+        // The shortest name: the time, `-`, one character of the host, `-`, four digits of hex: 23 bytes.
+        let shortest = "20270101T120000Z-a-0000";
+        assert_eq!(shortest.len(), 23);
+        assert!(is_session_id(shortest));
+        // Every prefix of a good name is no session, and none of them panics (20, 21 and 22 bytes are among them).
+        for cut in 0..shortest.len() {
+            assert!(!is_session_id(&shortest[..cut]), "{:?}", &shortest[..cut]);
+        }
+        // Every name of the lengths 20 to 22, in the shapes that a short name can have.
+        for name in [
+            "20270101T120000Z-a-0",
+            "20270101T120000Z-a-00",
+            "20270101T120000Z-a-000",
+            "20270101T120000Z--0000",
+            "20270101T120000Z-aa000",
+            "20270101T120000Z--a000",
+        ] {
+            assert!((20..=22).contains(&name.len()), "{name:?}");
+            assert!(!is_session_id(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn the_table_pads_every_cell_but_the_last_and_counts_characters() {
+        let row = |cells: [&str; 7]| Row(cells.map(str::to_string));
+        let rows = [
+            row(["a", "bb", "c", "dddd", "e", "f", "g"]),
+            row(["aaa", "b", "cc", "d", "eee", "ff", "ggg"]),
+        ];
+        assert_eq!(
+            table(&rows, false),
+            [
+                "a    bb  c   dddd  e    f   g",
+                "aaa  b   cc  d     eee  ff  ggg"
+            ]
+        );
+        // With the header, its cells count for the width, and the last cell of a line has no blank behind it.
+        let with = table(&rows, true);
+        assert_eq!(with[0], "ID   START  DURATION  HOST  CASE  COMMANDS  STATE");
+        assert_eq!(with[1], "a    bb     c         dddd  e     f         g");
+        assert!(with.iter().all(|line| !line.ends_with(' ')), "{with:?}");
+        // A wide character is one cell of width 1 (the width is counted in characters, not in bytes).
+        let wide = [
+            row(["äö", "b", "c", "d", "e", "f", "g"]),
+            row(["aa", "b", "c", "d", "e", "f", "g"]),
+        ];
+        assert_eq!(
+            table(&wide, false),
+            ["äö  b  c  d  e  f  g", "aa  b  c  d  e  f  g"]
+        );
+        // Null control: one row needs no more than two blanks between its cells.
+        assert_eq!(
+            table(&wide[1..], false),
+            ["aa  b  c  d  e  f  g".to_string()]
+        );
+    }
+
+    #[test]
     fn the_time_of_a_session_is_read_from_its_name_when_the_first_line_is_not_there() {
         assert_eq!(
             time_of_id(ID).map(|s| s.text()),
