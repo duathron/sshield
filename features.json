@@ -81,7 +81,7 @@
     "title": "T3d: host key and cases: changed-host-key notice, binding of a case to host keys",
     "tier": "HIGH",
     "status": "failing",
-    "smoke_test": null
+    "smoke_test": "tests/test_smoke_hostkey.py::test_a_key_is_learned_then_known_and_a_changed_key_is_asked_about_and_refused"
   },
   {
     "id": "F013",
