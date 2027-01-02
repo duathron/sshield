@@ -1676,4 +1676,160 @@ mod tests {
         let json = serde_json::to_string(&s.events).unwrap_or_default();
         assert!(!json.contains("typed"));
     }
+    #[test]
+    fn the_first_text_of_a_shell_is_its_start_only_without_a_number_and_without_a_text() {
+        let text = |hist: Option<u64>, text: &[u8]| {
+            let mut tl = Timeline::new();
+            let added = tl.mark(
+                mark(
+                    1,
+                    Kind::Text {
+                        hist,
+                        text: text.to_vec(),
+                    },
+                ),
+                10,
+                t(1),
+            );
+            warns(&added)
+        };
+        // Null control: no number and no text is the start of the shell, and is taken.
+        assert_eq!(text(None, b""), 0);
+        // A number, or a text, is a copy of old output at the start of a shell: ignored.
+        assert_eq!(text(Some(3), b""), 1);
+        assert_eq!(text(None, b"ls"), 1);
+        assert_eq!(text(Some(3), b"ls"), 1);
+    }
+
+    #[test]
+    fn a_line_that_nothing_answered_is_open_only_when_a_command_or_an_enter_is_open() {
+        // Nothing open, an Enter at a prompt that is drawn but not ended: typed ahead, and the gap says so.
+        let mut s = Shell::bare();
+        s.send(d(1, 0, "/"));
+        s.send(a(1, 1));
+        s.tl.enter(s.off, t(500));
+        match s.tl.finish(s.off, t(600)).1 {
+            Coverage::Gap {
+                enters: 1,
+                cause: Some(cause),
+                ..
+            } => assert!(cause.contains("typed before their prompt"), "{cause}"),
+            other => panic!("{other:?}"),
+        }
+        // An Enter is open (no `C` for it): the marks stopped while it was open, and there is no other cause.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(500));
+        s.tl.enter(s.off, t(501));
+        assert!(matches!(
+            s.tl.finish(s.off, t(600)).1,
+            Coverage::Gap {
+                enters: 1,
+                cause: None,
+                ..
+            }
+        ));
+        // A command is open (its `C` came), no Enter of the line is left.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(500));
+        s.send(c(1, 1, "sleep 9"));
+        s.tl.enter(s.off, t(501));
+        assert!(matches!(
+            s.tl.finish(s.off, t(600)).1,
+            Coverage::Gap {
+                enters: 1,
+                cause: None,
+                ..
+            }
+        ));
+        // Nothing is open and no Enter came: full.
+        let mut s = Shell::new();
+        s.run(1, 1, "id", 0, "/");
+        assert_eq!(s.tl.finish(s.off, t(600)).1, Coverage::Full);
+    }
+
+    #[test]
+    fn a_mark_of_the_outer_shell_closes_the_shells_above_it_only_with_the_next_number_of_a_prompt()
+    {
+        // The inner shell is open; the outer shell says something that is no "next prompt".
+        let open = || {
+            let mut s = Shell::new();
+            s.tl.enter(s.off, t(300));
+            s.send(c(1, 1, "shsu"));
+            s.tl.open_level(B2);
+            s.send(inner(B2, d(1, 0, "/root")));
+            s.send(inner(B2, a(1, 1)));
+            s.send(inner(B2, b(1)));
+            s
+        };
+        let inner_is_open = |s: &mut Shell| warns(&s.tl.mark(inner(B2, a(1, 1)), 900, t(900))) == 0;
+        // The same prompt again (the same number, no command of this level runs): the inner shell stays.
+        let mut s = open();
+        assert!(s.tl.levels[0].started.is_some());
+        let added = s.tl.mark(text_only(1), 800, t(800));
+        assert_eq!(warns(&added), 0, "a text with the current number is silent");
+        assert!(inner_is_open(&mut s), "a text with the current number");
+        // The next number of a text (no prompt): the inner shell stays.
+        let mut s = open();
+        let added = s.tl.mark(text_only(2), 800, t(800));
+        assert_eq!(warns(&added), 0);
+        assert!(inner_is_open(&mut s), "a text with the next number");
+        // The same number of a prompt while nothing runs in the outer shell: a prompt drawn again, the inner shell stays.
+        let mut s = Shell::new();
+        s.tl.open_level(B2);
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(a(1, 1));
+        assert!(inner_is_open(&mut s), "a prompt with the current number");
+        // Null control: the next number of a prompt closes the inner shell, and its marks are not taken any more.
+        let mut s = open();
+        s.send(d(2, 0, "/home/u"));
+        assert!(!inner_is_open(&mut s), "a prompt with the next number");
+    }
+
+    fn text_only(seq: u64) -> Mark {
+        mark(
+            seq,
+            Kind::Text {
+                hist: Some(seq),
+                text: b"x".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_text_is_cut_at_64_kb_before_the_character_that_does_not_end_there() {
+        // A cut that never ends must be red, not a test that waits for the clock of the whole run.
+        let run = |text: &str| {
+            let text = text.to_string();
+            let (done, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut s = Shell::new();
+                s.run(1, 1, &text, 0, "/");
+                let all = s.events.clone();
+                let cmd = cmd_list(&all)[0].text.clone().unwrap();
+                let _ = done.send((cmd.len(), warns(&all)));
+            });
+            got.recv_timeout(Duration::from_secs(10))
+                .expect("the text was not cut in 10 seconds")
+        };
+        let pad = |n: usize| "a".repeat(n);
+        // Exactly the limit: no cut and no note. One byte more: cut, and the note.
+        assert_eq!(run(&pad(MAX_TEXT)), (MAX_TEXT, 0));
+        assert_eq!(run(&pad(MAX_TEXT + 1)), (MAX_TEXT, 1));
+        // A character of three bytes that begins one byte before the limit: the cut goes before it, never inside.
+        assert_eq!(
+            run(&format!("{}\u{20ac}", pad(MAX_TEXT - 1))),
+            (MAX_TEXT - 1, 1)
+        );
+        // One that ends at the limit is kept whole.
+        assert_eq!(
+            run(&format!("{}\u{20ac}", pad(MAX_TEXT - 3))),
+            (MAX_TEXT, 0)
+        );
+        // Three bytes over the limit in the middle of characters: the cut takes back to the last boundary.
+        assert_eq!(
+            run(&format!("{}{}", pad(MAX_TEXT - 2), "\u{20ac}\u{20ac}")),
+            (MAX_TEXT - 2, 1)
+        );
+    }
 }
