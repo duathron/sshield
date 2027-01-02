@@ -33,6 +33,7 @@ from hostkey_lab import (
     known_hosts_line,
     other_fingerprint,
     real_run,
+    runtime_dirs_of,
     screen,
     shld,
 )
@@ -410,7 +411,7 @@ def test_behind_a_jump_host_the_key_of_the_target_is_kept_and_never_the_one_of_t
 def test_the_file_of_the_helper_goes_with_the_runtime_directory(tmp_path):
     with real_run(tmp_path, QUICK) as lb:
         cfg = config_for(lb, tmp_path, "c", known=known_hosts_line(lb, lb.config))
-        before = set(Path(RUNTIME_BASE).glob(f"sshield-{os.getuid()}-*"))
         with client(tmp_path, lb, cfg) as s:
             assert s.end(WAIT) == ("exited", 3)
-        assert set(Path(RUNTIME_BASE).glob(f"sshield-{os.getuid()}-*")) <= before, "a directory of this run is left"
+        # only the directory of this run (the key of this lab host is in its file): other sessions come and go
+        assert runtime_dirs_of(host_print(lb), RUNTIME_BASE) == [], "a directory of this run is left"

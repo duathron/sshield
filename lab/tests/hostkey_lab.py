@@ -47,6 +47,7 @@ __all__ = [
     "other_fingerprint",
     "read_events",
     "real_run",
+    "runtime_dirs_of",
     "screen",
     "seed_case",
     "session_dirs",
@@ -151,6 +152,19 @@ def seed_case(
     path.write_text(json.dumps({"v": 1, "hosts": {host: {key_type: entry}}}, separators=(",", ":")))
     path.chmod(0o600)
     return path
+
+
+def runtime_dirs_of(fingerprint: str, base: str = "/tmp") -> list[Path]:  # noqa: S108
+    """The runtime directories of the tool that hold the key of this lab host in their helper file. Sessions of other
+    tests and of other users of the machine run at the same time and have other keys, so only this run is counted."""
+    found = []
+    for file in Path(base).glob(f"sshield-{os.getuid()}-*/hostkey"):
+        try:
+            if fingerprint in file.read_text(errors="replace"):
+                found.append(file.parent)
+        except OSError:
+            continue
+    return sorted(found)
 
 
 def client(tmp: Path, lb, config: Path, *options: str, env: dict[str, str] | None = None) -> Session:

@@ -10,12 +10,12 @@ null control for the ones after it: the same run where nothing differs asks noth
 from __future__ import annotations
 
 import fcntl
-import glob
 import hashlib
 import json
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -39,6 +39,7 @@ from hostkey_lab import (
     other_fingerprint,
     read_events,
     real_run,
+    runtime_dirs_of,
     screen,
     seed_case,
     session_dirs,
@@ -180,6 +181,21 @@ def test_a_yes_opens_the_session_and_only_then_remembers_the_new_key(tmp_path, a
         assert [e["state"] for e in hostkey_events(tmp_path)] == ["changed"]
 
 
+def test_a_yes_that_comes_after_the_question_waited_longer_than_one_look_is_still_a_yes(tmp_path):
+    """The question looks for signals every 100 ms; an answer after a longer pause must still be read. The fixed pause
+    is what this tests (the tool has to have passed several looks with nothing to read)."""
+    with real_run(tmp_path, STAY) as lb:
+        old, _ = other_fingerprint(tmp_path)
+        seed_case(tmp_path, "default", "lab", old)
+        with client(tmp_path, lb, good_config(lb, tmp_path)) as s:
+            assert s.expect(QUESTION, WAIT), screen(s)
+            time.sleep(0.5)
+            assert "@UP@" not in screen(s)
+            s.type(b"y\r")
+            assert s.expect(b"@UP@", WAIT), screen(s)
+        assert [e["state"] for e in hostkey_events(tmp_path)] == ["changed"]
+
+
 def test_ctrl_z_at_the_question_stops_the_tool_like_any_program_and_the_answer_goes_on_after_fg(tmp_path):
     with real_run(tmp_path, STAY) as lb:
         old, _ = other_fingerprint(tmp_path)
@@ -216,10 +232,10 @@ def test_an_answer_after_the_shared_connection_is_gone_ends_with_the_message_and
         old, _ = other_fingerprint(tmp_path)
         seed_case(tmp_path, "default", "lab", old)
         cfg = good_config(lb, tmp_path)
-        before = set(glob.glob(f"{RUNTIME_BASE}/sshield-{os.getuid()}-*/s"))
         with client(tmp_path, lb, cfg) as s:
             assert s.expect(QUESTION, WAIT), screen(s)
-            new = sorted(set(glob.glob(f"{RUNTIME_BASE}/sshield-{os.getuid()}-*/s")) - before)
+            # the directory of this run (other sessions run at the same time, with other keys)
+            new = [str(d / "s") for d in runtime_dirs_of(host_print(lb), RUNTIME_BASE)]
             assert len(new) == 1, new
             done = subprocess.run(  # noqa: S603
                 ["ssh", "-F", str(cfg), "-S", new[0], "-O", "exit", lb.host],  # noqa: S607
