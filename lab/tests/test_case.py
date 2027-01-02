@@ -9,6 +9,7 @@ null control for the ones after it: the same run where nothing differs asks noth
 
 from __future__ import annotations
 
+import fcntl
 import glob
 import hashlib
 import json
@@ -399,6 +400,28 @@ def test_a_key_of_another_type_asks_and_a_no_ends_the_connection_and_learns_noth
             s.type(b"y\r")
             assert s.end(WAIT) == ("exited", 3), screen(s)
         assert [e["state"] for e in hostkey_events(tmp_path)] == ["other_type"]
+
+
+def test_a_case_that_another_session_holds_is_not_written_and_the_login_goes_on(tmp_path):
+    with real_run(tmp_path, STAY) as lb:
+        seeded = seed_case(tmp_path, "default", "another-host", "SHA256:" + "C" * 43)
+        before = seeded.read_bytes()
+        lock = seeded.parent / "case.lock"
+        fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with client(tmp_path, lb, good_config(lb, tmp_path)) as s:
+                # the wait for the lock is 5 s; then the key is not stored, and the session is opened all the same
+                assert s.expect(b"is in use by another session; the key is not stored", WAIT), screen(s)
+                assert s.expect(b"@UP@", WAIT), screen(s)
+            assert seeded.read_bytes() == before
+        finally:
+            os.close(fd)
+        # null control: with the lock free the same login stores the key
+        with client(tmp_path, lb, good_config(lb, tmp_path)) as s:
+            assert s.expect(b"@UP@", WAIT), screen(s)
+            assert "in use by another session" not in screen(s)
+        assert "lab" in json.loads(seeded.read_text())["hosts"]
 
 
 def test_two_sessions_at_the_same_time_in_one_case_lose_no_entry(tmp_path):

@@ -954,6 +954,42 @@ fn a_file_that_is_not_a_case_file_is_a_message_and_is_never_overwritten() {
     // Null control again: exactly at the limit the file is read.
     s.put("acme", &padded(FILE_MAX));
     assert!(cases.read(&acme).unwrap().is_some());
+    // ... and to its last byte: a file whose last byte is the closing brace is not read one byte short.
+    let json = br#"{"v":1,"hosts":{}}"#;
+    let mut tail = vec![b' '; usize::try_from(FILE_MAX).unwrap() - json.len()];
+    tail.extend_from_slice(json);
+    assert_eq!(u64::try_from(tail.len()).unwrap(), FILE_MAX);
+    s.put("acme", &tail);
+    assert!(cases.read(&acme).unwrap().is_some());
+}
+
+#[test]
+fn the_reason_texts_say_what_is_wrong_with_a_file_or_a_folder() {
+    let of = |code: Option<i32>, kind: io::ErrorKind| match code {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::from(kind),
+    };
+    let link = why_file(&of(Some(libc::ELOOP), io::ErrorKind::Other));
+    assert_eq!(link, "it is a symbolic link");
+    let owner = why_file(&of(None, io::ErrorKind::InvalidData));
+    assert_eq!(
+        owner,
+        "it is not a regular file of this user, or others can write to it"
+    );
+    let rights = why_file(&of(None, io::ErrorKind::PermissionDenied));
+    assert_eq!(rights, "this user may not read it");
+    let other = why_file(&of(None, io::ErrorKind::Other));
+    assert_eq!(other, "it cannot be opened");
+    let folder = why_folder(&of(None, io::ErrorKind::InvalidData));
+    assert_eq!(
+        folder,
+        "its folder is not a folder of this user, or others can write to it"
+    );
+    let other = why_folder(&of(None, io::ErrorKind::PermissionDenied));
+    assert_eq!(
+        other,
+        "its folder is a link, is not a folder or cannot be opened"
+    );
 }
 
 #[test]
@@ -1179,6 +1215,7 @@ fn a_full_disk_leaves_the_file_as_it_was_and_no_temporary_file() {
         .unwrap_err();
     DISK_FULL.set(false);
     assert!(matches!(error.cause, Cause::Write(_)), "{error:?}");
+    assert!(error.to_string().contains("the disk is full"), "{error}");
     assert_eq!(fs::read(s.file("acme")).unwrap(), before);
     assert_eq!(s.names("acme"), [FILE_NAME, LOCK_NAME]);
     // The lock was given back: the next try works (null control).
@@ -1451,4 +1488,37 @@ fn the_limits_are_the_fixed_ones() {
     assert_eq!((OTHERS_MAX, OTHERS_BYTES_MAX), (1000, 16 << 20));
     assert_eq!(LOCK_WAIT, Duration::from_secs(5));
     assert_eq!((FILE_NAME, LOCK_NAME), ("case.json", "case.lock"));
+}
+
+#[test]
+fn a_folder_of_cases_that_cannot_be_read_is_said_and_a_folder_that_is_gone_is_not() {
+    // `cases` is a file: it cannot be read as a folder (not the same as no folder)
+    let base = crate::testdir::fresh("shl-cs-");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(base.join("st"))
+        .unwrap();
+    fs::write(base.join("st").join("cases"), b"").unwrap();
+    let others = Cases::new(&base.join("st")).read_others(&name("acme"));
+    assert!(others.cases.is_empty());
+    assert_eq!(
+        others.notes,
+        ["shld: the folder of the cases cannot be read"]
+    );
+    // a name that was listed and is not there any more: nothing, no note (null control: a broken one is said)
+    let t = Store::new();
+    let gone = t
+        .cases()
+        .read_named(&["ghost".to_string()], Others::default());
+    assert!(
+        gone.cases.is_empty() && gone.notes.is_empty(),
+        "{:?}",
+        gone.notes
+    );
+    t.dir("broken");
+    fs::write(t.file("broken"), b"not json").unwrap();
+    let said = t
+        .cases()
+        .read_named(&["broken".to_string()], Others::default());
+    assert_eq!(said.notes.len(), 1, "{:?}", said.notes);
 }
