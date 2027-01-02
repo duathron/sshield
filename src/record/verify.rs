@@ -31,7 +31,7 @@ pub(super) const TAIL: u64 = 64 << 10;
 /// The most that `verify` reads of `events.jsonl`: the limit of a session and the room for its last two lines.
 const EVENTS_CAP: u64 = Limits::STANDARD.events_max + Limits::STANDARD.reserve;
 /// What `verify` reads of `stream.raw` at most (the limit of a session, plus one block).
-const RAW_CAP: u64 = (2 << 30) + (1 << 20);
+pub(super) const RAW_CAP: u64 = (2 << 30) + (1 << 20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -274,7 +274,7 @@ pub fn report(dir: &Path) -> io::Result<Report> {
 }
 
 #[derive(Deserialize)]
-struct SealFields {
+pub(super) struct SealFields {
     stream_bytes: u64,
     stream_sha256: String,
     idx_bytes: u64,
@@ -336,7 +336,7 @@ pub(super) fn report_as(path: &Path, uid: u32) -> io::Result<Report> {
         return altered("events.jsonl line 1 is not the start".into());
     }
     let raw = open_file(&dir, c"stream.raw", uid)?;
-    if let Err(place) = check_raw(raw, &scan.streams, sealed)? {
+    if let Err(place) = check_raw_within(raw, &scan.streams, sealed, RAW_CAP)? {
         return altered(place);
     }
     let Some((fields, hash)) = scan.seal else {
@@ -452,13 +452,15 @@ fn scan_lines(events: File) -> io::Result<Result<Scan, String>> {
     Ok(Ok(scan))
 }
 
-/// `stream.raw` against the `stream` events (each names the hash of the first `off` bytes) and against the seal.
-fn check_raw(
+/// `stream.raw` against the `stream` events (each names the hash of the first `off` bytes) and against the seal. At most
+/// `raw_cap` bytes are taken for what the seal covers, whatever the seal says.
+pub(super) fn check_raw_within(
     mut raw: File,
     streams: &[(u64, u64, String)],
     seal: Option<&SealFields>,
+    raw_cap: u64,
 ) -> io::Result<Result<(), String>> {
-    let cap = seal.map_or(RAW_CAP, |s| s.stream_bytes).min(RAW_CAP);
+    let cap = seal.map_or(raw_cap, |s| s.stream_bytes).min(raw_cap);
     // A write that failed on a full disk can leave a part of its block in the file when the cut back fails too. The
     // seal then counts the write error and the bytes that were dropped: no more than those bytes may be after the ones
     // that the seal covers. That is the disk's doing and the record says so (incomplete); any other extra byte is altered.
@@ -547,7 +549,7 @@ fn check_raw(
 }
 
 /// Bytes and hash of a file, or `None` when it is larger than `cap`.
-fn hash_file(mut file: File, cap: u64) -> io::Result<Option<(u64, [u8; 32])>> {
+pub(super) fn hash_file(mut file: File, cap: u64) -> io::Result<Option<(u64, [u8; 32])>> {
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 64 << 10];

@@ -10,7 +10,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::event::{Cmd, Conn, Coverage, LOGIN_FAILED, Start, StartSource, TextSource};
-use super::verify::{Report, State, Verdict, report_as, state_as};
+use super::verify::{
+    RAW_CAP, Report, State, Verdict, check_raw_within, glance_as, hash_file, report_as, state_as,
+};
 use super::*;
 use crate::pty::support::{in_child, ok_child};
 
@@ -2622,4 +2624,264 @@ fn a_floor_of_one_byte_on_a_disk_with_room_stops_nothing() {
         r.output(&block, t0 + Duration::from_millis(i));
     }
     assert!(r.seal(end_event()).dropped > 0);
+}
+
+// ---------------------------------------------------------------- what verify reads of each file, to the byte
+
+#[test]
+fn the_most_that_verify_reads_of_the_raw_data_is_the_limit_of_a_session_and_one_block() {
+    assert_eq!(RAW_CAP, (2 << 30) + (1 << 20));
+    assert_eq!(RAW_CAP, Limits::STANDARD.raw_max + (1 << 20));
+}
+
+#[test]
+fn a_file_is_hashed_up_to_its_cap_and_one_byte_more_is_none() {
+    let base = Base::new();
+    let write = |name: &str, len: usize| {
+        let path = base.0.join(name);
+        fs::write(&path, vec![0x61u8; len]).unwrap();
+        fs::File::open(path).unwrap()
+    };
+    // Sizes around one read of the buffer (64 KiB), and a size of more than one.
+    for len in [0usize, 1, (64 << 10) - 1, 64 << 10, (64 << 10) + 1, 150_000] {
+        let (bytes, digest) = hash_file(write("f", len), len as u64).unwrap().unwrap();
+        assert_eq!(bytes, len as u64);
+        assert_eq!(digest, sha(&vec![0x61u8; len]), "{len}");
+        if len > 0 {
+            assert!(
+                hash_file(write("g", len), len as u64 - 1)
+                    .unwrap()
+                    .is_none(),
+                "{len}: one byte above the cap"
+            );
+        }
+    }
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn the_raw_data_is_exact_to_the_seal_and_a_full_disk_may_leave_as_many_bytes_as_it_counted() {
+    let base = Base::new();
+    // A record without a fault: the size that the seal covers is the only one that is intact.
+    let (good, _) = full_session(&base);
+    let size = fs::metadata(good.join(RAW)).unwrap().len();
+    for (len, intact) in [(size - 1, false), (size, true), (size + 1, false)] {
+        let copy = copy_dir(&good, &base, "exact");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(copy.join(RAW))
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let verdict = report_of(&copy).verdict;
+        assert_eq!(
+            verdict == Verdict::Intact,
+            intact,
+            "{len} of {size}: {verdict:?}"
+        );
+        assert!(
+            intact || matches!(verdict, Verdict::Altered(_)),
+            "{verdict:?}"
+        );
+    }
+    // A full disk that cannot be cut back leaves the half of a block behind; the seal counts the write error and the
+    // bytes that were dropped, and that many may be after the bytes the seal covers: no more.
+    for skip in [0, 1] {
+        CUT_FAILS.with(|cell| cell.set(true));
+        let (dir, sealed, sizes) =
+            session_with(&base, disk_full(Kind::Raw, skip, usize::MAX), lim());
+        CUT_FAILS.with(|cell| cell.set(false));
+        let left = sizes[0];
+        assert!(
+            sealed.errors >= 1 && left > 0,
+            "skip {skip}: {sealed:?} {sizes:?}"
+        );
+        // What the seal covers is what was written before the fault: 0 or the first block (11 bytes).
+        let cap = if skip == 0 { 0 } else { 11 };
+        assert_eq!(
+            report_of(&dir).verdict,
+            inc(sealed.dropped, sealed.errors),
+            "skip {skip}"
+        );
+        let room = cap + sealed.dropped - left;
+        for (extra, ok) in [
+            (0, true),
+            (room, true),
+            (room + 1, false),
+            (room + 5, false),
+        ] {
+            let copy = copy_dir(&dir, &base, "slack");
+            append(&copy.join(RAW), &vec![b'x'; extra as usize]);
+            let verdict = report_of(&copy).verdict;
+            if ok {
+                assert_eq!(
+                    verdict,
+                    inc(sealed.dropped, sealed.errors),
+                    "skip {skip}, {extra} more"
+                );
+            } else {
+                // It stops reading one byte above what may be there, however much more there is.
+                let text = format!(
+                    "stream.raw has {} bytes or more, the seal says {cap}",
+                    cap + sealed.dropped + 1
+                );
+                assert_eq!(verdict, Verdict::Altered(text), "skip {skip}, {extra} more");
+            }
+        }
+        // One byte less than what the seal covers is altered, whatever the disk left behind.
+        if cap > 0 {
+            let copy = copy_dir(&dir, &base, "short");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(copy.join(RAW))
+                .unwrap()
+                .set_len(cap - 1)
+                .unwrap();
+            assert!(altered(&report_of(&copy)), "skip {skip}");
+        }
+    }
+}
+
+#[test]
+fn the_last_line_of_events_is_torn_at_the_limit_and_too_long_one_byte_above_it() {
+    let base = Base::new();
+    let lines = [plain(0, "start"), plain(1, "warn"), plain(2, "warn")];
+    let dir = forge(&base, "edge", &lines);
+    let events = dir.join(EVENTS);
+    let good = fs::read(&events).unwrap();
+    let with = |tail: Vec<u8>| {
+        let copy = copy_dir(&dir, &base, "edge");
+        let mut text = good.clone();
+        text.extend(tail);
+        fs::write(copy.join(EVENTS), text).unwrap();
+        report_of(&copy).verdict
+    };
+    let line = |len: usize, end: bool| {
+        let mut bytes = vec![b'a'; len];
+        if end {
+            bytes.push(b'\n');
+        }
+        bytes
+    };
+    // Null control: the three lines alone are a record without a seal.
+    assert_eq!(with(Vec::new()), Verdict::Unsealed);
+    // At the limit, without a line end: the write was cut off. One byte more: a line that is too long, the fourth.
+    assert_eq!(with(line(MAX_LINE_FOR_TEST, false)), Verdict::Unsealed);
+    assert_eq!(
+        with(line(MAX_LINE_FOR_TEST + 1, false)),
+        Verdict::Altered("events.jsonl line 4 is too long".into())
+    );
+    // With a line end: a line of the limit is read (and is no JSON), one byte more is too long.
+    assert_eq!(
+        with(line(MAX_LINE_FOR_TEST, true)),
+        Verdict::Altered("events.jsonl line 4 is not a JSON object".into())
+    );
+    assert_eq!(
+        with(line(MAX_LINE_FOR_TEST + 1, true)),
+        Verdict::Altered("events.jsonl line 4 is too long".into())
+    );
+}
+
+#[test]
+fn a_wrong_index_is_told_by_its_size_or_by_its_hash() {
+    let base = Base::new();
+    let (good, _) = full_session(&base);
+    let size = fs::metadata(good.join(IDX)).unwrap().len();
+    assert!(size > 0, "the index has lines");
+    let copy = copy_dir(&good, &base, "longer");
+    append(&copy.join(IDX), b"x");
+    assert_eq!(
+        report_of(&copy).verdict,
+        Verdict::Altered(format!(
+            "stream.idx has {} bytes, the seal says {size}",
+            size + 1
+        ))
+    );
+    let copy = copy_dir(&good, &base, "shorter");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(copy.join(IDX))
+        .unwrap()
+        .set_len(size - 1)
+        .unwrap();
+    assert_eq!(
+        report_of(&copy).verdict,
+        Verdict::Altered(format!(
+            "stream.idx has {} bytes, the seal says {size}",
+            size - 1
+        ))
+    );
+    let copy = copy_dir(&good, &base, "changed");
+    let mut bytes = fs::read(copy.join(IDX)).unwrap();
+    bytes[0] ^= 1;
+    fs::write(copy.join(IDX), bytes).unwrap();
+    assert_eq!(
+        report_of(&copy).verdict,
+        Verdict::Altered("stream.idx: the hash differs from the seal".into())
+    );
+    assert_eq!(report_of(&good).verdict, Verdict::Intact);
+}
+
+#[test]
+fn a_glance_at_a_session_with_a_torn_last_line_still_shows_its_start() {
+    let base = Base::new();
+    let (good, _) = full_session(&base);
+    let original = fs::read(good.join(EVENTS)).unwrap();
+    let glance = |bytes: &[u8]| {
+        let copy = copy_dir(&good, &base, "torn");
+        fs::write(copy.join(EVENTS), bytes).unwrap();
+        glance_as(&copy, me()).unwrap()
+    };
+    let whole = glance(&original);
+    assert_eq!(whole.state, State::Sealed);
+    assert_eq!(whole.start.as_ref().unwrap()["type"], "start");
+    assert!(whole.end.is_some());
+    let torn = glance(&original[..original.len() - 3]);
+    assert_eq!(torn.state, State::Unsealed);
+    assert_eq!(torn.start.as_ref().unwrap()["type"], "start");
+    assert!(torn.end.is_none());
+}
+
+#[test]
+fn what_a_seal_covers_is_taken_up_to_the_limit_of_the_reader_and_not_up_to_what_the_seal_says() {
+    let base = Base::new();
+    let path = base.0.join("raw");
+    fs::write(&path, [b'a'; 150]).unwrap();
+    let seal = |bytes: u64| -> super::verify::SealFields {
+        serde_json::from_value(serde_json::json!({
+            "stream_bytes": bytes, "stream_sha256": hex(&sha(&[b'a'; 100])),
+            "idx_bytes": 0, "idx_sha256": "", "dropped_bytes": 0, "write_errors": 0,
+        }))
+        .unwrap()
+    };
+    let check = |claimed: u64, cap: u64| {
+        check_raw_within(
+            fs::File::open(&path).unwrap(),
+            &[],
+            Some(&seal(claimed)),
+            cap,
+        )
+        .unwrap()
+    };
+    // The seal claims 1000 bytes, the reader takes 100 and one more: it says how far it read.
+    assert_eq!(
+        check(1000, 100),
+        Err("stream.raw has 101 bytes or more, the seal says 1000".to_string())
+    );
+    // Null control: a reader that takes what the seal claims gets to the end of the file.
+    assert_eq!(
+        check(1000, 2000),
+        Err("stream.raw has 150 bytes or more, the seal says 1000".to_string())
+    );
+    // And a seal that names the size of the file and its hash is met.
+    fs::write(&path, [b'a'; 100]).unwrap();
+    assert_eq!(check(100, 100), Ok(()));
 }
