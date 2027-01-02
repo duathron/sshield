@@ -61,6 +61,8 @@ pub struct World {
     pub paste: bool,
     /// The user also presses keys that are no Enter (a letter, Tab, an arrow), which leave no line.
     pub keys: bool,
+    /// Output of something else (a background job, a message) writes a line feed at the prompt, while the shell waits.
+    pub noise: bool,
 }
 
 #[derive(Debug)]
@@ -209,6 +211,11 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
             tl.enter(off, t(clock));
             continue;
         }
+        if pick < 62 && w.noise && matches!(sh, Sh::Waiting) && buffer.is_empty() {
+            // Not the echo of a line: nothing waits, yet the output has a line feed after `B`.
+            tl.line_feed();
+            continue;
+        }
         if pick < 56 && w.keys && burst_allowed {
             // A key that is no Enter (a letter, Tab, an arrow): no line.
             clock += 1;
@@ -326,7 +333,7 @@ pub fn simulate(seed: u64, w: World) -> Outcome {
     }
 }
 
-const WORLDS: [World; 16] = [
+const WORLDS: [World; 19] = [
     World {
         with_c: true,
         lose: 0,
@@ -336,6 +343,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: false,
@@ -346,6 +354,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -356,6 +365,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: false,
@@ -366,6 +376,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -376,6 +387,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: false,
@@ -386,6 +398,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -396,6 +409,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: false,
@@ -406,6 +420,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -416,6 +431,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: false,
@@ -426,6 +442,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -436,6 +453,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: false,
@@ -446,6 +464,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -456,6 +475,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: true,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -466,6 +486,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: true,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -476,6 +497,7 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: true,
         keys: true,
+        noise: false,
     },
     World {
         with_c: true,
@@ -486,6 +508,40 @@ const WORLDS: [World; 16] = [
         echo: true,
         paste: true,
         keys: true,
+        noise: false,
+    },
+    World {
+        with_c: false,
+        lose: 0,
+        silence: false,
+        answers: true,
+        kill: true,
+        echo: true,
+        paste: false,
+        keys: true,
+        noise: true,
+    },
+    World {
+        with_c: false,
+        lose: 0,
+        silence: false,
+        answers: false,
+        kill: false,
+        echo: true,
+        paste: false,
+        keys: true,
+        noise: true,
+    },
+    World {
+        with_c: true,
+        lose: 0,
+        silence: false,
+        answers: true,
+        kill: true,
+        echo: true,
+        paste: false,
+        keys: true,
+        noise: true,
     },
 ];
 
@@ -541,6 +597,7 @@ fn in_a_shell_with_c_marks_lines_of_the_user_alone_never_make_a_gap_and_every_co
         echo: true,
         paste: false,
         keys: false,
+        noise: false,
     };
     for seed in 0..SEEDS {
         let o = simulate(seed, w);
@@ -561,6 +618,7 @@ fn in_a_shell_without_c_marks_every_line_is_in_the_record_and_without_the_echo_t
         echo: true,
         paste: false,
         keys: true,
+        noise: false,
     };
     let (mut typed_ahead_runs, mut wrong_without_echo) = (0_u32, 0_u32);
     for seed in 0..SEEDS {

@@ -26,6 +26,23 @@ def brief(found: list[dict]) -> list[tuple]:
     return [(e["text"], e["off"], e["len"], e["start_source"], e["status"]) for e in found]
 
 
+def shell_has_c(found: list[dict]) -> bool:
+    """Bash 4.4 or later announces each command with a `C` mark (`start_source: mark`); older ones do not."""
+    return any(e["start_source"] == "mark" for e in found)
+
+
+def assert_full_with_c_else_a_gap(events: list[dict], truth: int, *, floor: int) -> None:
+    """With `C` marks every command is in the record and `full` is right. Without them nothing at the end says whether a
+    line that waited in the input ran, so the record has a gap with its cause and not more than `truth` commands (at
+    least `floor`): never `full` with a wrong number."""
+    found, end = cmds(events), end_of(events)["timeline"]
+    if shell_has_c(found):
+        assert end["state"] == "full" and len(found) == truth, (brief(found), end)
+    else:
+        assert end["state"] == "gap" and end.get("cause"), (brief(found), end)
+        assert floor <= len(found) < truth, (brief(found), end)
+
+
 def end_of(events: list[dict]) -> dict:
     (found,) = (e for e in events if e["type"] == "end")
     return found
@@ -58,9 +75,9 @@ def test_the_last_command_typed_before_its_prompt_is_in_the_record_or_the_timeli
     end = end_of(events)
     assert end["commands"] == len(cmds(events))
     assert end["timeline"]["state"] != "full" or len(cmds(events)) == 2, (brief(cmds(events)), end["timeline"])
-    # Where `full` is expected: the second line is read at the prompt, its line feed says so (bash before 4.4) or its
-    # `C` does (bash 4.4 or later). An implementation that always says gap does not pass.
-    assert end["timeline"]["state"] == "full" and len(cmds(events)) == 2, (brief(cmds(events)), end["timeline"])
+    # Where `full` is expected: the shell announces the second line by its `C` (bash 4.4 or later). Before that nothing
+    # says at the end whether the line that waited ran: a gap with its cause.
+    assert_full_with_c_else_a_gap(events, 2, floor=1)
 
 
 def test_a_command_in_the_middle_typed_before_its_prompt_has_its_text_and_a_range_with_its_output(tmp_path: Path):
@@ -96,8 +113,9 @@ def run_steps(tmp_path: Path, steps: list[tuple[bytes, bytes | None]], status: i
     return events, end_of(events)
 
 
-def test_exit_typed_while_a_line_typed_ahead_runs_is_the_third_command_and_the_timeline_is_full(tmp_path: Path):
+def test_exit_typed_while_a_line_typed_ahead_runs_is_the_third_command_with_c_and_a_gap_without(tmp_path: Path):
     """Truth: 3 commands. `A` and `B` in one write, `exit 4` typed while `B` runs (bash 3.2 and 4.2 said `full`, 2).
+    Now: `full` with 3 where `C` marks exist; else a gap, and never `full` with a wrong number.
     The test waits for the first output of `B` before it types: a key that comes between the prompt and the line feed of
     the line taken from the input is the residual that README.md names."""
     steps = [
@@ -105,7 +123,8 @@ def test_exit_typed_while_a_line_typed_ahead_runs_is_the_third_command_and_the_t
         (b"exit 4\r", b""),
     ]
     events, end = run_steps(tmp_path, steps, 4)
-    assert len(cmds(events)) == 3 and end["timeline"]["state"] == "full", (brief(cmds(events)), end["timeline"])
+    assert end["timeline"]["state"] != "full" or len(cmds(events)) == 3, (brief(cmds(events)), end["timeline"])
+    assert_full_with_c_else_a_gap(events, 3, floor=2)
 
 
 # The prompt of `read` is built from two parts, so that the echo of the command line does not hold it.

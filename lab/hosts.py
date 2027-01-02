@@ -24,6 +24,7 @@ user `lab` and root), at the same time on all hosts:
   ahead      (H3) two lines in one write, the second typed before its prompt: both in the record, the timeline full,
              the second with `start_source` `ahead` on bash before 4.4
   ahead-exit (H4) the same, and `exit 0` typed while the second runs: three commands in the record, the timeline full
+             (bash before 4.4: two commands and a gap with its cause)
   paste      (H5) five lines pasted in one go and one typed line: six commands with their own text, full (bash 5.1 and
              later, bracketed paste: no prompt between the pasted lines, so the first four have no status)
   paste-loop (H6) a loop over three lines pasted with a line after it: two commands, then the typed one
@@ -692,19 +693,27 @@ def start_source_of(major: int, minor: int) -> str:
 
 
 def timeline_problems(
-    events: list[dict], wants: list[Want], start_source: str, exit_cwd: str, ahead: tuple[int, ...] = ()
+    events: list[dict],
+    wants: list[Want],
+    start_source: str,
+    exit_cwd: str,
+    ahead: tuple[int, ...] = (),
+    doubt: bool = False,
 ) -> list[str]:
     """What is wrong with the events of one session against `wants` (the commands that were typed, in order) and the
     `exit` that ends the session. Text, status, directory, order and start source of each command; the end and the
     seal; no warning but the ones of this lab. `ahead`: the commands (counted from 0) that were typed before their
-    prompt: on a shell without `C` their start is `ahead`, not the Enter."""
+    prompt: on a shell without `C` their start is `ahead`, not the Enter. `doubt`: the `exit` waited in the input of a
+    shell without `C` when the session ended: it is not recorded (nothing is guessed at the end), and the timeline says
+    `gap` with a cause."""
     problems: list[str] = []
     cmds = [e for e in events if e.get("type") == "cmd"]
-    if len(cmds) != len(wants) + 1:
-        return [f"{len(cmds)} commands in the record, want {len(wants) + 1}: {[c.get('text') for c in cmds]}"]
-    for i, (got, want) in enumerate(zip(cmds, [*wants, Want("exit 0", None, exit_cwd)], strict=True)):
+    expected = [*wants] if doubt else [*wants, Want("exit 0", None, exit_cwd)]
+    if len(cmds) != len(expected):
+        return [f"{len(cmds)} commands in the record, want {len(expected)}: {[c.get('text') for c in cmds]}"]
+    for i, (got, want) in enumerate(zip(cmds, expected, strict=True)):
         name = f"command {i + 1} ({want.text!r})"
-        is_exit = i == len(wants)
+        is_exit = i == len(wants) and not doubt
         if (got["text"] not in EXIT_TEXTS) if is_exit else (got["text"] != want.text):
             problems.append(f"{name}: text {got['text']!r}")
         if got["text_source"] != ("history" if got["text"] is not None else "none"):
@@ -736,7 +745,11 @@ def timeline_problems(
     if types[:1] != ["start"] or types[-2:] != ["end", "seal"] or types.count("end") != 1:
         problems.append(f"the record does not run from start to end and seal: {types}")
     end = next((e for e in events if e["type"] == "end"), {})
-    if end.get("timeline") != {"state": "full"} or end.get("commands") != len(cmds):
+    timeline = end.get("timeline") or {}
+    if doubt:
+        if timeline.get("state") != "gap" or not timeline.get("cause") or end.get("commands") != len(cmds):
+            problems.append(f"end: timeline {timeline!r}, commands {end.get('commands')!r}, want gap with a cause")
+    elif end.get("timeline") != {"state": "full"} or end.get("commands") != len(cmds):
         problems.append(
             f"end: timeline {end.get('timeline')!r}, commands {end.get('commands')!r}, want full, {len(cmds)}"
         )
@@ -849,14 +862,15 @@ def check_ahead(cx: Ctx, second: str = "echo ah-two") -> list[str]:
 
 def check_ahead_exit(cx: Ctx, second: str = "echo ah-two; sleep 2") -> list[str]:
     """H4: two lines in ONE write, and `exit 0` typed while the second runs. Three commands ran, and the record has
-    three with the timeline full (on bash 4.2 it said `full` with two: the Enter of `exit` looked like one at a clean
-    prompt). `second`: what the control types (another text than the check wants)."""
+    three with the timeline full where `C` marks exist (bash 4.4 and later). Before that the `exit` waits in the input
+    and nothing at the end says that it ran: two commands and a gap with its cause, never `full` with two (bash 4.2
+    once said that). `second`: what the control types (another text than the check wants)."""
     home = home_of(cx.user)
     steps = [("echo ah-one; sleep 1\r" + second, lambda s: "ah-two" in s.lines)]
     events, problems = typed_timeline(cx, "HISTCONTROL=\n", steps)
     wants = [Want("echo ah-one; sleep 1", 0, home), Want("echo ah-two; sleep 2", 0, home)]
-    # Before bash 4.4 the `exit` was in the input of the shell as well when its prompt came: it starts as `ahead`.
-    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=(1, 2))
+    old = bash_version(cx.c) < (4, 4)
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=(1,), doubt=old)
 
 
 def check_paste(cx: Ctx, fifth: str = "echo pa-5") -> list[str]:

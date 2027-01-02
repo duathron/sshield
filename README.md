@@ -353,8 +353,10 @@ it: keep it separately).
   `start_source: ahead`: its start is the end of the prompt before it, so it is not exact. An Enter that came while a command
   ran is counted as typed ahead in such a shell even when it answered a program (a password). The first key that you press
   after the next prompt tells the two apart: when the shell had found a line in its input it writes it to the screen again
-  with a line feed right after the prompt, so the line is taken as a command and your key counts as one more line typed
-  ahead; when no line feed came, nothing was waiting and the Enters settle (Ctrl-D and every other key do the same). What
+  with a line feed right after the prompt, so your key counts as one more line typed ahead; when no line feed came, nothing
+  was waiting and the Enters settle (Ctrl-D and every other key do the same). Nothing is guessed at the end of the session:
+  if it ends while lines that were typed ahead are still counted (an `exit` that waited, a cut connection, or a prompt
+  where you pressed no key), no command is made up for them and the record says `gap` with their number. What
   is not seen: a key of yours that arrives between the prompt and that line feed; in a shell with `C` marks, lines typed
   during a command whose marks then stop for good (`PS1` changed in the same paste); a mark that is lost on the way (the
   reader does not lose marks, a broken or forged stream does).

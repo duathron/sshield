@@ -1429,7 +1429,8 @@ impl Hook for Handshake {
         }
         self.typed = true;
         if !self.holding {
-            // Only the place and the time of an Enter go to the timeline, never the key.
+            // Every key reaches the timeline as a yes or no for Enter (with the place and the time); its value is never
+            // stored.
             // Readline takes CR (Enter), LF (Ctrl-J) and Ctrl-O as the end of a line; CR LF is one Enter, also when the two
             // bytes come in different reads.
             let wall = self.wall(now);
@@ -4056,43 +4057,73 @@ mod tests {
     fn a_line_feed_after_the_prompt_and_the_first_key_tell_a_line_taken_from_an_answer_to_a_program()
      {
         // Two Enters in one write, the first runs, its prompt comes (bash before 4.4: `T` with its text, then `D`, `A`, `B`).
-        let prompt_after_first = |r: &mut Rig| {
+        let prompt_after_first = |r: &mut Rig, tail: &[u8]| {
             r.handshake();
             r.out(&r.prompt(1, 1, 0, "/"), ms(300));
             r.key(b"one\rtwo\r", ms(5));
             let mut next = r.m('T', "2;1;one");
             next.extend(r.prompt(2, 2, 0, "/"));
+            next.extend_from_slice(tail);
             r.out(&next, ms(10));
         };
         let commands = |r: &mut Rig| {
             let (_, coverage) = r.h.finish(0, r.at(ms(50)));
             (r.h.timeline.commands(), coverage)
         };
-        // A line feed (readline writes the line it found in its input again) and the session ends: `two` was taken.
+        // A line feed (readline writes the line it found in its input again) and the session ends: whether `two` ran is
+        // not guessed: one command and a gap.
         let mut r = rig(None);
-        prompt_after_first(&mut r);
+        prompt_after_first(&mut r, b"");
         r.out(b"\n", ms(11));
         let (found, coverage) = commands(&mut r);
-        assert_eq!((found, coverage), (2, Coverage::Full));
-        // No line feed (a carriage return is not one): nothing was waiting, the second Enter answered a program.
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // No line feed and no key: the same, a doubt (the end does not decide).
         let mut r = rig(None);
-        prompt_after_first(&mut r);
+        prompt_after_first(&mut r, b"");
         r.out(b"\r", ms(11));
         let (found, coverage) = commands(&mut r);
-        assert_eq!((found, coverage), (1, Coverage::Full));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
         // A key that is no Enter (Ctrl-D) after the prompt settles it in the same way, and a later line feed is the list
         // of a completion, not a line taken.
         let mut r = rig(None);
-        prompt_after_first(&mut r);
+        prompt_after_first(&mut r, b"");
         r.key(b"\x04", ms(12));
         r.out(b"\r\nlist\r\n", ms(13));
         let (found, coverage) = commands(&mut r);
         assert_eq!((found, coverage), (1, Coverage::Full));
-        // With the line feed first, the key does not settle it: the line was taken.
+        // With the line feed first, the key does not settle it: the line was taken, and it stays a doubt.
         let mut r = rig(None);
-        prompt_after_first(&mut r);
+        prompt_after_first(&mut r, b"");
         r.out(b"\n", ms(11));
         r.key(b"\x04", ms(12));
+        let (found, coverage) = commands(&mut r);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 1, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // A line feed in the text, then an Enter: the line was taken and this Enter is one more line typed ahead.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"text\n");
+        r.key(b"\r", ms(12));
+        let (found, coverage) = commands(&mut r);
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 2, .. }),
+            "{coverage:?}"
+        );
+        assert_eq!(found, 1);
+        // Null control: without the line feed the Enter is the line of the user at a clean prompt: it runs, and is full.
+        let mut r = rig(None);
+        prompt_after_first(&mut r, b"text");
+        r.key(b"\r", ms(12));
         let (found, coverage) = commands(&mut r);
         assert_eq!((found, coverage), (2, Coverage::Full));
     }
