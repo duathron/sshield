@@ -257,6 +257,37 @@ def test_a_key_of_another_case_asks_and_a_no_opens_no_session_and_remembers_noth
         assert case_bytes(tmp_path, "acme-0142") is not None
 
 
+@pytest.mark.parametrize("second", [b"n\r", b"y\r"])
+def test_a_key_that_another_session_stored_while_a_question_was_open_is_asked_about_again(tmp_path, second):
+    with real_run(tmp_path, STAY) as lb:
+        other, _ = other_fingerprint(tmp_path)
+        seed_case(tmp_path, "acme-0142", "lab", host_print(lb))
+        with client(tmp_path, lb, good_config(lb, tmp_path), "--case", "beta") as s:
+            assert s.expect(b"Continue in case beta? [y/N]", WAIT), screen(s)
+            # another session of the case learns another key for the host while the question is open
+            seed_case(tmp_path, "beta", "lab", other)
+            s.type(b"y\r")
+            assert s.expect(b"changed while the question was open", WAIT), screen(s)
+            assert s.expect(b"Continue? [y/N]", WAIT), screen(s)
+            assert "@UP@" not in screen(s), "no session opens before the second yes"
+            s.type(second)
+            status = s.end(WAIT) if second == b"n\r" else None
+            if second == b"y\r":
+                assert s.expect(b"Continue in case beta? [y/N]", WAIT), screen(s)
+                s.type(b"y\r")
+                assert s.expect(b"@UP@", WAIT), screen(s)
+        states = [e["state"] for e in hostkey_events(tmp_path, "beta")]
+        assert states == ["new", "changed"], states
+        held = json.loads(case_file(tmp_path, "beta").read_text())["hosts"]["lab"]["ssh-ed25519"]["fingerprint"]
+        if second == b"n\r":
+            assert status == ("exited", 255)
+            assert held == other
+            assert sessions(lb) == 0
+            assert end_of(tmp_path, "beta")["reason"] == KEY_DECLINED
+        else:
+            assert held == host_print(lb)
+
+
 def test_the_key_binds_under_whatever_name_the_host_has(tmp_path):
     with real_run(tmp_path, STAY) as lb:
         seed_case(tmp_path, "acme-0142", "10.0.0.5", host_print(lb))
