@@ -569,6 +569,45 @@ fn a_stream_event_comes_after_60_seconds_of_rest_and_after_a_megabyte() {
     assert_eq!(lines_of(quiet.dir()).len(), 1);
 }
 
+#[test]
+fn the_time_of_a_line_is_the_start_plus_the_time_gone_by_since_then() {
+    let base = Base::new();
+    let started = epoch_plus(1_798_804_800);
+    let mut r = Recorder::create_with(
+        &base.store(),
+        &CaseName::default_case(),
+        "web01",
+        started,
+        lim(),
+    )
+    .unwrap();
+    let t0 = r.started;
+    assert_eq!(r.wall(t0), started);
+    assert_eq!(
+        r.wall(t0 + Duration::from_millis(90_250)),
+        started + Duration::from_millis(90_250)
+    );
+    r.event(start_event(), started);
+    r.output(b"x", t0);
+    r.tick(t0 + Duration::from_secs(90));
+    let lines = lines_of(r.dir());
+    assert_eq!(lines[1]["type"], "stream");
+    assert_eq!(lines[1]["t"], "2027-01-01T12:01:30.000Z");
+    let dir = r.dir().to_path_buf();
+    r.seal(end_event());
+    // The end and the seal take the time of the clock that runs (the `stream` line above is on a made-up clock): never
+    // before the start, and in the order of the lines.
+    let lines = lines_of(&dir);
+    let times: Vec<&str> = lines.iter().map(|l| l["t"].as_str().unwrap()).collect();
+    assert_eq!(times[0], "2027-01-01T12:00:00.000Z");
+    assert_eq!(lines[2]["type"], "end");
+    assert_eq!(lines[3]["type"], "seal");
+    assert!(
+        times[2] >= times[0] && times[3] >= times[2],
+        "the end is not before the start: {times:?}"
+    );
+}
+
 // ---------------------------------------------------------------- limits
 
 fn kinds(dir: &Path) -> Vec<String> {
