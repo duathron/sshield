@@ -24,6 +24,10 @@ user `lab` and root), at the same time on all hosts:
   ahead      (H3) two lines in one write, the second typed before its prompt: both in the record, the timeline full,
              the second with `start_source` `ahead` on bash before 4.4
   ahead-exit (H4) the same, and `exit 0` typed while the second runs: three commands in the record, the timeline full
+  paste      (H5) five lines pasted in one go and one typed line: six commands with their own text, full (bash 5.1 and
+             later, bracketed paste: no prompt between the pasted lines, so the first four have no status)
+  paste-loop (H6) a loop over three lines pasted with a line after it: two commands, then the typed one
+  paste-abandoned (H7) two lines pasted, Ctrl-C, one typed line: only that one is a command
 
 The system without bash (Alpine) gets one check, `plain`: the session is the plain one of the login shell, with one
 line of the tool, and `exit 7` comes back. Locale: each system gets a locale of its own that has UTF-8; a system that
@@ -76,6 +80,9 @@ CHECKS = (
     "ignoreboth",
     "ahead",
     "ahead-exit",
+    "paste",
+    "paste-loop",
+    "paste-abandoned",
     "ir",
     "no-history",
     "tmux",
@@ -754,15 +761,21 @@ def read_events(directory: Path, wait: float = 20.0) -> list[dict]:
 
 
 def typed_timeline(
-    cx: Ctx, rc: str, steps: list[tuple[str, Callable[[screens.Screen], bool]]]
+    cx: Ctx,
+    rc: str,
+    steps: list[tuple[str, Callable[[screens.Screen], bool]]],
+    first: Callable[[Client], None] | None = None,
 ) -> tuple[list[dict], list[str]]:
-    """A session of the tool on this host with `rc` as `~/.bashrc`: each step is a line to type and what to wait for
-    before the next. Then `exit 0`. The events of the record of this session and the problems of the drive."""
+    """A session of the tool on this host with `rc` as `~/.bashrc`: `first` (a paste) runs at the first prompt, each
+    step is a line to type and what to wait for before the next. Then `exit 0`. The events of the record of this
+    session and the problems of the drive."""
     put(cx, f"{home_of(cx.user)}/.bashrc", rc)
     store = hostlab.store_of(cx.c.dir / "config")
     known = {p.name for p in store.iterdir()} if store.is_dir() else set()
     with Client(cx.c, cx.spec, cx.user, "shld", cx.options) as cl:
         cl.wait("prompt", at_prompt(cx.signs))
+        if first:
+            first(cl)
         for line, reached in steps:
             cl.line(line)
             cl.wait(f"after {line!r}", reached)
@@ -778,9 +791,13 @@ def printed(cx: Ctx, text: str, count: int) -> Callable[[screens.Screen], bool]:
     return lambda s: s.lines.count(text) >= count and at_prompt(cx.signs)(s)
 
 
-def bash_start_source(c: Container) -> str:
+def bash_version(c: Container) -> tuple[int, int]:
     major, minor = (int(x) for x in c.sh("bash -c 'echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}'").split()[:2])
-    return start_source_of(major, minor)
+    return major, minor
+
+
+def bash_start_source(c: Container) -> str:
+    return start_source_of(*bash_version(c))
 
 
 def check_timeline(cx: Ctx, third: str = "false") -> list[str]:
@@ -842,6 +859,68 @@ def check_ahead_exit(cx: Ctx, second: str = "echo ah-two; sleep 2") -> list[str]
     return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=(1, 2))
 
 
+def check_paste(cx: Ctx, fifth: str = "echo pa-5") -> list[str]:
+    """H5: five lines pasted in one go and Enter, then one typed line: six commands in the record with their own text,
+    and the timeline full. From bash 5.1 (bracketed paste) there is no prompt between the pasted lines: the first four
+    have no status (the next line began before the shell said it). `fifth`: what the control pastes."""
+    home = home_of(cx.user)
+    lines = ["echo pa-1", "echo pa-2", "echo pa-3", "echo pa-4", fifth]
+
+    def first(cl: Client) -> None:
+        cl.pane.paste("\n".join(lines).encode())
+        cl.type("\r")
+        cl.wait("the paste has run", printed(cx, "pa-5", 1))
+
+    events, problems = typed_timeline(cx, "HISTCONTROL=\n", [("echo pa-6", printed(cx, "pa-6", 1))], first)
+    pasted = bash_version(cx.c) >= (5, 1)
+    wants = [
+        Want(t, None if pasted and i < 4 else 0, home) for i, t in enumerate(["echo pa-1", *lines[1:4], "echo pa-5"])
+    ]
+    wants.append(Want("echo pa-6", 0, home))
+    # Before bash 5.1 the pasted lines are typed ahead: the shell reads each when its prompt is there (start `ahead`).
+    ahead = () if pasted else (1, 2, 3, 4)
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home, ahead=ahead)
+
+
+def check_paste_loop(cx: Ctx, body: str = "echo lp-$i") -> list[str]:
+    """H6: a loop over three lines and a line after it, pasted in one go: two commands (the loop is one entry of the
+    history), then one typed line. `body`: what the control pastes in the loop."""
+    home = home_of(cx.user)
+
+    def first(cl: Client) -> None:
+        cl.pane.paste(f"for i in 1 2 3; do\n{body}\ndone\necho lp-after".encode())
+        cl.type("\r")
+        cl.wait("the paste has run", printed(cx, "lp-after", 1))
+
+    events, problems = typed_timeline(cx, "HISTCONTROL=\n", [("echo lp-typed", printed(cx, "lp-typed", 1))], first)
+    pasted = bash_version(cx.c) >= (5, 1)
+    wants = [
+        Want("for i in 1 2 3; do echo lp-$i; done", None if pasted else 0, home),
+        Want("echo lp-after", 0, home),
+        Want("echo lp-typed", 0, home),
+    ]
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home)
+
+
+def check_paste_abandoned(cx: Ctx, typed: str = "echo ab-3") -> list[str]:
+    """H7: two lines pasted and no Enter at the end: Ctrl-C throws away what is on the line. From bash 5.1 (bracketed
+    paste) that is both lines and the line typed after it is the only command; before, the first line has run already
+    (its line feed is an Enter). The timeline is full. `typed`: what the control types."""
+    home = home_of(cx.user)
+
+    def first(cl: Client) -> None:
+        cl.pane.paste(b"echo ab-1\necho ab-2")
+        cl.wait("the paste is on the line", lambda s: "echo ab-2" in s.lines[cursor(s)[1]])
+        cl.type("\x03")
+        cl.wait("the prompt again", at_prompt(cx.signs))
+
+    events, problems = typed_timeline(cx, "HISTCONTROL=\n", [(typed, printed(cx, "ab-3", 1))], first)
+    wants = [Want("echo ab-3", 0, home)]
+    if bash_version(cx.c) < (5, 1):
+        wants.insert(0, Want("echo ab-1", 0, home))
+    return problems + timeline_problems(events, wants, bash_start_source(cx.c), home)
+
+
 # --- one host --------------------------------------------------------------------------------------------------------
 
 
@@ -882,6 +961,9 @@ def check_host(
                         out["ignoreboth"] = check_ignoreboth(cx)
                         out["ahead"] = check_ahead(cx)
                         out["ahead-exit"] = check_ahead_exit(cx)
+                        out["paste"] = check_paste(cx)
+                        out["paste-loop"] = check_paste_loop(cx)
+                        out["paste-abandoned"] = check_paste_abandoned(cx)
                     elif mode == "ir":
                         out["ir"] = check_ir(cx)
                     else:
@@ -1030,6 +1112,9 @@ def controls() -> dict[str, list[str]]:
         out["ignoreboth: a shell without the setting"] = red(check_ignoreboth, bare, False)
         out["ahead: another text of the second line"] = red(check_ahead, bare, "echo ah-two; :")
         out["ahead-exit: another text of the second line"] = red(check_ahead_exit, bare, "echo ah-two; sleep 2; :")
+        out["paste: another text of the fifth line"] = red(check_paste, bare, "echo pa-5; :")
+        out["paste-loop: another body of the loop"] = red(check_paste_loop, bare, "echo lp-$i; :")
+        out["paste-abandoned: another typed line"] = red(check_paste_abandoned, bare, "echo ab-3; :")
     return out
 
 

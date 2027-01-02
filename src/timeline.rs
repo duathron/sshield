@@ -1901,6 +1901,60 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_with_a_number_that_skipped_ahead_also_closes_the_shells_above_it() {
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(1, 1, "shsu"));
+        assert!(s.tl.open_level(B2).is_empty());
+        s.send(inner(B2, d(1, 0, "/root")));
+        s.send(inner(B2, a(1, 1)));
+        s.send(inner(B2, b(1)));
+        // The `D` 2 of the outer shell did not come, the `D` 3 does: the inner shell is gone.
+        s.send(d(3, 0, "/home/u"));
+        let again = s.tl.mark(inner(B2, a(2, 2)), s.off + 5, t(900));
+        assert_eq!(
+            warns(&again),
+            1,
+            "the inner shell is closed: its name is not open any more"
+        );
+    }
+
+    #[test]
+    fn a_line_whose_c_was_lost_is_closed_by_the_next_c_and_a_number_that_moved_for_nothing_is_a_gap()
+     {
+        // The Enter started the line, its `C` 1 is lost, the `C` 2 of the next line comes: two commands.
+        let mut s = Shell::new();
+        s.tl.enter(s.off, t(300));
+        s.send(c(2, 2, "echo b"));
+        s.send(d(3, 0, "/"));
+        s.send(a(3, 3));
+        s.send(b(3));
+        let all = s.events.clone();
+        let cmds = cmd_list(&all);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            (cmds[0].start_source, cmds[0].status),
+            (StartSource::Enter, None)
+        );
+        assert_eq!(
+            cmds[1].text.as_deref(),
+            None,
+            "history 2 is not the entry the prompt said"
+        );
+        assert_eq!(s.tl.finish(s.off, t(400)).1, Coverage::Full);
+        // A `C` with the next number and nothing that ran before it (no Enter, no `C`): the number moved for a command
+        // that nothing saw.
+        let mut s = Shell::new();
+        s.send(c(2, 2, "echo b"));
+        s.send(d(3, 0, "/"));
+        let (_, coverage) = s.tl.finish(s.off, t(400));
+        assert!(
+            matches!(coverage, Coverage::Gap { enters: 0, .. }) && cause_of(&coverage).is_some(),
+            "{coverage:?}"
+        );
+    }
+
+    #[test]
     fn a_prompt_with_the_current_number_cannot_reset_a_command_that_runs() {
         let mut s = Shell::new();
         s.tl.enter(s.off, t(300));

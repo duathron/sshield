@@ -339,6 +339,12 @@ it: keep it separately).
 - A command line that the shell keeps out of its history (`HISTCONTROL=ignoreboth`: a leading space or a repeat) is in
   the timeline with the text `null`. On bash 4.2 (CentOS 7) the start of a command comes from the Enter key, not from a
   mark.
+- Lines that you paste in one go into bash 5.1 or later (bracketed paste is on there) run one after the other with no
+  prompt between them. Each is a command of its own with its own text from the history. Only the last one has a status;
+  the others ended when the next began, their status is `null` (the shell says it at the prompt only). If the history
+  keeps a line out (a repeat with `HISTCONTROL=ignoredups`), that command has no text. If a mark of such a paste is
+  lost, the number shows it and the timeline says `gap` with the cause `a command may be missing`; the timeline goes on
+  with the numbers of the shell, and a copy of old output (a lower or equal number) changes nothing.
 - `timeline: full` is given only when the tool knows of no way in which a command could be missing. Lines that you type
   before their prompt (a paste, a fast hand) are one such way on a host without `C` marks (bash before 4.4): the shell
   reads them from its input and nothing announces them. The record then has `timeline: gap` with a `cause`, and the receipt
